@@ -5,7 +5,7 @@ use std::path::Path;
 use pulldown_cmark::{CowStr, Event, Options as MdOptions, Parser, Tag, TagEnd, html};
 
 use crate::images::resolve_image_path;
-use crate::markdown::frontmatter_byte_len;
+use crate::markdown::{frontmatter_byte_len, is_image_path_like};
 
 /// Converts `markdown` into a clean, self-contained HTML5 document with Typora-inspired CSS
 /// and print-ready `@media print` styling for crisp macOS PDF printing.
@@ -25,36 +25,77 @@ pub fn render_standalone_html(
     options.insert(MdOptions::ENABLE_TASKLISTS);
     options.insert(MdOptions::ENABLE_FOOTNOTES);
 
-    // Transform `==highlight==` strictly inside non-code `Event::Text` nodes from pulldown-cmark,
-    // so fenced blocks (3/4 backticks), 4-space indented code blocks, and single/double-backtick
-    // inline code are NEVER altered!
-    let mut events = Vec::new();
-    let mut in_code_block = false;
-    for event in Parser::new_ext(&preprocessed, options) {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) => {
-                in_code_block = true;
-                events.push(event);
+    // Process `pulldown-cmark` AST events directly:
+    // 1. Inline local images right on `Tag::Image` (using the raw unescaped URL, including
+    //    absolute paths pasted into unsaved drafts!).
+    // 2. Transform `==highlight==` strictly within each block (Paragraph / Heading / Item /
+    //    TableCell), so `a == b` in one paragraph NEVER pairs across paragraphs with `==mark==`,
+    //    while still supporting nested inline formatting like `==你好 **朋友**==`!
+    let raw_events: Vec<Event<'_>> = Parser::new_ext(&preprocessed, options).collect();
+    let mut events = Vec::with_capacity(raw_events.len());
+    let mut block_buf: Vec<Event<'_>> = Vec::new();
+    let mut in_inline_block = false;
+
+    for event in raw_events {
+        let mapped = match event {
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let resolved_url = if !dest_url.starts_with("http://")
+                    && !dest_url.starts_with("https://")
+                    && !dest_url.starts_with("data:")
+                    && let Some(data_uri) = load_as_data_uri(&dest_url, current_file, workspace_dir)
+                {
+                    CowStr::from(data_uri)
+                } else {
+                    dest_url
+                };
+                Event::Start(Tag::Image {
+                    link_type,
+                    dest_url: resolved_url,
+                    title,
+                    id,
+                })
             }
-            Event::End(TagEnd::CodeBlock) => {
-                in_code_block = false;
-                events.push(event);
+            other => other,
+        };
+
+        if matches!(
+            mapped,
+            Event::Start(
+                Tag::Paragraph | Tag::Heading { .. } | Tag::TableCell | Tag::Item
+            )
+        ) {
+            if !block_buf.is_empty() {
+                flush_block_with_highlights(&mut block_buf, &mut events);
             }
-            Event::Text(text) if !in_code_block && text.contains("==") => {
-                push_highlight_events(&text, &mut events);
+            in_inline_block = true;
+            block_buf.push(mapped);
+        } else if in_inline_block {
+            let closes_block = matches!(
+                mapped,
+                Event::End(
+                    TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell | TagEnd::Item
+                )
+            );
+            block_buf.push(mapped);
+            if closes_block {
+                flush_block_with_highlights(&mut block_buf, &mut events);
+                in_inline_block = false;
             }
-            other => events.push(other),
+        } else {
+            events.push(mapped);
         }
+    }
+    if !block_buf.is_empty() {
+        flush_block_with_highlights(&mut block_buf, &mut events);
     }
 
     let mut body_html = String::new();
     html::push_html(&mut body_html, events.into_iter());
-
-    let body_html = if current_file.is_some() || workspace_dir.is_some() {
-        inline_local_images_as_base64(&body_html, current_file, workspace_dir)
-    } else {
-        body_html
-    };
 
     let print_script = if auto_print {
         "<script>window.addEventListener('load', () => setTimeout(() => window.print(), 180));</script>"
@@ -194,9 +235,9 @@ fn split_frontmatter_for_html(markdown: &str) -> (String, &str) {
     (rows, body)
 }
 
-/// Converts standalone Obsidian image embeds `![[file name.png|400]]` into CommonMark
+/// Converts Obsidian image embeds `![[file name.png|400]]` into CommonMark
 /// `![](<file name.png>)` (angle-bracketed so spaces in filenames parse cleanly!),
-/// while skipping fenced/indented code blocks.
+/// supporting multiple embeds + prose on the same line while skipping code blocks and inline code.
 fn preprocess_obsidian_embeds(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let mut in_fence: Option<(char, usize)> = None;
@@ -219,19 +260,42 @@ fn preprocess_obsidian_embeds(md: &str) -> String {
         }
 
         // Do not touch 4-space / tab indented code lines.
-        if !line.starts_with("    ")
-            && !line.starts_with('\t')
-            && let Some(inner) = trimmed
-                .strip_prefix("![[")
-                .and_then(|s| s.strip_suffix("]]"))
-        {
-            let target = inner.split('|').next().unwrap_or(inner).trim();
-            if !target.is_empty() {
-                out.push_str(&format!("![](<{target}>)\n"));
-                continue;
-            }
+        if line.starts_with("    ") || line.starts_with('\t') || !line.contains("![[") {
+            out.push_str(line);
+            out.push('\n');
+            continue;
         }
-        out.push_str(line);
+
+        // Expand each `![[target|width]]` inline without touching surrounding prose or inline code!
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                let ticks = &line[i..i + tick_len];
+                if let Some(close_rel) = line[i + tick_len..].find(ticks) {
+                    let end = i + tick_len + close_rel + tick_len;
+                    out.push_str(&line[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+            if line[i..].starts_with("![[")
+                && let Some(end_rel) = line[i + 3..].find("]]")
+            {
+                let inner = &line[i + 3..i + 3 + end_rel];
+                let target = inner.split('|').next().unwrap_or(inner).trim();
+                // Only convert actual image embeds (preserve `![[Note#Heading]]`, `![[file.pdf]]`, etc.).
+                if !target.is_empty() && !inner.contains("![[") && is_image_path_like(target) {
+                    out.push_str(&format!("![](<{target}>)"));
+                    i += 3 + end_rel + 2;
+                    continue;
+                }
+            }
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&line[i..i + ch_len]);
+            i += ch_len;
+        }
         out.push('\n');
     }
     out
@@ -250,59 +314,83 @@ fn opening_fence_prefix(trimmed: &str) -> Option<(char, usize)> {
     }
 }
 
-fn push_highlight_events<'a>(text: &str, out: &mut Vec<Event<'a>>) {
-    let mut cursor = text;
-    while let Some(start) = cursor.find("==") {
-        if start > 0 {
-            out.push(Event::Text(CowStr::from(cursor[..start].to_owned())));
+fn flush_block_with_highlights<'a>(block: &mut Vec<Event<'a>>, out: &mut Vec<Event<'a>>) {
+    let total_eq = count_non_code_double_equals(block);
+    let max_paired = total_eq - (total_eq % 2);
+    let mut emitted = 0usize;
+    let mut in_highlight = false;
+    let mut in_code_block = false;
+
+    for ev in block.drain(..) {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => {
+                in_code_block = true;
+                out.push(ev);
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                out.push(ev);
+            }
+            Event::Text(text) if !in_code_block && max_paired >= 2 && text.contains("==") => {
+                push_highlight_events(&text, &mut in_highlight, &mut emitted, max_paired, out);
+            }
+            other => out.push(other),
         }
-        let after = &cursor[start + 2..];
-        if let Some(end) = after.find("==")
-            && end > 0
-        {
-            out.push(Event::Html(CowStr::Borrowed("<mark>")));
-            out.push(Event::Text(CowStr::from(after[..end].to_owned())));
-            out.push(Event::Html(CowStr::Borrowed("</mark>")));
-            cursor = &after[end + 2..];
+    }
+    if in_highlight {
+        out.push(Event::Html(CowStr::Borrowed("</mark>")));
+    }
+}
+
+fn count_non_code_double_equals(events: &[Event<'_>]) -> usize {
+    let mut total = 0usize;
+    let mut in_code_block = false;
+    for ev in events {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Text(text) if !in_code_block => {
+                let mut rest: &str = text;
+                while let Some(pos) = rest.find("==") {
+                    total += 1;
+                    rest = &rest[pos + 2..];
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn push_highlight_events<'a>(
+    text: &str,
+    in_highlight: &mut bool,
+    emitted: &mut usize,
+    max_paired: usize,
+    out: &mut Vec<Event<'a>>,
+) {
+    let mut cursor = text;
+    while let Some(pos) = cursor.find("==") {
+        if pos > 0 {
+            out.push(Event::Text(CowStr::from(cursor[..pos].to_owned())));
+        }
+        if *emitted < max_paired {
+            *emitted += 1;
+            if !*in_highlight {
+                out.push(Event::Html(CowStr::Borrowed("<mark>")));
+                *in_highlight = true;
+            } else {
+                out.push(Event::Html(CowStr::Borrowed("</mark>")));
+                *in_highlight = false;
+            }
         } else {
             out.push(Event::Text(CowStr::Borrowed("==")));
-            cursor = after;
         }
+        cursor = &cursor[pos + 2..];
     }
     if !cursor.is_empty() {
         out.push(Event::Text(CowStr::from(cursor.to_owned())));
     }
-}
-
-/// Replaces `<img src="local_path">` with base64 data URIs so exported HTML is 100% standalone.
-fn inline_local_images_as_base64(
-    html_in: &str,
-    current_file: Option<&Path>,
-    workspace_dir: Option<&Path>,
-) -> String {
-    let mut out = String::with_capacity(html_in.len());
-    let mut rest = html_in;
-    while let Some(pos) = rest.find("<img src=\"") {
-        out.push_str(&rest[..pos + 10]);
-        let after = &rest[pos + 10..];
-        let Some(end_quote) = after.find('"') else {
-            out.push_str(after);
-            return out;
-        };
-        let src = &after[..end_quote];
-        if !src.starts_with("http://")
-            && !src.starts_with("https://")
-            && !src.starts_with("data:")
-            && let Some(data_uri) = load_as_data_uri(src, current_file, workspace_dir)
-        {
-            out.push_str(&data_uri);
-        } else {
-            out.push_str(src);
-        }
-        rest = &after[end_quote..];
-    }
-    out.push_str(rest);
-    out
 }
 
 fn load_as_data_uri(
@@ -410,5 +498,55 @@ mod tests {
         assert!(html.contains("<h1>重要标题</h1>"));
         assert!(html.contains("第一部分正文"));
         assert!(html.contains("<img src="));
+    }
+
+    #[test]
+    fn html_export_preserves_multi_embeds_horizontal_rules_nested_marks_and_special_filenames() {
+        let dir = std::env::temp_dir().join(format!("vellir-exp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let att = dir.join("attachments");
+        std::fs::create_dir_all(&att).unwrap();
+        // Minimal valid 1x1 PNG header bytes (base64 inline only checks file bytes & extension)
+        let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        std::fs::write(att.join("a&b.png"), png).unwrap();
+        std::fs::write(att.join("cat's image.png"), png).unwrap();
+
+        let md = concat!(
+            "---\n\n# 第一章\n\n",
+            "![[a&b.png|300]] 中间正文 ![[cat's image.png|400]]\n\n",
+            "==你好 **朋友**==\n\n",
+            "---\n第二章\n"
+        );
+        let html = render_standalone_html("All", md, None, Some(&dir), false);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(html.contains("<h1>第一章</h1>"));
+        assert!(html.contains("中间正文"));
+        assert!(html.contains("<mark>你好 <strong>朋友</strong></mark>"));
+        assert_eq!(html.matches("data:image/png;base64,").count(), 2);
+    }
+
+    #[test]
+    fn html_export_scopes_highlights_per_block_inlines_draft_abs_images_and_keeps_non_image_embeds() {
+        let dir = std::env::temp_dir().join(format!("vellir-exp2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let abs_png = dir.join("draft.png");
+        std::fs::write(&abs_png, [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+
+        let md = format!(
+            "a == b\n\n==真正高亮==\n\n![[笔记#第二章]] 与 ![[笔记.pdf]]\n\n![](<{}>)\n",
+            abs_png.display()
+        );
+        // Unsaved draft: both current_file and workspace_dir are None!
+        let html = render_standalone_html("Draft", &md, None, None, false);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(html.contains("<p>a == b</p>"));
+        assert!(html.contains("<p><mark>真正高亮</mark></p>"));
+        assert!(html.contains("![[笔记#第二章]]"));
+        assert!(html.contains("![[笔记.pdf]]"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(!html.contains(&abs_png.to_string_lossy().into_owned()));
     }
 }

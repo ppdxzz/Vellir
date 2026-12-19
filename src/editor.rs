@@ -9,6 +9,7 @@ use cpui::{
 };
 
 use crate::buffer::DocumentBuffer;
+use crate::i18n::Locale;
 use crate::images::{ImageStore, save_pasted_png};
 use crate::markdown::{
     CalloutKind, InlineSpan, InlineStyle, LineKind, OutlineItem, TableAlign, TableBlock, TableCell,
@@ -47,10 +48,11 @@ pub enum EditorMode {
 }
 
 impl EditorMode {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, locale: Locale) -> &'static str {
+        let s = locale.strings();
         match self {
-            Self::LivePreview => "Live Preview",
-            Self::Source => "Source",
+            Self::LivePreview => s.mode_preview_full,
+            Self::Source => s.mode_source_full,
         }
     }
 }
@@ -159,6 +161,7 @@ struct LayoutCache {
     mode: EditorMode,
     viewport_w: f32,
     scale_factor: f32,
+    font_scale: f32,
     font_rev: u64,
     active_special_block: Option<usize>,
     special_blocks: Vec<SpecialBlockRange>,
@@ -181,6 +184,7 @@ impl Default for LayoutCache {
             mode: EditorMode::LivePreview,
             viewport_w: 0.0,
             scale_factor: 1.0,
+            font_scale: 1.0,
             font_rev: 0,
             active_special_block: None,
             special_blocks: Vec::new(),
@@ -210,6 +214,8 @@ pub struct EditorView {
     pub buffer: DocumentBuffer,
     pub mode: EditorMode,
     pub scroll_y: f32,
+    locale: Locale,
+    font_scale: f32,
     outline_version: u64,
     outline: Vec<OutlineItem>,
     layout: LayoutCache,
@@ -233,11 +239,12 @@ pub struct EditorView {
     viewport_size: (f32, f32),
     paint_revision: u64,
     need_scroll_to_caret: bool,
+    pending_scroll_anchor_line: Option<usize>,
     request_initial_focus: bool,
 }
 
 impl EditorView {
-    pub fn new(initial_text: &str) -> Self {
+    pub fn new(initial_text: &str, locale: Locale) -> Self {
         let buffer = DocumentBuffer::new(initial_text);
         let outline = extract_outline(&buffer.text());
         let outline_version = buffer.version();
@@ -245,6 +252,8 @@ impl EditorView {
             buffer,
             mode: EditorMode::LivePreview,
             scroll_y: 0.0,
+            locale,
+            font_scale: 1.0,
             outline_version,
             outline,
             layout: LayoutCache::default(),
@@ -268,6 +277,7 @@ impl EditorView {
             viewport_size: (800.0, 600.0),
             paint_revision: 1,
             need_scroll_to_caret: false,
+            pending_scroll_anchor_line: None,
             request_initial_focus: true,
         }
     }
@@ -276,8 +286,47 @@ impl EditorView {
         self.request_initial_focus = true;
     }
 
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     pub fn viewport_width(&self) -> f32 {
         self.viewport_size.0
+    }
+
+    pub fn set_locale(&mut self, locale: Locale) {
+        if self.locale != locale {
+            self.locale = locale;
+            self.bump_paint();
+        }
+    }
+
+    fn top_visible_line(&self) -> Option<usize> {
+        self.layout
+            .rows
+            .iter()
+            .find(|r| r.height > 0.0 && r.y + r.height >= self.scroll_y)
+            .map(|r| r.line_idx)
+    }
+
+    pub fn adjust_font_scale(&mut self, delta: f32) -> u32 {
+        let next = ((self.font_scale + delta) * 10.0).round() / 10.0;
+        let clamped = next.clamp(0.8, 1.5);
+        if (clamped - self.font_scale).abs() > 0.005 {
+            self.pending_scroll_anchor_line = self.top_visible_line();
+            self.font_scale = clamped;
+            self.bump_paint();
+        }
+        (self.font_scale * 100.0).round() as u32
+    }
+
+    pub fn reset_font_scale(&mut self) -> u32 {
+        if (self.font_scale - 1.0).abs() > 0.005 {
+            self.pending_scroll_anchor_line = self.top_visible_line();
+            self.font_scale = 1.0;
+            self.bump_paint();
+        }
+        100
     }
 
     pub fn set_search_highlights(&mut self, matches: Vec<Range<usize>>, active: Option<usize>) {
@@ -459,8 +508,12 @@ impl EditorView {
         }
 
         // Drain any images that finished decoding/resampling in the background.
-        // Only repaint — never trigger a full-document relayout!
-        if self.images.poll_ready() {
+        // Repaint normally; only invalidate layout if a file's natural aspect ratio changed!
+        let img_poll = self.images.poll_ready();
+        if img_poll.dims_changed {
+            self.layout.doc_version = 0;
+        }
+        if img_poll.arrived {
             self.bump_paint();
         }
 
@@ -534,6 +587,12 @@ impl EditorView {
 
         self.ensure_layout(ui.font_system(), ui.scale_factor());
 
+        if let Some(anchor_line) = self.pending_scroll_anchor_line.take()
+            && let Some(&row_idx) = self.layout.line_first_row.get(anchor_line)
+            && let Some(row) = self.layout.rows.get(row_idx)
+        {
+            self.scroll_y = (row.y - TOP_PADDING).max(0.0);
+        }
         if std::mem::take(&mut self.need_scroll_to_caret) {
             self.scroll_caret_into_view();
         }
@@ -1073,14 +1132,15 @@ impl EditorView {
         let can_del_row = cell.role == TableRowKind::Body;
         let can_del_col = table.col_count > 1;
 
+        let s = self.locale.strings();
         let specs: [(&'static str, f32, TableAction, bool, bool); 7] = [
             ("L", 22.0, TableAction::Align(TableAlign::Left), current_align == TableAlign::Left, true),
             ("C", 22.0, TableAction::Align(TableAlign::Center), current_align == TableAlign::Center, true),
             ("R", 22.0, TableAction::Align(TableAlign::Right), current_align == TableAlign::Right, true),
-            ("+Row", 42.0, TableAction::AddRow, false, true),
-            ("-Row", 40.0, TableAction::DeleteRow, false, can_del_row),
-            ("+Col", 40.0, TableAction::AddCol, false, true),
-            ("-Col", 38.0, TableAction::DeleteCol, false, can_del_col),
+            (s.tbl_add_row, 42.0, TableAction::AddRow, false, true),
+            (s.tbl_del_row, 40.0, TableAction::DeleteRow, false, can_del_row),
+            (s.tbl_add_col, 40.0, TableAction::AddCol, false, true),
+            (s.tbl_del_col, 38.0, TableAction::DeleteCol, false, can_del_col),
         ];
 
         let total_w: f32 = specs.iter().map(|s| s.1).sum::<f32>() + (specs.len() as f32 - 1.0) * 3.0;
@@ -1228,12 +1288,13 @@ impl EditorView {
             frame.rounded(card, 6.0, theme.muted.alpha(0.6));
             let font = Font::ui(13.0);
             let m = frame.metrics(font);
+            let s = self.locale.strings();
             let label = if img_display.target.starts_with("http://")
                 || img_display.target.starts_with("https://")
             {
-                format!("Remote image (offline mode): {}", img_display.target)
+                format!("{}{}", s.remote_image_label, img_display.target)
             } else {
-                format!("Image not found: {}", img_display.target)
+                format!("{}{}", s.missing_image_label, img_display.target)
             };
             frame.text(
                 font,
@@ -1376,7 +1437,7 @@ impl EditorView {
                     card_rect.x + 14.0,
                     card_rect.y + (card_rect.h - m.ascent - m.descent) * 0.5 + m.ascent,
                 ),
-                "Empty math block — click to edit",
+                self.locale.strings().math_empty_hint,
                 theme.muted_foreground,
                 clip,
             );
@@ -1504,11 +1565,12 @@ impl EditorView {
             clip,
         );
 
+        let s = self.locale.strings();
         let hint_font = Font::ui(11.0);
         let hint_text = if is_expanded {
-            "Editing source below"
+            s.mermaid_editing_hint
         } else {
-            "Click diagram to edit"
+            s.mermaid_edit_hint
         };
         frame.text(
             hint_font,
@@ -1537,7 +1599,7 @@ impl EditorView {
         } else {
             frame.rounded(screen_btn, 4.0, theme.surface.alpha(0.75));
         }
-        let btn_label = if is_copied { "Copied!" } else { "Copy" };
+        let btn_label = if is_copied { s.copied_btn } else { s.copy_btn };
         let btn_font = Font::ui(11.0);
         let m = frame.metrics(btn_font);
         let lw = frame.measure(btn_font, btn_label);
@@ -1594,6 +1656,19 @@ impl EditorView {
         // and steady even while editing — never flash `- ` or `## ` in the margin!
         let _ = is_active;
 
+        // Subtle placeholder hint when editing a completely empty document (capped at body size
+        // so it never overflows on narrow windows at 150% zoom).
+        if self.buffer.len_bytes() == 0 && self.preedit.is_empty() && row.line_idx == 0 {
+            let ph_font = Font::ui(BODY_FONT_SIZE.min(row.font.size));
+            frame.text(
+                ph_font,
+                (x0, baseline_y),
+                self.locale.strings().empty_doc_placeholder,
+                theme.muted_foreground.alpha(0.55),
+                clip,
+            );
+        }
+
         // Inactive empty/rule/fence lines have no body text to draw.
         if !is_active
             && matches!(
@@ -1640,9 +1715,8 @@ impl EditorView {
             && !is_active
         {
             let accent = callout_accent_color(*ckind, theme);
-            let icon_font = Font::ui(14.5).bold();
-            let title_font = Font::ui(14.5).bold();
-            let ix = frame.text(icon_font, (x0, baseline_y), ckind.icon_glyph(), accent, clip);
+            let title_font = Font::ui(14.5 * self.font_scale).bold();
+            let ix = frame.text(title_font, (x0, baseline_y), ckind.icon_glyph(), accent, clip);
             frame.text(title_font, (ix + 8.0, baseline_y), title, accent, clip);
             return;
         }
@@ -2236,7 +2310,7 @@ impl EditorView {
                                 content_x + 4.0,
                                 screen_y + (row.height - m.ascent - m.descent) * 0.5 + m.ascent,
                             ),
-                            "PROPERTIES",
+                            self.locale.strings().properties_header,
                             theme.muted_foreground.alpha(0.75),
                             clip,
                         );
@@ -2360,7 +2434,8 @@ impl EditorView {
                     } else {
                         frame.rounded(screen_btn, 4.0, theme.surface.alpha(0.65));
                     }
-                    let btn_label = if is_copied { "Copied!" } else { "Copy" };
+                    let s = self.locale.strings();
+                    let btn_label = if is_copied { s.copied_btn } else { s.copy_btn };
                     let btn_font = Font::ui(11.0);
                     let m = frame.metrics(btn_font);
                     let lw = frame.measure(btn_font, btn_label);
@@ -2453,7 +2528,7 @@ impl EditorView {
             LineKind::OrderedItem { indent, number, .. } if row.is_first_of_line => {
                 let num_x = content_x + (*indent as f32 * 8.0);
                 frame.text(
-                    Font::ui(BODY_FONT_SIZE).tabular_nums(),
+                    Font::ui(BODY_FONT_SIZE * self.font_scale).tabular_nums(),
                     (num_x, screen_y + row.baseline),
                     number,
                     theme.muted_foreground,
@@ -2719,7 +2794,7 @@ impl EditorView {
         }
         self.pending_copy_text = Some(lines.join("\n"));
         self.copied_fence = Some((opening_line, Instant::now()));
-        self.pending_notice = Some("Copied code block".to_owned());
+        self.pending_notice = Some(self.locale.strings().notice_copied_code.to_owned());
         self.bump_paint();
     }
 
@@ -2983,7 +3058,10 @@ impl EditorView {
                         };
                         self.buffer.insert_text(&snippet);
                         self.images.clear_resolution_cache();
-                        self.pending_notice = Some(format!("Pasted image: {rel_path}"));
+                        self.pending_notice = Some(format!(
+                            "{}{rel_path}",
+                            self.locale.strings().notice_pasted_image
+                        ));
                         edited = true;
                     }
                     Err(err) => {
@@ -3271,6 +3349,7 @@ impl EditorView {
             && self.layout.mode == self.mode
             && (self.layout.viewport_w - viewport_w).abs() < 0.5
             && (self.layout.scale_factor - scale).abs() < 0.01
+            && (self.layout.font_scale - self.font_scale).abs() < 0.005
             && self.layout.font_rev == font_rev
             && self.layout.active_special_block == desired_special;
 
@@ -3657,6 +3736,7 @@ impl EditorView {
             mode: self.mode,
             viewport_w,
             scale_factor: scale,
+            font_scale: self.font_scale,
             font_rev,
             active_special_block,
             special_blocks,
@@ -3674,66 +3754,70 @@ impl EditorView {
     }
 
     fn line_typography(&self, kind: &LineKind) -> (Font, f32, f32, f32, f32) {
+        let z = self.font_scale;
         if self.mode == EditorMode::Source {
+            let sz = SOURCE_FONT_SIZE * z;
             let font = match kind {
-                LineKind::Heading { .. } => Font::mono(SOURCE_FONT_SIZE).bold(),
-                _ => Font::mono(SOURCE_FONT_SIZE),
+                LineKind::Heading { .. } => Font::mono(sz).bold(),
+                _ => Font::mono(sz),
             };
             return (font, 0.0, 0.0, 0.0, 1.52);
         }
 
+        let body = BODY_FONT_SIZE * z;
+        let code = CODE_FONT_SIZE * z;
         match kind {
-            LineKind::Empty => (Font::ui(BODY_FONT_SIZE), 0.0, 0.0, 0.0, 1.0),
+            LineKind::Empty => (Font::ui(body), 0.0, 0.0, 0.0, 1.0),
             LineKind::FrontmatterFence { opening } => {
                 if *opening {
-                    (Font::mono(12.5), 2.0, 0.0, 6.0, 1.55)
+                    (Font::mono(12.5 * z), 2.0, 0.0, 6.0, 1.55)
                 } else {
-                    (Font::mono(12.5), 0.0, 12.0, 6.0, 1.1)
+                    (Font::mono(12.5 * z), 0.0, 12.0, 6.0, 1.1)
                 }
             }
-            LineKind::FrontmatterLine { .. } => (Font::mono(12.5), 0.0, 0.0, 6.0, 1.65),
+            LineKind::FrontmatterLine { .. } => (Font::mono(12.5 * z), 0.0, 0.0, 6.0, 1.65),
             LineKind::Heading { level, .. } => {
                 let (size, top, bottom) = match level {
-                    1 => (27.0, 12.0, 8.0),
-                    2 => (21.5, 10.0, 6.0),
-                    3 => (17.5, 8.0, 4.0),
-                    4 => (16.0, 6.0, 3.0),
-                    5 => (15.0, 5.0, 2.0),
-                    _ => (14.5, 4.0, 2.0),
+                    1 => (27.0 * z, 12.0, 8.0),
+                    2 => (21.5 * z, 10.0, 6.0),
+                    3 => (17.5 * z, 8.0, 4.0),
+                    4 => (16.0 * z, 6.0, 3.0),
+                    5 => (15.0 * z, 5.0, 2.0),
+                    _ => (14.5 * z, 4.0, 2.0),
                 };
                 (Font::ui(size).bold(), top, bottom, 0.0, 1.32)
             }
-            LineKind::Quote { .. } => (Font::ui(BODY_FONT_SIZE), 1.5, 1.5, 18.0, 1.55),
+            LineKind::Quote { .. } => (Font::ui(body), 1.5, 1.5, 18.0, 1.55),
             LineKind::CalloutHeader { is_last, .. } => (
-                Font::ui(14.5).bold(),
+                Font::ui(14.5 * z).bold(),
                 8.0,
                 if *is_last { 8.0 } else { 0.0 },
                 8.0,
                 1.75,
             ),
             LineKind::CalloutBody { is_last, .. } => (
-                Font::ui(BODY_FONT_SIZE),
+                Font::ui(body),
                 0.0,
                 if *is_last { 8.0 } else { 0.0 },
                 8.0,
                 1.6,
             ),
             LineKind::BulletItem { indent, .. } => (
-                Font::ui(BODY_FONT_SIZE),
+                Font::ui(body),
                 1.0,
                 1.5,
                 *indent as f32 * 8.0 + 20.0,
                 1.55,
             ),
             LineKind::TaskItem { indent, .. } => (
-                Font::ui(BODY_FONT_SIZE),
+                Font::ui(body),
                 1.0,
                 1.5,
                 *indent as f32 * 8.0 + 24.0,
                 1.55,
             ),
             LineKind::OrderedItem { indent, .. } => (
-                Font::ui(BODY_FONT_SIZE),
+                Font::ui(body),
                 1.0,
                 1.5,
                 *indent as f32 * 8.0 + 26.0,
@@ -3741,19 +3825,19 @@ impl EditorView {
             ),
             LineKind::CodeFence { opening, .. } | LineKind::MathFence { opening, .. } => {
                 if *opening {
-                    (Font::mono(CODE_FONT_SIZE), 5.0, 0.0, 10.0, 1.35)
+                    (Font::mono(code), 5.0, 0.0, 10.0, 1.35)
                 } else {
-                    (Font::mono(CODE_FONT_SIZE), 0.0, 5.0, 10.0, 1.2)
+                    (Font::mono(code), 0.0, 5.0, 10.0, 1.2)
                 }
             }
             LineKind::CodeBlockLine { .. } | LineKind::MathBlockLine { .. } => {
-                (Font::mono(CODE_FONT_SIZE), 0.0, 0.0, 10.0, 1.48)
+                (Font::mono(code), 0.0, 0.0, 10.0, 1.48)
             }
-            LineKind::SingleLineMath { .. } => (Font::mono(12.5), 4.0, 4.0, 0.0, 1.4),
-            LineKind::TableRow { .. } => (Font::mono(CODE_FONT_SIZE), 0.0, 0.0, 8.0, 1.5),
-            LineKind::Image { .. } => (Font::mono(12.5), 4.0, 4.0, 0.0, 1.4),
+            LineKind::SingleLineMath { .. } => (Font::mono(12.5 * z), 4.0, 4.0, 0.0, 1.4),
+            LineKind::TableRow { .. } => (Font::mono(code), 0.0, 0.0, 8.0, 1.5),
+            LineKind::Image { .. } => (Font::mono(12.5 * z), 4.0, 4.0, 0.0, 1.4),
             LineKind::Rule => (Font::ui(12.0), 6.0, 6.0, 0.0, 1.2),
-            LineKind::Paragraph => (Font::ui(BODY_FONT_SIZE), 1.0, 2.0, 0.0, 1.6),
+            LineKind::Paragraph => (Font::ui(body), 1.0, 2.0, 0.0, 1.6),
         }
     }
 

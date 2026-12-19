@@ -513,17 +513,19 @@ impl DocumentBuffer {
             let mut ci = i;
             let mut ni = 0usize;
             while ci < chars_with_idx.len() && ni < needle.len() {
+                let mut next_ni = ni;
                 let mut matched_char = true;
                 for lc in chars_with_idx[ci].1.to_lowercase() {
-                    if ni >= needle.len() || lc != needle[ni] {
+                    if next_ni >= needle.len() || lc != needle[next_ni] {
                         matched_char = false;
                         break;
                     }
-                    ni += 1;
+                    next_ni += 1;
                 }
                 if !matched_char {
                     break;
                 }
+                ni = next_ni;
                 ci += 1;
             }
             if ni == needle.len() && ci > i {
@@ -1197,5 +1199,9 @@ mod tests {
         let buf = DocumentBuffer::new("İstanbul");
         let matches = buf.find_matches("i", false);
         assert!(matches.iter().all(|r| r.start < r.end));
+
+        let buf2 = DocumentBuffer::new("Aİ 中İ aİb");
+        assert!(buf2.find_matches("ai", false).is_empty());
+        assert!(buf2.find_matches("中i", false).is_empty());
     }
 }

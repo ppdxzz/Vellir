@@ -2,6 +2,7 @@ mod app;
 mod buffer;
 mod editor;
 mod export;
+mod i18n;
 mod images;
 mod markdown;
 mod math;

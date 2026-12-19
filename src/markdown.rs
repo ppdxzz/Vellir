@@ -290,7 +290,8 @@ pub fn classify_document(markdown: &str) -> (Vec<LineKind>, Vec<TableBlock>) {
     let mut next_math_block_id = 0usize;
     let mut i = 0usize;
 
-    // 1. Detect YAML Frontmatter at line 0 (`---` ... `---`).
+    // 1. Detect YAML Frontmatter at line 0 (`---` ... `---` / `...`), verifying the interior
+    // actually looks like YAML so a leading Markdown horizontal rule (`---`) is never misclassified.
     if raw_lines.len() >= 3
         && raw_lines[0].trim() == "---"
         && let Some(close_idx) = raw_lines[1..]
@@ -298,6 +299,7 @@ pub fn classify_document(markdown: &str) -> (Vec<LineKind>, Vec<TableBlock>) {
             .position(|l| l.trim() == "---" || l.trim() == "...")
             .map(|rel| rel + 1)
         && close_idx > 1
+        && looks_like_yaml_frontmatter(&raw_lines[1..close_idx])
     {
         result[0] = LineKind::FrontmatterFence { opening: true };
         for row_i in 1..close_idx {
@@ -832,10 +834,11 @@ fn make_table_cell(line: &str, slot_start: usize, slot_end: usize) -> TableCell 
 pub(crate) fn frontmatter_byte_len(markdown: &str) -> usize {
     let mut offset = 0usize;
     let mut first_line = true;
-    let mut saw_body_line = false;
+    let mut body_lines: Vec<&str> = Vec::new();
 
     for segment in markdown.split_inclusive('\n') {
-        let trimmed = segment.trim_end_matches(['\r', '\n']).trim();
+        let stripped = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = stripped.trim();
         if first_line {
             if trimmed != "---" {
                 return 0;
@@ -845,15 +848,57 @@ pub(crate) fn frontmatter_byte_len(markdown: &str) -> usize {
             continue;
         }
         if trimmed == "---" || trimmed == "..." {
-            if saw_body_line {
+            if !body_lines.is_empty() && looks_like_yaml_frontmatter(&body_lines) {
                 return offset + segment.len();
             }
             return 0;
         }
-        saw_body_line = true;
+        body_lines.push(stripped);
         offset += segment.len();
     }
     0
+}
+
+/// Lightweight YAML frontmatter heuristic shared across preview, outline, and HTML export:
+/// rejects leading Markdown horizontal rules (`---\n\n# Chapter 1\n...---`) while accepting
+/// standard YAML key/value & list metadata.
+fn looks_like_yaml_frontmatter(lines: &[&str]) -> bool {
+    let Some(first) = lines.first() else {
+        return false;
+    };
+    if first.trim().is_empty() {
+        return false;
+    }
+    let mut has_key_value = false;
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Indented continuation or YAML sequence item (`- item`)
+        if line.starts_with(' ') || line.starts_with('\t') || trimmed.starts_with("- ") {
+            continue;
+        }
+        // Markdown ATX heading (`# Title`) is not YAML frontmatter
+        if trimmed.starts_with("# ") || trimmed.starts_with("##") {
+            return false;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once(':') {
+            let k = key.trim();
+            if !k.is_empty()
+                && !k.contains(char::is_whitespace)
+                && !k.starts_with(['[', '!', '`', '>'])
+            {
+                has_key_value = true;
+                continue;
+            }
+        }
+        return false;
+    }
+    has_key_value
 }
 
 fn pad_table_cells(cells: &mut Vec<TableCell>, col_count: usize, line_end: usize) {
@@ -1007,7 +1052,7 @@ fn parse_standalone_image(trimmed: &str) -> Option<LineKind> {
     None
 }
 
-fn is_image_path_like(path: &str) -> bool {
+pub(crate) fn is_image_path_like(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
         .iter()
@@ -1349,5 +1394,16 @@ mod tests {
         assert_eq!(items[0].line, 5);
         assert_eq!(items[1].title, "Sub");
         assert_eq!(items[1].line, 7);
+    }
+
+    #[test]
+    fn leading_horizontal_rule_is_not_misread_as_frontmatter() {
+        let doc = "---\n\n# 第一章\n\n正文\n\n---\n\n第二章\n";
+        assert_eq!(frontmatter_byte_len(doc), 0);
+        let (kinds, _) = classify_document(doc);
+        assert_eq!(kinds[0], LineKind::Rule);
+        let items = extract_outline(doc);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "第一章");
     }
 }

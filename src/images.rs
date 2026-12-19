@@ -50,7 +50,15 @@ struct DimEntry {
 struct DecodeResult {
     key: CacheKey,
     mtime: Option<SystemTime>,
+    natural_dims: Option<(u32, u32)>,
     image: Option<RenderedImage>,
+}
+
+/// Summary of background image decodes drained on the current frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImagePollStatus {
+    pub arrived: bool,
+    pub dims_changed: bool,
 }
 
 /// Non-blocking, LRU-bounded image cache:
@@ -92,11 +100,27 @@ impl ImageStore {
         self.resolved_cache.clear();
     }
 
-    /// Drains any background-decoded images into the LRU cache. Returns `true` if new pixels arrived.
-    pub fn poll_ready(&mut self) -> bool {
-        let mut arrived = false;
+    /// Drains any background-decoded images into the LRU cache.
+    /// Reports whether new pixels arrived and whether any file's natural dimensions changed
+    /// (e.g. externally replaced with a different aspect ratio).
+    pub fn poll_ready(&mut self) -> ImagePollStatus {
+        let mut status = ImagePollStatus::default();
         while let Ok(res) = self.rx.try_recv() {
             self.in_flight.remove(&res.key);
+
+            if let Some(nat) = res.natural_dims {
+                let prev = self.dims.get(&res.key.path).and_then(|d| d.dims);
+                if prev != Some(nat) {
+                    status.dims_changed = true;
+                }
+                self.dims.insert(
+                    res.key.path.clone(),
+                    DimEntry {
+                        mtime: res.mtime,
+                        dims: Some(nat),
+                    },
+                );
+            }
 
             // Allow multiple display sizes of the same path to coexist inside the 64 MB LRU
             // budget (e.g. `![[a.png|300]]` and `![[a.png|400]]` in the same note never thrash!).
@@ -120,9 +144,9 @@ impl ImageStore {
                 },
             );
             self.evict_over_budget();
-            arrived = true;
+            status.arrived = true;
         }
-        arrived
+        status
     }
 
     /// Resolves `target` and reads natural `(width, height)` cheaply from image file headers
@@ -186,8 +210,13 @@ impl ImageStore {
             let tx = self.tx.clone();
             let waker = waker.clone();
             std::thread::spawn(move || {
-                let image = decode_and_resample(&key.path, key.phys_w, key.phys_h);
-                let _ = tx.send(DecodeResult { key, mtime, image });
+                let (natural_dims, image) = decode_and_resample(&key.path, key.phys_w, key.phys_h);
+                let _ = tx.send(DecodeResult {
+                    key,
+                    mtime,
+                    natural_dims,
+                    image,
+                });
                 waker.wake();
             });
         }
@@ -233,8 +262,15 @@ impl ImageStore {
     }
 }
 
-fn decode_and_resample(path: &Path, phys_w: u32, phys_h: u32) -> Option<RenderedImage> {
-    let src = image::open(path).ok()?;
+fn decode_and_resample(
+    path: &Path,
+    phys_w: u32,
+    phys_h: u32,
+) -> (Option<(u32, u32)>, Option<RenderedImage>) {
+    let Ok(src) = image::open(path) else {
+        return (None, None);
+    };
+    let nat = (src.width(), src.height());
     let rgba_img = if src.width() == phys_w && src.height() == phys_h {
         src.to_rgba8()
     } else {
@@ -242,11 +278,14 @@ fn decode_and_resample(path: &Path, phys_w: u32, phys_h: u32) -> Option<Rendered
         src.resize_exact(phys_w, phys_h, FilterType::CatmullRom)
             .to_rgba8()
     };
-    Some(RenderedImage {
-        phys_w,
-        phys_h,
-        rgba: Arc::from(rgba_img.into_raw()),
-    })
+    (
+        Some(nat),
+        Some(RenderedImage {
+            phys_w,
+            phys_h,
+            rgba: Arc::from(rgba_img.into_raw()),
+        }),
+    )
 }
 
 /// Saves a pasted PNG screenshot into `<base_dir>/assets/vellir-<ts>.png` and returns the

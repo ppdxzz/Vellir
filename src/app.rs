@@ -12,6 +12,9 @@ use cpui::{
 
 use crate::editor::{EDITOR_AREA_TAG, EditorMode, EditorView};
 use crate::export::render_standalone_html;
+use crate::i18n::{
+    Locale, format_ln_col, format_replaced_count, format_word_stats, format_zoom_notice,
+};
 
 const WELCOME_DOC: &str = r#"---
 title: 欢迎使用 Vellir
@@ -106,6 +109,20 @@ struct FlatFile {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct StatusNotice {
+    text: String,
+    kind: NoticeKind,
+}
+
 #[derive(Debug, Clone)]
 enum PendingAction {
     Quit,
@@ -120,6 +137,7 @@ type WatchTarget = Arc<Mutex<Option<(PathBuf, Option<SystemTime>)>>>;
 
 pub struct VellirApp {
     editor: EditorView,
+    locale: Locale,
     current_file: Option<PathBuf>,
     workspace_dir: Option<PathBuf>,
     workspace_tree: Vec<FileTreeNode>,
@@ -129,7 +147,7 @@ pub struct VellirApp {
     sidebar_width: f32,
     sidebar_tab: SidebarTab,
     appearance: Appearance,
-    status_notice: Option<String>,
+    status_notice: Option<StatusNotice>,
     last_edit_version: u64,
 
     // Unified unsaved-changes & external-conflict protection
@@ -169,10 +187,12 @@ impl Default for VellirApp {
 
 impl VellirApp {
     pub fn new() -> Self {
-        let editor = EditorView::new(WELCOME_DOC);
+        let locale = Locale::detect_default();
+        let editor = EditorView::new(WELCOME_DOC, locale);
         let last_edit_version = editor.buffer.version();
         Self {
             editor,
+            locale,
             current_file: None,
             workspace_dir: None,
             workspace_tree: Vec::new(),
@@ -281,6 +301,25 @@ impl VellirApp {
         self.last_known_mtime.is_some() && disk_mtime != self.last_known_mtime
     }
 
+    fn set_notice(&mut self, text: impl Into<String>, kind: NoticeKind) {
+        self.status_notice = Some(StatusNotice {
+            text: text.into(),
+            kind,
+        });
+    }
+
+    fn toggle_locale(&mut self) {
+        self.locale = self.locale.toggle();
+        self.editor.set_locale(self.locale);
+        // Clear stale notice in previous language (or re-translate active conflict warning).
+        if self.external_conflict {
+            self.set_notice(self.locale.strings().notice_changed_on_disk, NoticeKind::Warning);
+        } else {
+            self.status_notice = None;
+        }
+        self.editor.request_focus();
+    }
+
     fn poll_external_file_change(&mut self) {
         if !self.watch_changed.swap(false, Ordering::AcqRel) {
             return;
@@ -295,6 +334,7 @@ impl VellirApp {
             self.update_watch_target();
             return;
         }
+        let s = self.locale.strings();
         if !self.editor.buffer.is_dirty() {
             self.editor.reload_preserving_view(&disk_text);
             self.last_edit_version = self.editor.buffer.version();
@@ -302,10 +342,10 @@ impl VellirApp {
             self.update_watch_target();
             self.invalidate_find_cache();
             self.refresh_find_matches(false);
-            self.status_notice = Some("Reloaded from disk".to_owned());
+            self.set_notice(s.notice_reloaded, NoticeKind::Info);
         } else {
             self.external_conflict = true;
-            self.status_notice = Some("Changed on disk".to_owned());
+            self.set_notice(s.notice_changed_on_disk, NoticeKind::Warning);
         }
     }
 
@@ -314,10 +354,11 @@ impl VellirApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled.md".to_owned())
+            .unwrap_or_else(|| self.locale.strings().untitled_name.to_owned())
     }
 
     fn new_document_now(&mut self) {
+        self.close_find_bar();
         self.editor.load_text("");
         self.last_edit_version = self.editor.buffer.version();
         self.current_file = None;
@@ -325,14 +366,15 @@ impl VellirApp {
         self.sync_editor_paths();
         self.update_watch_target();
         self.invalidate_find_cache();
-        self.refresh_find_matches(false);
-        self.status_notice = Some("New document".to_owned());
+        self.editor.request_focus();
+        self.set_notice(self.locale.strings().notice_new_doc, NoticeKind::Info);
     }
 
     fn reload_current_from_disk_now(&mut self) {
         let Some(path) = self.current_file.clone() else {
             return;
         };
+        let s = self.locale.strings();
         match std::fs::read_to_string(&path) {
             Ok(disk_text) => {
                 self.editor.reload_preserving_view(&disk_text);
@@ -341,10 +383,10 @@ impl VellirApp {
                 self.update_watch_target();
                 self.invalidate_find_cache();
                 self.refresh_find_matches(false);
-                self.status_notice = Some("Reloaded from disk".to_owned());
+                self.set_notice(s.notice_reloaded, NoticeKind::Success);
             }
             Err(err) => {
-                self.status_notice = Some(format!("Reload failed: {err}"));
+                self.set_notice(format!("{}{err}", s.err_reload_failed), NoticeKind::Error);
             }
         }
     }
@@ -376,6 +418,7 @@ impl VellirApp {
     }
 
     fn open_file_path(&mut self, path: PathBuf) {
+        let s = self.locale.strings();
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 self.editor.load_text(&content);
@@ -391,10 +434,10 @@ impl VellirApp {
                 self.update_watch_target();
                 self.invalidate_find_cache();
                 self.refresh_find_matches(false);
-                self.status_notice = Some("Opened".to_owned());
+                self.set_notice(s.notice_opened, NoticeKind::Info);
             }
             Err(err) => {
-                self.status_notice = Some(format!("Open failed: {err}"));
+                self.set_notice(format!("{}{err}", s.err_open_failed), NoticeKind::Error);
             }
         }
     }
@@ -420,11 +463,12 @@ impl VellirApp {
             let mut flat = Vec::new();
             self.workspace_tree = scan_markdown_tree(&dir, &dir, 0, 5, &mut flat);
             self.workspace_flat_files = flat;
-            self.status_notice = Some("Refreshed folder".to_owned());
+            self.set_notice(self.locale.strings().notice_refreshed_folder, NoticeKind::Info);
         }
     }
 
     fn save_to_path(&mut self, path: PathBuf) -> bool {
+        let s = self.locale.strings();
         let content = self.editor.buffer.text_for_save();
         match atomic_write_file(&path, content.as_bytes()) {
             Ok(()) => {
@@ -441,11 +485,11 @@ impl VellirApp {
                 if is_new_in_ws {
                     self.rescan_workspace();
                 }
-                self.status_notice = Some("Saved".to_owned());
+                self.set_notice(s.notice_saved, NoticeKind::Success);
                 true
             }
             Err(err) => {
-                self.status_notice = Some(format!("Save failed: {err}"));
+                self.set_notice(format!("{}{err}", s.err_save_failed), NoticeKind::Error);
                 false
             }
         }
@@ -469,7 +513,8 @@ impl VellirApp {
                 self.jump_to_heading_title(h);
             }
         } else {
-            self.status_notice = Some(format!("Note not found: {note_part}"));
+            let prefix = self.locale.strings().err_note_not_found;
+            self.set_notice(format!("{prefix}{note_part}"), NoticeKind::Warning);
         }
     }
 
@@ -632,10 +677,25 @@ impl VellirApp {
         );
         self.invalidate_find_cache();
         self.refresh_find_matches(false);
-        self.status_notice = Some(format!("Replaced {count} occurrences"));
+        self.set_notice(format_replaced_count(self.locale, count), NoticeKind::Success);
     }
 
     fn handle_global_shortcuts(&mut self, ui: &mut Ui<'_>) {
+        // Font zoom shortcuts (`Cmd + =` / `Cmd + -` / `Cmd + Option + 0`)
+        if ui.shortcut_pressed(Shortcut::command('='))
+            || ui.shortcut_pressed(Shortcut::command('+'))
+        {
+            let pct = self.editor.adjust_font_scale(0.1);
+            self.set_notice(format_zoom_notice(self.locale, pct), NoticeKind::Info);
+        }
+        if ui.shortcut_pressed(Shortcut::command('-')) {
+            let pct = self.editor.adjust_font_scale(-0.1);
+            self.set_notice(format_zoom_notice(self.locale, pct), NoticeKind::Info);
+        }
+        if ui.shortcut_pressed(Shortcut::command('0').alt()) {
+            let pct = self.editor.reset_font_scale();
+            self.set_notice(format_zoom_notice(self.locale, pct), NoticeKind::Info);
+        }
         if ui.shortcut_pressed(Shortcut::command('p').shift()) {
             self.trigger_print_pdf();
         } else if ui.shortcut_pressed(Shortcut::command('p')) {
@@ -679,40 +739,43 @@ impl VellirApp {
             self.request_guarded_action(PendingAction::NewDocument, ui);
         }
 
-        // Typora-style writing & formatting shortcuts
-        if ui.shortcut_pressed(Shortcut::command('b')) {
-            self.editor.toggle_inline_wrap("**");
-        }
-        if ui.shortcut_pressed(Shortcut::command('i')) {
-            self.editor.toggle_inline_wrap("*");
-        }
-        if ui.shortcut_pressed(Shortcut::command('e')) {
-            self.editor.toggle_inline_wrap("`");
-        }
-        if ui.shortcut_pressed(Shortcut::command('x').shift()) {
-            self.editor.toggle_inline_wrap("~~");
-        }
-        if ui.shortcut_pressed(Shortcut::command('k')) {
-            self.editor.insert_link();
-        }
-        for (ch, level) in [
-            ('0', 0u8),
-            ('1', 1),
-            ('2', 2),
-            ('3', 3),
-            ('4', 4),
-            ('5', 5),
-            ('6', 6),
-        ] {
-            if ui.shortcut_pressed(Shortcut::command(ch)) {
-                self.editor.set_heading_level(level);
+        // Typora-style writing & formatting shortcuts: active ONLY when the document editor has
+        // focus (never mutate document body while typing inside Find, Replace, or Quick Open!).
+        if self.editor.is_focused() {
+            if ui.shortcut_pressed(Shortcut::command('b')) {
+                self.editor.toggle_inline_wrap("**");
+            }
+            if ui.shortcut_pressed(Shortcut::command('i')) {
+                self.editor.toggle_inline_wrap("*");
+            }
+            if ui.shortcut_pressed(Shortcut::command('e')) {
+                self.editor.toggle_inline_wrap("`");
+            }
+            if ui.shortcut_pressed(Shortcut::command('x').shift()) {
+                self.editor.toggle_inline_wrap("~~");
+            }
+            if ui.shortcut_pressed(Shortcut::command('k')) {
+                self.editor.insert_link();
+            }
+            for (ch, level) in [
+                ('0', 0u8),
+                ('1', 1),
+                ('2', 2),
+                ('3', 3),
+                ('4', 4),
+                ('5', 5),
+                ('6', 6),
+            ] {
+                if ui.shortcut_pressed(Shortcut::command(ch)) {
+                    self.editor.set_heading_level(level);
+                }
             }
         }
     }
 
     fn trigger_open_file(&self, ui: &mut Ui<'_>) {
         let mut dialog = FileDialog::open_file()
-            .title("Open Markdown File")
+            .title(self.locale.strings().dlg_open_file)
             .filter("Markdown", &["md", "markdown", "mdown", "txt"]);
         if let Some(dir) = &self.workspace_dir {
             dialog = dialog.directory(dir);
@@ -721,7 +784,7 @@ impl VellirApp {
     }
 
     fn trigger_open_folder(&self, ui: &mut Ui<'_>) {
-        let mut dialog = FileDialog::open_folder().title("Open Folder");
+        let mut dialog = FileDialog::open_folder().title(self.locale.strings().dlg_open_folder);
         if let Some(dir) = &self.workspace_dir {
             dialog = dialog.directory(dir);
         }
@@ -733,7 +796,7 @@ impl VellirApp {
             if self.has_disk_conflict(&path) {
                 self.external_conflict = true;
                 self.open_conflict_dialog = true;
-                self.status_notice = Some("Changed on disk".to_owned());
+                self.set_notice(self.locale.strings().notice_changed_on_disk, NoticeKind::Warning);
                 return false;
             }
             let ok = self.save_to_path(path);
@@ -749,7 +812,7 @@ impl VellirApp {
 
     fn trigger_save_as(&self, ui: &mut Ui<'_>) {
         let mut dialog = FileDialog::save_file()
-            .title("Save Markdown File")
+            .title(self.locale.strings().dlg_save_file)
             .file_name(self.document_name())
             .filter("Markdown", &["md", "markdown"]);
         if let Some(dir) = &self.workspace_dir {
@@ -773,7 +836,7 @@ impl VellirApp {
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled");
         let mut dialog = FileDialog::save_file()
-            .title("Export Standalone HTML")
+            .title(self.locale.strings().dlg_export_html)
             .file_name(format!("{stem}.html"))
             .filter("HTML", &["html", "htm"]);
         if let Some(dir) = self.export_base_dir() {
@@ -783,6 +846,7 @@ impl VellirApp {
     }
 
     fn export_html_to_path(&mut self, path: PathBuf) {
+        let s = self.locale.strings();
         let title = self.document_name();
         let md = self.editor.buffer.text();
         let html = render_standalone_html(
@@ -794,15 +858,16 @@ impl VellirApp {
         );
         match std::fs::write(&path, html) {
             Ok(()) => {
-                self.status_notice = Some("Exported HTML".to_owned());
+                self.set_notice(s.notice_exported_html, NoticeKind::Success);
             }
             Err(err) => {
-                self.status_notice = Some(format!("Export failed: {err}"));
+                self.set_notice(format!("{}{err}", s.err_export_failed), NoticeKind::Error);
             }
         }
     }
 
     fn trigger_print_pdf(&mut self) {
+        let s = self.locale.strings();
         let title = self.document_name();
         let md = self.editor.buffer.text();
         let html = render_standalone_html(
@@ -818,16 +883,15 @@ impl VellirApp {
                 let status = std::process::Command::new("open").arg(&tmp_path).spawn();
                 match status {
                     Ok(_) => {
-                        self.status_notice =
-                            Some("Opened print preview (Save as PDF)".to_owned());
+                        self.set_notice(s.notice_print_preview, NoticeKind::Success);
                     }
                     Err(err) => {
-                        self.status_notice = Some(format!("Print preview failed: {err}"));
+                        self.set_notice(format!("{}{err}", s.err_print_failed), NoticeKind::Error);
                     }
                 }
             }
             Err(err) => {
-                self.status_notice = Some(format!("Print export failed: {err}"));
+                self.set_notice(format!("{}{err}", s.err_print_failed), NoticeKind::Error);
             }
         }
     }
@@ -889,10 +953,12 @@ impl VellirApp {
             Appearance::Dark => Appearance::System,
         };
         ui.set_appearance(self.appearance);
+        self.editor.request_focus();
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let s = self.locale.strings();
         ui.row()
             .w_fill()
             .h(42)
@@ -911,40 +977,40 @@ impl VellirApp {
                     .icon(sidebar_icon)
                     .ghost()
                     .small()
-                    .tooltip("Toggle Sidebar (Cmd+\\)")
+                    .tooltip(s.toggle_sidebar_tip)
                     .clicked()
                 {
                     self.show_sidebar = !self.show_sidebar;
                 }
 
                 if ui
-                    .button("Open")
+                    .button(s.open_btn)
                     .icon(IconName::FolderOpen)
                     .ghost()
                     .small()
-                    .tooltip("Open File (Cmd+O)")
+                    .tooltip(s.open_file_tip)
                     .clicked()
                 {
                     self.request_guarded_action(PendingAction::OpenFileDialog, ui);
                 }
 
                 if ui
-                    .button("Folder")
+                    .button(s.folder_btn)
                     .icon(IconName::Folder)
                     .ghost()
                     .small()
-                    .tooltip("Open Folder (Cmd+Shift+O)")
+                    .tooltip(s.open_folder_tip)
                     .clicked()
                 {
                     self.trigger_open_folder(ui);
                 }
 
                 if ui
-                    .button("Save")
+                    .button(s.save_btn)
                     .icon(IconName::Save)
                     .ghost()
                     .small()
-                    .tooltip("Save (Cmd+S)")
+                    .tooltip(s.save_tip)
                     .clicked()
                 {
                     self.pending_action = None;
@@ -953,11 +1019,11 @@ impl VellirApp {
 
                 if self.external_conflict
                     && ui
-                        .button("Reload")
+                        .button(s.reload_btn)
                         .icon(IconName::Refresh)
                         .outline()
                         .small()
-                        .tooltip("File changed on disk — reload from disk")
+                        .tooltip(s.reload_tip)
                         .clicked()
                 {
                     self.request_guarded_action(PendingAction::ReloadFromDisk, ui);
@@ -982,7 +1048,7 @@ impl VellirApp {
                     .icon(IconName::Search)
                     .ghost()
                     .small()
-                    .tooltip("Find in File (Cmd+F)")
+                    .tooltip(s.find_tip)
                     .clicked()
                 {
                     if self.find_open {
@@ -997,7 +1063,7 @@ impl VellirApp {
                     .icon(IconName::Download)
                     .ghost()
                     .small()
-                    .tooltip("Export Standalone HTML (Cmd+Shift+E)")
+                    .tooltip(s.export_html_tip)
                     .clicked()
                 {
                     self.trigger_export_html(ui);
@@ -1008,7 +1074,7 @@ impl VellirApp {
                     .icon(IconName::Printer)
                     .ghost()
                     .small()
-                    .tooltip("Print / Save as PDF (Cmd+Shift+P)")
+                    .tooltip(s.print_pdf_tip)
                     .clicked()
                 {
                     self.trigger_print_pdf();
@@ -1018,13 +1084,23 @@ impl VellirApp {
                 if ui
                     .segmented(&mut mode)
                     .small()
-                    .aria_label("Editor mode")
+                    .aria_label(s.mode_aria)
                     .children(|group| {
-                        group.item(EditorMode::LivePreview, "Preview");
-                        group.item(EditorMode::Source, "Source");
+                        group.item(EditorMode::LivePreview, s.mode_preview);
+                        group.item(EditorMode::Source, s.mode_source);
                     })
                 {
                     self.editor.set_mode(mode);
+                }
+
+                if ui
+                    .button(self.locale.short_label())
+                    .ghost()
+                    .small()
+                    .tooltip(s.lang_switch_tip)
+                    .clicked()
+                {
+                    self.toggle_locale();
                 }
 
                 let theme_icon = match self.appearance {
@@ -1033,9 +1109,9 @@ impl VellirApp {
                     Appearance::Dark => IconName::Moon,
                 };
                 let theme_tip = match self.appearance {
-                    Appearance::System => "Theme: System",
-                    Appearance::Light => "Theme: Light",
-                    Appearance::Dark => "Theme: Dark",
+                    Appearance::System => s.theme_system,
+                    Appearance::Light => s.theme_light,
+                    Appearance::Dark => s.theme_dark,
                 };
                 if ui
                     .button("")
@@ -1056,6 +1132,7 @@ impl VellirApp {
             return;
         }
         let theme = ui.theme();
+        let s = self.locale.strings();
         let mut close_now = false;
         let mut step_next = false;
         let mut step_prev = false;
@@ -1081,7 +1158,7 @@ impl VellirApp {
                         .icon(toggle_icon)
                         .ghost()
                         .small()
-                        .tooltip("Toggle Replace (Cmd+Option+F)")
+                        .tooltip(s.toggle_replace_tip)
                         .clicked()
                     {
                         self.replace_open = !self.replace_open;
@@ -1089,7 +1166,7 @@ impl VellirApp {
 
                     let input = ui
                         .text_input(&mut self.find_query)
-                        .placeholder("Find in document…")
+                        .placeholder(s.find_placeholder)
                         .small()
                         .w_fill()
                         .response();
@@ -1125,7 +1202,7 @@ impl VellirApp {
                     } else {
                         ui.button("Aa").ghost().small()
                     };
-                    if case_btn.tooltip("Match Case").clicked() {
+                    if case_btn.tooltip(s.match_case_tip).clicked() {
                         self.find_case_sensitive = !self.find_case_sensitive;
                     }
 
@@ -1134,7 +1211,7 @@ impl VellirApp {
                         .icon(IconName::ChevronUp)
                         .ghost()
                         .small()
-                        .tooltip("Previous Match (Shift+Enter)")
+                        .tooltip(s.prev_match_tip)
                         .clicked()
                     {
                         step_prev = true;
@@ -1144,7 +1221,7 @@ impl VellirApp {
                         .icon(IconName::ChevronDown)
                         .ghost()
                         .small()
-                        .tooltip("Next Match (Enter)")
+                        .tooltip(s.next_match_tip)
                         .clicked()
                     {
                         step_next = true;
@@ -1155,7 +1232,7 @@ impl VellirApp {
                         .icon(IconName::Close)
                         .ghost()
                         .small()
-                        .tooltip("Close (Esc)")
+                        .tooltip(s.close_tip)
                         .clicked()
                     {
                         close_now = true;
@@ -1166,7 +1243,7 @@ impl VellirApp {
                     ui.row().w_fill().pl(32).gap(6).items_center().children(|ui| {
                         let rep = ui
                             .text_input(&mut self.replace_query)
-                            .placeholder("Replace with…")
+                            .placeholder(s.replace_placeholder)
                             .small()
                             .w_fill()
                             .response();
@@ -1176,10 +1253,10 @@ impl VellirApp {
                         if ui.key_pressed_on(&rep, Key::Escape) {
                             close_now = true;
                         }
-                        if ui.button("Replace").outline().small().clicked() {
+                        if ui.button(s.replace_btn).outline().small().clicked() {
                             do_replace = true;
                         }
-                        if ui.button("All").outline().small().clicked() {
+                        if ui.button(s.replace_all_btn).outline().small().clicked() {
                             do_replace_all = true;
                         }
                     });
@@ -1214,8 +1291,9 @@ impl VellirApp {
         let mut picked_path: Option<PathBuf> = None;
         let mut close_dialog = false;
 
+        let s = self.locale.strings();
         ui.dialog("quick_open")
-            .title("Quick Open File (Cmd+P)")
+            .title(s.quick_open_title)
             .children(|ui| {
                 // Capture Up/Down/Enter before text_input consumes them.
                 let mut move_down = ui.take_key(Key::Down);
@@ -1224,7 +1302,7 @@ impl VellirApp {
 
                 let search = ui
                     .text_input(&mut self.quick_open_query)
-                    .placeholder("Type to fuzzy-search Markdown files…")
+                    .placeholder(s.quick_open_placeholder)
                     .autofocus()
                     .response();
                 if search.changed() {
@@ -1257,12 +1335,12 @@ impl VellirApp {
                 ui.with_theme(compact, |ui| {
                     ui.scroll().w(440).h(280).gap(2).children(|ui| {
                         if self.workspace_dir.is_none() {
-                            ui.text("Open a local folder (Cmd+Shift+O) to quick-switch files.")
+                            ui.text(s.quick_open_need_folder)
                                 .text_sm()
                                 .muted()
                                 .m(8);
                         } else if visible_count == 0 {
-                            ui.text("No matching Markdown files").text_sm().muted().m(8);
+                            ui.text(s.quick_open_empty).text_sm().muted().m(8);
                         } else {
                             let mut cur = Some(self.quick_open_selected);
                             for (i, file) in matches.iter().take(visible_count).enumerate() {
@@ -1292,6 +1370,7 @@ impl VellirApp {
 
     fn show_sidebar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let s = self.locale.strings();
         ui.column()
             .fill()
             .bg(theme.surface)
@@ -1300,10 +1379,10 @@ impl VellirApp {
                     ui.segmented(&mut self.sidebar_tab)
                         .small()
                         .w_fill()
-                        .aria_label("Sidebar view")
+                        .aria_label(s.sidebar_aria)
                         .children(|group| {
-                            group.item(SidebarTab::Outline, "Outline");
-                            group.item(SidebarTab::Files, "Files");
+                            group.item(SidebarTab::Outline, s.tab_outline);
+                            group.item(SidebarTab::Files, s.tab_files);
                         });
                 });
                 ui.separator();
@@ -1316,6 +1395,7 @@ impl VellirApp {
     }
 
     fn show_outline_panel(&mut self, ui: &mut Ui<'_>) {
+        let s = self.locale.strings();
         let active_idx = self.editor.active_outline_index();
         let items: Vec<_> = self.editor.outline().to_vec();
         let mut selected = active_idx;
@@ -1325,7 +1405,7 @@ impl VellirApp {
         ui.with_theme(compact, |ui| {
             ui.scroll().fill().px(8).py(8).gap(1).children(|ui| {
                 if items.is_empty() {
-                    ui.text("No headings yet").text_sm().muted().m(8);
+                    ui.text(s.no_headings).text_sm().muted().m(8);
                 } else {
                     for (idx, item) in items.iter().enumerate() {
                         let indent = (item.level.saturating_sub(1) as f32) * 12.0;
@@ -1350,6 +1430,7 @@ impl VellirApp {
     }
 
     fn show_files_panel(&mut self, ui: &mut Ui<'_>) {
+        let s = self.locale.strings();
         let mut selected_file = self.current_file.clone();
         let mut open_path: Option<PathBuf> = None;
         let mut toggle_dir: Option<PathBuf> = None;
@@ -1383,7 +1464,7 @@ impl VellirApp {
                                 .icon(IconName::Search)
                                 .ghost()
                                 .small()
-                                .tooltip("Quick Open (Cmd+P)")
+                                .tooltip(s.quick_open_tip)
                                 .clicked()
                             {
                                 quick_open_clicked = true;
@@ -1393,7 +1474,7 @@ impl VellirApp {
                                 .icon(IconName::Refresh)
                                 .ghost()
                                 .small()
-                                .tooltip("Refresh Folder")
+                                .tooltip(s.refresh_folder_tip)
                                 .clicked()
                             {
                                 refresh_clicked = true;
@@ -1401,7 +1482,7 @@ impl VellirApp {
                         });
 
                     if self.workspace_tree.is_empty() {
-                        ui.text("No .md files in folder").text_sm().muted().m(8);
+                        ui.text(s.no_md_files).text_sm().muted().m(8);
                     } else {
                         render_file_tree_nodes(
                             ui,
@@ -1415,10 +1496,8 @@ impl VellirApp {
                     }
                 } else {
                     ui.column().p(10).gap(8).children(|ui| {
-                        ui.text("Open a local folder or Obsidian Vault to browse files.")
-                            .text_sm()
-                            .muted();
-                        if ui.button("Open Folder…").outline().small().clicked() {
+                        ui.text(s.open_folder_prompt).text_sm().muted();
+                        if ui.button(s.open_folder_btn).outline().small().clicked() {
                             open_folder_clicked = true;
                         }
                     });
@@ -1449,6 +1528,7 @@ impl VellirApp {
 
     fn show_status_bar(&self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let s = self.locale.strings();
         let (line, col) = self.editor.buffer.caret_line_col_display();
         let words = self.editor.buffer.word_count();
         let chars = self.editor.buffer.len_chars();
@@ -1470,26 +1550,34 @@ impl VellirApp {
             .items_center()
             .bg(theme.surface)
             .children(|ui| {
-                ui.text(format_args!("Ln {line}, Col {col}"))
+                ui.text(format_ln_col(self.locale, line, col))
                     .text_sm()
                     .muted();
                 if show_word_stats {
-                    ui.text(format_args!("{words} words · {chars} chars"))
+                    ui.text(format_word_stats(self.locale, words, chars))
                         .text_sm()
                         .muted();
                 }
                 if let Some(notice) = &self.status_notice {
-                    ui.text(notice).text_sm().muted().truncate();
+                    let color = match notice.kind {
+                        NoticeKind::Info => theme.muted_foreground,
+                        NoticeKind::Success => theme.success,
+                        NoticeKind::Warning => theme.warning,
+                        NoticeKind::Error => theme.danger,
+                    };
+                    ui.text(&notice.text).text_sm().text_color(color).truncate();
                 }
                 ui.spacer();
                 if show_full_path {
                     if let Some(path) = &self.current_file {
                         ui.text(path.display()).text_sm().muted().truncate();
                     } else {
-                        ui.text("Local draft").text_sm().muted();
+                        ui.text(s.local_draft).text_sm().muted();
                     }
                 }
-                ui.text(self.editor.mode.label()).text_sm().muted();
+                ui.text(self.editor.mode.label(self.locale))
+                    .text_sm()
+                    .muted();
             });
     }
 }
@@ -1564,8 +1652,10 @@ impl App for VellirApp {
             }
         }
         if let Some(notice) = self.editor.take_pending_notice() {
-            self.status_notice = Some(notice);
+            self.set_notice(notice, NoticeKind::Success);
         }
+
+        let s = self.locale.strings();
 
         // Unified unsaved-changes confirmation dialog (Quit / New / Open / Switch / Reload).
         if std::mem::take(&mut self.open_unsaved_dialog) {
@@ -1574,22 +1664,23 @@ impl App for VellirApp {
         let mut unsaved_choice: Option<&'static str> = None;
         let doc_label = self.document_name();
         ui.dialog("unsaved_changes")
-            .title("Unsaved Changes")
+            .title(s.unsaved_title)
             .children(|ui| {
                 ui.column().w(380).gap(14).children(|ui| {
                     ui.text(format_args!(
-                        "Save changes to \"{doc_label}\" before continuing?"
+                        "{}{doc_label}{}",
+                        s.unsaved_prompt_prefix, s.unsaved_prompt_suffix
                     ))
                     .text_sm();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if ui.button("Discard").danger().small().clicked() {
+                        if ui.button(s.btn_discard).danger().small().clicked() {
                             unsaved_choice = Some("discard");
                         }
                         ui.spacer();
-                        if ui.button("Cancel").ghost().small().clicked() {
+                        if ui.button(s.btn_cancel).ghost().small().clicked() {
                             unsaved_choice = Some("cancel");
                         }
-                        if ui.button("Save").primary().small().clicked() {
+                        if ui.button(s.btn_save).primary().small().clicked() {
                             unsaved_choice = Some("save");
                         }
                     });
@@ -1627,25 +1718,26 @@ impl App for VellirApp {
         }
         let mut conflict_choice: Option<&'static str> = None;
         ui.dialog("external_conflict")
-            .title("File Changed on Disk")
+            .title(s.conflict_title)
             .children(|ui| {
                 ui.column().w(420).gap(14).children(|ui| {
                     ui.text(format_args!(
-                        "\"{doc_label}\" was modified or moved outside Vellir. Choose how to proceed:"
+                        "{}{doc_label}{}",
+                        s.conflict_prompt_prefix, s.conflict_prompt_suffix
                     ))
                     .text_sm();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if ui.button("Overwrite Disk").danger().small().clicked() {
+                        if ui.button(s.btn_overwrite).danger().small().clicked() {
                             conflict_choice = Some("overwrite");
                         }
-                        if ui.button("Reload Disk").outline().small().clicked() {
+                        if ui.button(s.btn_reload_disk).outline().small().clicked() {
                             conflict_choice = Some("reload");
                         }
                         ui.spacer();
-                        if ui.button("Cancel").ghost().small().clicked() {
+                        if ui.button(s.btn_cancel).ghost().small().clicked() {
                             conflict_choice = Some("cancel");
                         }
-                        if ui.button("Save As…").primary().small().clicked() {
+                        if ui.button(s.btn_save_as).primary().small().clicked() {
                             conflict_choice = Some("save_as");
                         }
                     });
@@ -1703,27 +1795,27 @@ impl App for VellirApp {
     }
 }
 
-/// Atomically writes `bytes` to `path` via an exclusively created unique temp file in the
-/// target directory + `rename`. Resolves symlinks so saving through a symlink updates the
-/// real target instead of replacing the link with a plain file.
+/// Atomically writes `bytes` to `path` via an exclusively created short temp file in the
+/// target directory + `rename`. Resolves symlinks so saving updates the real target without
+/// replacing the link; returns an explicit error on broken symlinks.
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("symlink target no longer exists ({e})"),
+            )
+        })?,
         _ => path.to_path_buf(),
     };
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let fname = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("vellir.md");
     let prev_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
 
+    // Short temp filename independent of `target` length (supports 240+ char filenames cleanly!).
     let pid = std::process::id();
     let mut allocated = None;
     for attempt in 0u32..32 {
-        let cand = parent.join(format!(".{fname}.vellir.{pid}.{attempt}.tmp"));
+        let cand = parent.join(format!(".vellir.{pid}.{attempt}.tmp"));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1983,7 +2075,25 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&real).unwrap(), "updated");
             assert_eq!(std::fs::read_to_string(&pre_tmp).unwrap(), "untouched");
+
+            // Broken symlink should fail cleanly instead of replacing link with a regular file.
+            let broken = dir.join("broken.md");
+            std::os::unix::fs::symlink(dir.join("missing.md"), &broken).unwrap();
+            assert!(atomic_write_file(&broken, b"nope").is_err());
+            assert!(
+                std::fs::symlink_metadata(&broken)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
         }
+
+        // Long 240-char filename atomic save should succeed with short temp file name.
+        let long_name = format!("{}.md", "a".repeat(235));
+        let long_path = dir.join(long_name);
+        atomic_write_file(&long_path, b"long ok").unwrap();
+        assert_eq!(std::fs::read_to_string(&long_path).unwrap(), "long ok");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
