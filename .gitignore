@@ -1,0 +1,7 @@
+/target
+/dist
+/REVIEW*.md
+/docs/review*
+.DS_Store
+*.swp
+*.swo

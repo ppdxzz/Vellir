@@ -1,0 +1,1353 @@
+use std::ops::Range;
+
+use pulldown_cmark::{Event, HeadingLevel, Options as MdOptions, Parser, Tag, TagEnd};
+
+/// One entry in the document heading outline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub title: String,
+    pub line: usize,
+    pub byte_offset: usize,
+}
+
+/// Column alignment in a GFM table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TableAlign {
+    pub fn separator_token(self) -> &'static str {
+        match self {
+            Self::Left => ":---",
+            Self::Center => ":---:",
+            Self::Right => "---:",
+        }
+    }
+}
+
+/// Role of a line belonging to a GFM table block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableRowKind {
+    Header,
+    Separator,
+    Body,
+}
+
+/// One cell of a GFM table row with its exact byte range inside the source line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCell {
+    pub text: String,
+    /// Exact UTF-8 byte range of the trimmed cell content within its source line.
+    /// If the cell is empty, `content_range` is an empty range pointing inside the cell slot.
+    pub content_range: Range<usize>,
+    /// Full interior byte range between the cell's surrounding `|` delimiters.
+    pub slot_range: Range<usize>,
+}
+
+/// Metadata for a complete GFM table block in the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableBlock {
+    pub table_id: usize,
+    pub header_line: usize,
+    pub separator_line: usize,
+    pub last_line: usize,
+    pub col_count: usize,
+    pub alignments: Vec<TableAlign>,
+}
+
+/// Callout category for Obsidian / GitHub Alerts (`> [!NOTE]`, `> [!WARNING]`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    pub fn parse(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "note" | "info" | "todo" | "abstract" | "summary" => Some(Self::Note),
+            "tip" | "hint" | "success" | "check" | "done" => Some(Self::Tip),
+            "important" | "example" | "quote" => Some(Self::Important),
+            "warning" | "attention" | "question" | "help" => Some(Self::Warning),
+            "caution" | "danger" | "error" | "bug" | "failure" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+
+    pub fn default_title(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Tip => "Tip",
+            Self::Important => "Important",
+            Self::Warning => "Warning",
+            Self::Caution => "Caution",
+        }
+    }
+
+    pub fn icon_glyph(self) -> &'static str {
+        match self {
+            Self::Note => "ℹ",
+            Self::Tip => "✦",
+            Self::Important => "◈",
+            Self::Warning => "▲",
+            Self::Caution => "✕",
+        }
+    }
+}
+
+/// Structural classification for a single line in the document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LineKind {
+    Empty,
+    Paragraph,
+    FrontmatterFence {
+        opening: bool,
+    },
+    FrontmatterLine {
+        key: String,
+        value: String,
+    },
+    Heading {
+        level: u8,
+        prefix_bytes: usize,
+    },
+    Quote {
+        prefix_bytes: usize,
+    },
+    CalloutHeader {
+        kind: CalloutKind,
+        title: String,
+        is_last: bool,
+        prefix_bytes: usize,
+    },
+    CalloutBody {
+        kind: CalloutKind,
+        is_last: bool,
+        prefix_bytes: usize,
+    },
+    BulletItem {
+        indent: usize,
+        prefix_bytes: usize,
+    },
+    TaskItem {
+        indent: usize,
+        prefix_bytes: usize,
+        checked: bool,
+    },
+    OrderedItem {
+        indent: usize,
+        prefix_bytes: usize,
+        number: String,
+    },
+    CodeFence {
+        opening: bool,
+        lang: String,
+    },
+    CodeBlockLine {
+        lang: String,
+    },
+    MathFence {
+        opening: bool,
+        block_id: usize,
+    },
+    MathBlockLine {
+        block_id: usize,
+    },
+    SingleLineMath {
+        expr: String,
+    },
+    TableRow {
+        table_id: usize,
+        role: TableRowKind,
+        is_last_row: bool,
+        cells: Vec<TableCell>,
+        alignments: Vec<TableAlign>,
+    },
+    Image {
+        alt: String,
+        target: String,
+        max_width: Option<f32>,
+        is_wikilink: bool,
+    },
+    Rule,
+}
+
+/// Inline visual span with exact source-relative byte ranges so Live Preview can expand
+/// ONLY the span the caret is currently touching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub text: String,
+    pub style: InlineStyle,
+    /// Byte range covering delimiters + content inside the sliced text passed to `parse_inline_spans`.
+    pub full_range: Range<usize>,
+    /// Byte range covering the inner visible content (without Markdown delimiters).
+    pub inner_range: Range<usize>,
+    /// Optional resolved target (e.g. WikiLink note target or link destination).
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InlineStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub math: bool,
+    pub strikethrough: bool,
+    pub highlight: bool,
+    pub link: bool,
+    pub wikilink: bool,
+}
+
+impl InlineStyle {
+    pub fn is_plain(self) -> bool {
+        !self.bold
+            && !self.italic
+            && !self.code
+            && !self.math
+            && !self.strikethrough
+            && !self.highlight
+            && !self.link
+            && !self.wikilink
+    }
+}
+
+/// Extracts document headings with line indices using `pulldown-cmark`,
+/// skipping any leading YAML Frontmatter so `---` is never misread as a Setext heading.
+pub fn extract_outline(markdown: &str) -> Vec<OutlineItem> {
+    let mut options = MdOptions::empty();
+    options.insert(MdOptions::ENABLE_STRIKETHROUGH);
+    options.insert(MdOptions::ENABLE_TASKLISTS);
+    options.insert(MdOptions::ENABLE_TABLES);
+
+    let line_starts = compute_line_starts(markdown);
+    let fm_end_byte = frontmatter_byte_len(markdown);
+    let body = &markdown[fm_end_byte..];
+    let parser = Parser::new_ext(body, options).into_offset_iter();
+
+    let mut items = Vec::new();
+    let mut current: Option<(u8, usize, String)> = None;
+
+    for (event, range) in parser {
+        let abs_start = fm_end_byte + range.start;
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                current = Some((heading_level_num(level), abs_start, String::new()));
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, ref mut title)) = current {
+                    title.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, _, ref mut title)) = current {
+                    title.push(' ');
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((level, byte_offset, title)) = current.take() {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        let line = byte_to_line(&line_starts, byte_offset);
+                        items.push(OutlineItem {
+                            level,
+                            title: trimmed.to_owned(),
+                            line,
+                            byte_offset,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    items
+}
+
+/// Classifies every line of `markdown` and returns both per-line kinds and GFM table blocks.
+pub fn classify_document(markdown: &str) -> (Vec<LineKind>, Vec<TableBlock>) {
+    let raw_lines: Vec<&str> = markdown
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    if raw_lines.is_empty() {
+        return (vec![LineKind::Empty], Vec::new());
+    }
+
+    let mut result = vec![LineKind::Paragraph; raw_lines.len()];
+    let mut tables = Vec::new();
+    let mut in_fence: Option<(char, String)> = None;
+    let mut in_math_block: Option<usize> = None;
+    let mut next_math_block_id = 0usize;
+    let mut i = 0usize;
+
+    // 1. Detect YAML Frontmatter at line 0 (`---` ... `---`).
+    if raw_lines.len() >= 3
+        && raw_lines[0].trim() == "---"
+        && let Some(close_idx) = raw_lines[1..]
+            .iter()
+            .position(|l| l.trim() == "---" || l.trim() == "...")
+            .map(|rel| rel + 1)
+        && close_idx > 1
+    {
+        result[0] = LineKind::FrontmatterFence { opening: true };
+        for row_i in 1..close_idx {
+            let line = raw_lines[row_i];
+            let (k, v) = line
+                .split_once(':')
+                .map_or((line.trim().to_owned(), String::new()), |(a, b)| {
+                    (a.trim().to_owned(), b.trim().to_owned())
+                });
+            result[row_i] = LineKind::FrontmatterLine { key: k, value: v };
+        }
+        result[close_idx] = LineKind::FrontmatterFence { opening: false };
+        i = close_idx + 1;
+    }
+
+    while i < raw_lines.len() {
+        let line = raw_lines[i];
+        let trimmed = line.trim_start();
+
+        if let Some((fence_ch, ref fence_lang)) = in_fence {
+            if is_closing_fence(trimmed, fence_ch) {
+                in_fence = None;
+                result[i] = LineKind::CodeFence {
+                    opening: false,
+                    lang: String::new(),
+                };
+            } else {
+                result[i] = LineKind::CodeBlockLine {
+                    lang: fence_lang.clone(),
+                };
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(block_id) = in_math_block {
+            if trimmed.trim() == "$$" {
+                in_math_block = None;
+                result[i] = LineKind::MathFence {
+                    opening: false,
+                    block_id,
+                };
+            } else {
+                result[i] = LineKind::MathBlockLine { block_id };
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some((fence_ch, lang)) = parse_opening_fence(trimmed) {
+            in_fence = Some((fence_ch, lang.clone()));
+            result[i] = LineKind::CodeFence {
+                opening: true,
+                lang,
+            };
+            i += 1;
+            continue;
+        }
+
+        // Single-line display math: `$$ expr $$`
+        let trimmed_both = trimmed.trim_end();
+        if let Some(inner) = trimmed_both
+            .strip_prefix("$$")
+            .and_then(|s| s.strip_suffix("$$"))
+            .map(str::trim)
+            && !inner.is_empty()
+        {
+            result[i] = LineKind::SingleLineMath {
+                expr: inner.to_owned(),
+            };
+            i += 1;
+            continue;
+        }
+
+        // Multi-line display math block: `$$` ... `$$`
+        if trimmed_both == "$$" && raw_lines[i + 1..].iter().any(|l| l.trim() == "$$") {
+            let block_id = next_math_block_id;
+            next_math_block_id += 1;
+            in_math_block = Some(block_id);
+            result[i] = LineKind::MathFence {
+                opening: true,
+                block_id,
+            };
+            i += 1;
+            continue;
+        }
+
+        // Obsidian / GitHub Callout block: `> [!NOTE] Optional Title` + following `> ...` lines
+        if let Some((kind, title, prefix_bytes)) = parse_callout_header(line) {
+            let mut end = i + 1;
+            while end < raw_lines.len() && raw_lines[end].trim_start().starts_with('>') {
+                end += 1;
+            }
+            result[i] = LineKind::CalloutHeader {
+                kind,
+                title,
+                is_last: end == i + 1,
+                prefix_bytes,
+            };
+            for row_i in (i + 1)..end {
+                let row_line = raw_lines[row_i];
+                let indent = row_line.len() - row_line.trim_start_matches([' ', '\t']).len();
+                let after = row_line[indent..].strip_prefix('>').unwrap_or("");
+                let extra = if after.starts_with(' ') { 1 } else { 0 };
+                result[row_i] = LineKind::CalloutBody {
+                    kind,
+                    is_last: row_i + 1 == end,
+                    prefix_bytes: indent + 1 + extra,
+                };
+            }
+            i = end;
+            continue;
+        }
+
+        // Detect GFM table block: header row + separator row (+ 0 or more body rows).
+        if i + 1 < raw_lines.len()
+            && looks_like_table_row(line)
+            && let Some(alignments) = parse_table_separator(raw_lines[i + 1])
+        {
+            let header_cells = split_table_cells_with_ranges(line);
+            if !header_cells.is_empty() && !alignments.is_empty() {
+                let col_count = header_cells.len().max(alignments.len());
+                let mut norm_align = alignments;
+                norm_align.resize(col_count, TableAlign::Left);
+
+                let table_id = tables.len();
+                let mut end = i + 2;
+                while end < raw_lines.len() && looks_like_table_row(raw_lines[end]) {
+                    end += 1;
+                }
+
+                let mut hdr = header_cells;
+                pad_table_cells(&mut hdr, col_count, line.len());
+                result[i] = LineKind::TableRow {
+                    table_id,
+                    role: TableRowKind::Header,
+                    is_last_row: end == i + 2,
+                    cells: hdr,
+                    alignments: norm_align.clone(),
+                };
+
+                let sep_cells = split_table_cells_with_ranges(raw_lines[i + 1]);
+                result[i + 1] = LineKind::TableRow {
+                    table_id,
+                    role: TableRowKind::Separator,
+                    is_last_row: false,
+                    cells: sep_cells,
+                    alignments: norm_align.clone(),
+                };
+
+                for row_i in (i + 2)..end {
+                    let mut cells = split_table_cells_with_ranges(raw_lines[row_i]);
+                    pad_table_cells(&mut cells, col_count, raw_lines[row_i].len());
+                    result[row_i] = LineKind::TableRow {
+                        table_id,
+                        role: TableRowKind::Body,
+                        is_last_row: row_i + 1 == end,
+                        cells,
+                        alignments: norm_align.clone(),
+                    };
+                }
+
+                tables.push(TableBlock {
+                    table_id,
+                    header_line: i,
+                    separator_line: i + 1,
+                    last_line: end - 1,
+                    col_count,
+                    alignments: norm_align,
+                });
+
+                i = end;
+                continue;
+            }
+        }
+
+        result[i] = classify_non_code_line(line);
+        i += 1;
+    }
+
+    (result, tables)
+}
+
+/// Parses lightweight inline Markdown formatting (`**bold**`, `*italic*`, `` `code` ``,
+/// `~~strike~~`, `==highlight==`, `[[WikiLink|Alias]]`, `[label](url)`) while preserving exact
+/// byte offsets for smart Live Preview.
+pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut plain_start = 0;
+
+    let flush_plain = |spans: &mut Vec<InlineSpan>, start: usize, end: usize| {
+        if start < end {
+            spans.push(InlineSpan {
+                text: text[start..end].to_owned(),
+                style: InlineStyle::default(),
+                full_range: start..end,
+                inner_range: start..end,
+                target: None,
+            });
+        }
+    };
+
+    while i < bytes.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(rel_end) = text[i + 1..].find('`')
+            && rel_end > 0
+        {
+            flush_plain(&mut spans, plain_start, i);
+            let inner_start = i + 1;
+            let inner_end = inner_start + rel_end;
+            let full_end = inner_end + 1;
+            spans.push(InlineSpan {
+                text: text[inner_start..inner_end].to_owned(),
+                style: InlineStyle {
+                    code: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..full_end,
+                inner_range: inner_start..inner_end,
+                target: None,
+            });
+            i = full_end;
+            plain_start = i;
+            continue;
+        }
+
+        // Inline math: `$...$` (not `$$`, and non-empty without leading/trailing space)
+        if bytes[i] == b'$'
+            && !text[i..].starts_with("$$")
+            && let Some(rel_end) = text[i + 1..].find('$')
+            && rel_end > 0
+            && !text[i + 1..i + 1 + rel_end].starts_with(' ')
+            && !text[i + 1..i + 1 + rel_end].ends_with(' ')
+        {
+            flush_plain(&mut spans, plain_start, i);
+            let inner_start = i + 1;
+            let inner_end = inner_start + rel_end;
+            let full_end = inner_end + 1;
+            let formatted = crate::math::format_latex_inline(&text[inner_start..inner_end]);
+            spans.push(InlineSpan {
+                text: formatted,
+                style: InlineStyle {
+                    math: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..full_end,
+                inner_range: inner_start..inner_end,
+                target: None,
+            });
+            i = full_end;
+            plain_start = i;
+            continue;
+        }
+
+        // Obsidian highlight: ==...==
+        if text[i..].starts_with("==")
+            && let Some(rel_end) = text[i + 2..].find("==")
+            && rel_end > 0
+        {
+            flush_plain(&mut spans, plain_start, i);
+            let inner_start = i + 2;
+            let inner_end = inner_start + rel_end;
+            let full_end = inner_end + 2;
+            spans.push(InlineSpan {
+                text: text[inner_start..inner_end].to_owned(),
+                style: InlineStyle {
+                    highlight: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..full_end,
+                inner_range: inner_start..inner_end,
+                target: None,
+            });
+            i = full_end;
+            plain_start = i;
+            continue;
+        }
+
+        // Bold: **...**
+        if text[i..].starts_with("**")
+            && let Some(rel_end) = text[i + 2..].find("**")
+            && rel_end > 0
+        {
+            flush_plain(&mut spans, plain_start, i);
+            let inner_start = i + 2;
+            let inner_end = inner_start + rel_end;
+            let full_end = inner_end + 2;
+            spans.push(InlineSpan {
+                text: text[inner_start..inner_end].to_owned(),
+                style: InlineStyle {
+                    bold: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..full_end,
+                inner_range: inner_start..inner_end,
+                target: None,
+            });
+            i = full_end;
+            plain_start = i;
+            continue;
+        }
+
+        // Strikethrough: ~~...~~
+        if text[i..].starts_with("~~")
+            && let Some(rel_end) = text[i + 2..].find("~~")
+            && rel_end > 0
+        {
+            flush_plain(&mut spans, plain_start, i);
+            let inner_start = i + 2;
+            let inner_end = inner_start + rel_end;
+            let full_end = inner_end + 2;
+            spans.push(InlineSpan {
+                text: text[inner_start..inner_end].to_owned(),
+                style: InlineStyle {
+                    strikethrough: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..full_end,
+                inner_range: inner_start..inner_end,
+                target: None,
+            });
+            i = full_end;
+            plain_start = i;
+            continue;
+        }
+
+        // Obsidian WikiLink: [[Target]] or [[Target|Alias]] (not preceded by `!`)
+        if text[i..].starts_with("[[")
+            && (i == 0 || bytes[i - 1] != b'!')
+            && let Some((inner_range, target, end_idx)) = parse_wikilink_at(text, i)
+        {
+            flush_plain(&mut spans, plain_start, i);
+            spans.push(InlineSpan {
+                text: text[inner_range.clone()].to_owned(),
+                style: InlineStyle {
+                    wikilink: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..end_idx,
+                inner_range,
+                target: Some(target),
+            });
+            i = end_idx;
+            plain_start = i;
+            continue;
+        }
+
+        // Link: [label](url)
+        if bytes[i] == b'['
+            && (i == 0 || bytes[i - 1] != b'!')
+            && let Some((label_range, url, end_idx)) = parse_link_at(text, i)
+        {
+            flush_plain(&mut spans, plain_start, i);
+            spans.push(InlineSpan {
+                text: text[label_range.clone()].to_owned(),
+                style: InlineStyle {
+                    link: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..end_idx,
+                inner_range: label_range,
+                target: Some(url),
+            });
+            i = end_idx;
+            plain_start = i;
+            continue;
+        }
+
+        // Italic: *...*
+        if bytes[i] == b'*'
+            && !text[i..].starts_with("**")
+            && let Some(rel_end) = text[i + 1..].find('*')
+            && rel_end > 0
+        {
+            flush_plain(&mut spans, plain_start, i);
+            let inner_start = i + 1;
+            let inner_end = inner_start + rel_end;
+            let full_end = inner_end + 1;
+            spans.push(InlineSpan {
+                text: text[inner_start..inner_end].to_owned(),
+                style: InlineStyle {
+                    italic: true,
+                    ..InlineStyle::default()
+                },
+                full_range: i..full_end,
+                inner_range: inner_start..inner_end,
+                target: None,
+            });
+            i = full_end;
+            plain_start = i;
+            continue;
+        }
+
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    flush_plain(&mut spans, plain_start, bytes.len());
+    spans
+}
+
+/// Returns the leading syntax prefix byte count (`## `, `- `, `- [x] `, `1. `, `> `) if any.
+pub fn line_prefix_bytes(kind: &LineKind) -> usize {
+    match kind {
+        LineKind::Heading { prefix_bytes, .. }
+        | LineKind::Quote { prefix_bytes }
+        | LineKind::CalloutBody { prefix_bytes, .. }
+        | LineKind::BulletItem { prefix_bytes, .. }
+        | LineKind::TaskItem { prefix_bytes, .. }
+        | LineKind::OrderedItem { prefix_bytes, .. } => *prefix_bytes,
+        _ => 0,
+    }
+}
+
+/// Returns the byte range of the Markdown line prefix for dimming markers in Source mode.
+pub fn prefix_marker_range(kind: &LineKind) -> Option<Range<usize>> {
+    match kind {
+        LineKind::Heading { prefix_bytes, .. } => Some(0..*prefix_bytes),
+        LineKind::Quote { prefix_bytes }
+        | LineKind::CalloutHeader { prefix_bytes, .. }
+        | LineKind::CalloutBody { prefix_bytes, .. } => Some(0..*prefix_bytes),
+        LineKind::BulletItem {
+            indent,
+            prefix_bytes,
+        }
+        | LineKind::TaskItem {
+            indent,
+            prefix_bytes,
+            ..
+        }
+        | LineKind::OrderedItem {
+            indent,
+            prefix_bytes,
+            ..
+        } => Some(*indent..*prefix_bytes),
+        _ => None,
+    }
+}
+
+fn parse_callout_header(line: &str) -> Option<(CalloutKind, String, usize)> {
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = line[indent..].strip_prefix('>')?;
+    let trimmed = rest.trim_start();
+    let after_open = trimmed.strip_prefix("[!")?;
+    let close_bracket = after_open.find(']')?;
+    let tag = &after_open[..close_bracket];
+    let kind = CalloutKind::parse(tag)?;
+    let custom_title = after_open[close_bracket + 1..].trim();
+    let title = if custom_title.is_empty() {
+        kind.default_title().to_owned()
+    } else {
+        custom_title.to_owned()
+    };
+    let prefix_bytes = line.len() - after_open[close_bracket + 1..].len();
+    Some((kind, title, prefix_bytes))
+}
+
+fn looks_like_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed.contains('|')
+}
+
+/// Splits a GFM table row into cells while preserving each cell's exact byte ranges in `line`.
+pub fn split_table_cells_with_ranges(line: &str) -> Vec<TableCell> {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if start < end && bytes[start] == b'|' {
+        start += 1;
+    }
+    if end > start && bytes[end - 1] == b'|' {
+        // Keep escaped trailing `\|`
+        if end < 2 || bytes[end - 2] != b'\\' {
+            end -= 1;
+        }
+    }
+
+    let mut cells = Vec::new();
+    let mut cell_start = start;
+    let mut idx = start;
+    while idx < end {
+        if bytes[idx] == b'\\' && idx + 1 < end && bytes[idx + 1] == b'|' {
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'|' {
+            cells.push(make_table_cell(line, cell_start, idx));
+            cell_start = idx + 1;
+        }
+        idx += 1;
+    }
+    cells.push(make_table_cell(line, cell_start, end));
+    cells
+}
+
+fn make_table_cell(line: &str, slot_start: usize, slot_end: usize) -> TableCell {
+    let raw = &line[slot_start..slot_end];
+    let lead = raw.len() - raw.trim_start().len();
+    let trail = raw.len() - raw.trim_end().len();
+    let content_range = if slot_start + lead <= slot_end.saturating_sub(trail) {
+        (slot_start + lead)..(slot_end - trail)
+    } else {
+        // Empty or whitespace-only cell: stay strictly on a UTF-8 char boundary
+        // (avoids panicking inside multi-byte whitespace like U+3000 or U+00A0!).
+        let mid = if raw.starts_with(' ') {
+            (slot_start + 1).min(slot_end)
+        } else {
+            slot_start
+        };
+        mid..mid
+    };
+    let text = line[content_range.clone()].replace("\\|", "|");
+    TableCell {
+        text,
+        content_range,
+        slot_range: slot_start..slot_end,
+    }
+}
+
+/// Returns the byte length of a leading YAML Frontmatter block (`---` ... `---`/`...`)
+/// including its trailing newline, or `0` if none is present.
+pub(crate) fn frontmatter_byte_len(markdown: &str) -> usize {
+    let mut offset = 0usize;
+    let mut first_line = true;
+    let mut saw_body_line = false;
+
+    for segment in markdown.split_inclusive('\n') {
+        let trimmed = segment.trim_end_matches(['\r', '\n']).trim();
+        if first_line {
+            if trimmed != "---" {
+                return 0;
+            }
+            first_line = false;
+            offset += segment.len();
+            continue;
+        }
+        if trimmed == "---" || trimmed == "..." {
+            if saw_body_line {
+                return offset + segment.len();
+            }
+            return 0;
+        }
+        saw_body_line = true;
+        offset += segment.len();
+    }
+    0
+}
+
+fn pad_table_cells(cells: &mut Vec<TableCell>, col_count: usize, line_end: usize) {
+    while cells.len() < col_count {
+        cells.push(TableCell {
+            text: String::new(),
+            content_range: line_end..line_end,
+            slot_range: line_end..line_end,
+        });
+    }
+}
+
+fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
+    if !looks_like_table_row(line) {
+        return None;
+    }
+    let cells = split_table_cells_with_ranges(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        let c = cell.text.trim();
+        if c.is_empty() {
+            return None;
+        }
+        let left_colon = c.starts_with(':');
+        let right_colon = c.ends_with(':');
+        let inner = c.strip_prefix(':').unwrap_or(c);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
+        if inner.is_empty() || !inner.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        alignments.push(align);
+    }
+    Some(alignments)
+}
+
+fn parse_wikilink_at(text: &str, start: usize) -> Option<(Range<usize>, String, usize)> {
+    let rest = &text[start + 2..];
+    let close = rest.find("]]")?;
+    if close == 0 {
+        return None;
+    }
+    let inner = &rest[..close];
+    if inner.contains('\n') {
+        return None;
+    }
+    let end_idx = start + 2 + close + 2;
+    if let Some(pipe) = inner.find('|') {
+        let target = inner[..pipe].trim();
+        let alias_start = start + 2 + pipe + 1;
+        let alias_end = start + 2 + close;
+        if target.is_empty() || alias_start >= alias_end {
+            return None;
+        }
+        Some((alias_start..alias_end, target.to_owned(), end_idx))
+    } else {
+        let target = inner.trim();
+        if target.is_empty() {
+            return None;
+        }
+        Some(((start + 2)..(start + 2 + close), target.to_owned(), end_idx))
+    }
+}
+
+fn parse_link_at(text: &str, start: usize) -> Option<(Range<usize>, String, usize)> {
+    let rest = &text[start + 1..];
+    let close_bracket = rest.find(']')?;
+    if close_bracket == 0 {
+        return None;
+    }
+    let after_bracket = &rest[close_bracket + 1..];
+    if !after_bracket.starts_with('(') {
+        return None;
+    }
+    let close_paren = after_bracket[1..].find(')')?;
+    let label_start = start + 1;
+    let label_end = label_start + close_bracket;
+    let url = after_bracket[1..1 + close_paren].trim().to_owned();
+    let end_idx = label_end + 1 + 1 + close_paren + 1;
+    Some((label_start..label_end, url, end_idx))
+}
+
+/// Parses a standalone image line:
+/// - Standard Markdown: `![alt](path/to/image.png)` or `![alt](<path with spaces.png> "title")`
+/// - Obsidian embed: `![[image.png]]` or `![[image.png|400]]`
+fn parse_standalone_image(trimmed: &str) -> Option<LineKind> {
+    // Obsidian image embed: ![[target]] or ![[target|width]]
+    if let Some(rest) = trimmed.strip_prefix("![[")
+        && let Some(inner) = rest.strip_suffix("]]")
+        && !inner.is_empty()
+        && !inner.contains("]]")
+    {
+        let (target_raw, max_width) = if let Some(pipe) = inner.find('|') {
+            let t = inner[..pipe].trim();
+            let meta = inner[pipe + 1..].trim();
+            let w = meta
+                .split('x')
+                .next()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|&v| v > 16.0);
+            (t, w)
+        } else {
+            (inner.trim(), None)
+        };
+        if is_image_path_like(target_raw) {
+            return Some(LineKind::Image {
+                alt: target_raw.to_owned(),
+                target: target_raw.to_owned(),
+                max_width,
+                is_wikilink: true,
+            });
+        }
+    }
+
+    // Standard Markdown image: ![alt](target)
+    if let Some(rest) = trimmed.strip_prefix("![")
+        && let Some(close_bracket) = rest.find("](")
+        && trimmed.ends_with(')')
+    {
+        let alt = rest[..close_bracket].trim().to_owned();
+        let after = &rest[close_bracket + 2..rest.len() - 1].trim();
+        if !after.is_empty() {
+            let target = if let Some(inner) = after.strip_prefix('<') {
+                inner.split('>').next().unwrap_or("").trim().to_owned()
+            } else {
+                // Drop optional `"title"` suffix
+                after
+                    .split_once(" \"")
+                    .map_or(*after, |(path, _)| path)
+                    .trim()
+                    .to_owned()
+            };
+            if !target.is_empty() {
+                return Some(LineKind::Image {
+                    alt,
+                    target,
+                    max_width: None,
+                    is_wikilink: false,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn is_image_path_like(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn classify_non_code_line(line: &str) -> LineKind {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return LineKind::Empty;
+    }
+    if is_thematic_break(trimmed) {
+        return LineKind::Rule;
+    }
+    if let Some(img) = parse_standalone_image(trimmed) {
+        return img;
+    }
+
+    let hash_count = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hash_count) {
+        let after = &line[hash_count..];
+        if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+            let prefix_bytes = if after.is_empty() {
+                hash_count
+            } else {
+                hash_count + 1
+            };
+            return LineKind::Heading {
+                level: hash_count as u8,
+                prefix_bytes,
+            };
+        }
+    }
+
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = &line[indent..];
+
+    if let Some(after_gt) = rest.strip_prefix('>') {
+        let extra = if after_gt.starts_with(' ') { 1 } else { 0 };
+        return LineKind::Quote {
+            prefix_bytes: indent + 1 + extra,
+        };
+    }
+
+    for (marker, checked) in [
+        ("- [ ] ", false),
+        ("- [x] ", true),
+        ("- [X] ", true),
+        ("* [ ] ", false),
+        ("* [x] ", true),
+        ("* [X] ", true),
+    ] {
+        if rest.starts_with(marker) {
+            return LineKind::TaskItem {
+                indent,
+                prefix_bytes: indent + marker.len(),
+                checked,
+            };
+        }
+    }
+
+    for marker in ["- ", "* ", "+ "] {
+        if rest.starts_with(marker) {
+            return LineKind::BulletItem {
+                indent,
+                prefix_bytes: indent + marker.len(),
+            };
+        }
+    }
+
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && rest[digits..].starts_with(". ") {
+        return LineKind::OrderedItem {
+            indent,
+            prefix_bytes: indent + digits + 2,
+            number: rest[..digits + 1].to_owned(),
+        };
+    }
+
+    LineKind::Paragraph
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 0;
+    for ch in trimmed.chars() {
+        if ch == first {
+            count += 1;
+        } else if ch != ' ' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn parse_opening_fence(trimmed: &str) -> Option<(char, String)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim();
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    let lang = info.split_whitespace().next().unwrap_or("").to_owned();
+    Some((ch, lang))
+}
+
+fn is_closing_fence(trimmed: &str, fence_ch: char) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= 3 && trimmed[count..].trim().is_empty()
+}
+
+fn heading_level_num(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn byte_to_line(line_starts: &[usize], byte_offset: usize) -> usize {
+    match line_starts.binary_search(&byte_offset) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_extracts_cjk_headings_with_line_numbers() {
+        let doc = "# Vellir 简介\n\n正文内容\n\n## 核心特性\n### 纯 Rust 渲染\n";
+        let outline = extract_outline(doc);
+        assert_eq!(outline.len(), 3);
+        assert_eq!(outline[0].level, 1);
+        assert_eq!(outline[0].title, "Vellir 简介");
+        assert_eq!(outline[0].line, 0);
+        assert_eq!(outline[1].level, 2);
+        assert_eq!(outline[1].title, "核心特性");
+        assert_eq!(outline[1].line, 4);
+        assert_eq!(outline[2].level, 3);
+        assert_eq!(outline[2].title, "纯 Rust 渲染");
+        assert_eq!(outline[2].line, 5);
+    }
+
+    #[test]
+    fn classifies_code_fences_and_tasks() {
+        let doc = "# Title\n- [x] Done\n```rust\nlet x = 1;\n```\n---";
+        let (kinds, _) = classify_document(doc);
+        assert_eq!(
+            kinds[0],
+            LineKind::Heading {
+                level: 1,
+                prefix_bytes: 2
+            }
+        );
+        assert_eq!(
+            kinds[1],
+            LineKind::TaskItem {
+                indent: 0,
+                prefix_bytes: 6,
+                checked: true
+            }
+        );
+        assert_eq!(
+            kinds[2],
+            LineKind::CodeFence {
+                opening: true,
+                lang: "rust".into()
+            }
+        );
+        assert_eq!(
+            kinds[3],
+            LineKind::CodeBlockLine {
+                lang: "rust".into()
+            }
+        );
+        assert_eq!(
+            kinds[4],
+            LineKind::CodeFence {
+                opening: false,
+                lang: String::new()
+            }
+        );
+        assert_eq!(kinds[5], LineKind::Rule);
+    }
+
+    #[test]
+    fn classifies_gfm_table_with_exact_cell_ranges() {
+        let line0 = "| 项目 | 默认编码 | 备注 |";
+        let line1 = "| :--- | :---: | ---: |";
+        let line2 = "| claim | GBK | 历史 |";
+        let doc = format!("{line0}\n{line1}\n{line2}");
+        let (kinds, tables) = classify_document(&doc);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].col_count, 3);
+        assert_eq!(
+            tables[0].alignments,
+            vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
+        );
+        match &kinds[0] {
+            LineKind::TableRow { cells, .. } => {
+                assert_eq!(&line0[cells[0].content_range.clone()], "项目");
+                assert_eq!(&line0[cells[1].content_range.clone()], "默认编码");
+                assert_eq!(&line0[cells[2].content_range.clone()], "备注");
+            }
+            other => panic!("expected Header, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_spans_preserve_exact_source_ranges() {
+        let s = "支持 **粗体**、`代码`、==高亮==、[[笔记|别名]] 和 [官网](https://example.com)";
+        let spans = parse_inline_spans(s);
+        assert_eq!(&s[spans[1].full_range.clone()], "**粗体**");
+        assert_eq!(&s[spans[1].inner_range.clone()], "粗体");
+        assert_eq!(&s[spans[3].full_range.clone()], "`代码`");
+        assert_eq!(&s[spans[3].inner_range.clone()], "代码");
+        assert_eq!(&s[spans[5].full_range.clone()], "==高亮==");
+        assert!(spans[5].style.highlight);
+        assert_eq!(&s[spans[7].full_range.clone()], "[[笔记|别名]]");
+        assert!(spans[7].style.wikilink);
+        assert_eq!(spans[7].text, "别名");
+        assert_eq!(spans[7].target.as_deref(), Some("笔记"));
+        assert_eq!(&s[spans[9].full_range.clone()], "[官网](https://example.com)");
+        assert_eq!(&s[spans[9].inner_range.clone()], "官网");
+    }
+
+    #[test]
+    fn parses_standard_and_obsidian_images() {
+        let doc = "![架构图](assets/arch.png)\n![[Pasted image 1.png|420]]";
+        let (kinds, _) = classify_document(doc);
+        assert_eq!(
+            kinds[0],
+            LineKind::Image {
+                alt: "架构图".into(),
+                target: "assets/arch.png".into(),
+                max_width: None,
+                is_wikilink: false,
+            }
+        );
+        assert_eq!(
+            kinds[1],
+            LineKind::Image {
+                alt: "Pasted image 1.png".into(),
+                target: "Pasted image 1.png".into(),
+                max_width: Some(420.0),
+                is_wikilink: true,
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_frontmatter_callouts_and_math() {
+        let doc = "---\ntags: [rust, md]\n---\n\n> [!WARNING] 注意\n> 切勿覆盖未保存文件\n\n$$E = mc^2$$";
+        let (kinds, _) = classify_document(doc);
+        assert_eq!(kinds[0], LineKind::FrontmatterFence { opening: true });
+        assert_eq!(
+            kinds[1],
+            LineKind::FrontmatterLine {
+                key: "tags".into(),
+                value: "[rust, md]".into()
+            }
+        );
+        assert_eq!(kinds[2], LineKind::FrontmatterFence { opening: false });
+        assert!(matches!(
+            kinds[4],
+            LineKind::CalloutHeader {
+                kind: CalloutKind::Warning,
+                is_last: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            kinds[5],
+            LineKind::CalloutBody {
+                kind: CalloutKind::Warning,
+                is_last: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            kinds[7],
+            LineKind::SingleLineMath {
+                expr: "E = mc^2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn table_fullwidth_and_nbsp_cells_do_not_panic() {
+        let doc = "| H1 | H2 |\n| --- | --- |\n| \u{3000} | \u{00A0} |";
+        let (kinds, tables) = classify_document(doc);
+        assert_eq!(tables.len(), 1);
+        match &kinds[2] {
+            LineKind::TableRow { cells, .. } => {
+                assert_eq!(cells.len(), 2);
+                assert_eq!(cells[0].text, "");
+                assert_eq!(cells[1].text, "");
+            }
+            other => panic!("expected TableRow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outline_skips_yaml_frontmatter_and_preserves_line_numbers() {
+        let doc = "---\ntitle: Demo\ntags: [rust]\n---\n\n# Real Heading\n\n## Sub\n";
+        let items = extract_outline(doc);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Real Heading");
+        assert_eq!(items[0].line, 5);
+        assert_eq!(items[1].title, "Sub");
+        assert_eq!(items[1].line, 7);
+    }
+}
