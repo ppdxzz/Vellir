@@ -273,12 +273,17 @@ pub fn extract_outline(markdown: &str) -> Vec<OutlineItem> {
 }
 
 /// Classifies every line of `markdown` and returns both per-line kinds and GFM table blocks.
+#[cfg(test)]
 pub fn classify_document(markdown: &str) -> (Vec<LineKind>, Vec<TableBlock>) {
     let raw_lines: Vec<&str> = markdown
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
+    classify_lines(&raw_lines)
+}
 
+/// Classifies an already-split slice of lines without allocating a duplicate full-document String.
+pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
     if raw_lines.is_empty() {
         return (vec![LineKind::Empty], Vec::new());
     }
@@ -1059,7 +1064,7 @@ pub(crate) fn is_image_path_like(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-fn classify_non_code_line(line: &str) -> LineKind {
+pub(crate) fn classify_non_code_line(line: &str) -> LineKind {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return LineKind::Empty;

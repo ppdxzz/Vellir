@@ -2,10 +2,11 @@
 
 use std::path::Path;
 
-use pulldown_cmark::{CowStr, Event, Options as MdOptions, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options as MdOptions, Parser, Tag, TagEnd, html};
 
 use crate::images::resolve_image_path;
-use crate::markdown::{frontmatter_byte_len, is_image_path_like};
+use crate::markdown::{CalloutKind, frontmatter_byte_len, is_image_path_like};
+use crate::syntax::{TokenKind, highlight_line};
 
 /// Converts `markdown` into a clean, self-contained HTML5 document with Typora-inspired CSS
 /// and print-ready `@media print` styling for crisp macOS PDF printing.
@@ -35,8 +36,36 @@ pub fn render_standalone_html(
     let mut events = Vec::with_capacity(raw_events.len());
     let mut block_buf: Vec<Event<'_>> = Vec::new();
     let mut in_inline_block = false;
+    let mut active_fenced_code: Option<(String, String)> = None;
 
     for event in raw_events {
+        if let Some((_, buf)) = active_fenced_code.as_mut() {
+            match event {
+                Event::Text(text) => {
+                    buf.push_str(&text);
+                    continue;
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let (lang, code) = active_fenced_code.take().unwrap();
+                    let rendered = render_highlighted_code_block(&lang, &code);
+                    let html_ev = Event::Html(CowStr::from(rendered));
+                    if in_inline_block {
+                        block_buf.push(html_ev);
+                    } else {
+                        events.push(html_ev);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(ref lang))) = event {
+            let lang_str = lang.split_whitespace().next().unwrap_or("").to_owned();
+            active_fenced_code = Some((lang_str, String::new()));
+            continue;
+        }
+
         let mapped = match event {
             Event::Start(Tag::Image {
                 link_type,
@@ -94,6 +123,7 @@ pub fn render_standalone_html(
         flush_block_with_highlights(&mut block_buf, &mut events);
     }
 
+    let events = transform_callouts(events);
     let mut body_html = String::new();
     html::push_html(&mut body_html, events.into_iter());
 
@@ -119,6 +149,19 @@ pub fn render_standalone_html(
     --border: #d8dee4;
     --accent: #2563eb;
     --mark: rgba(250, 204, 21, 0.35);
+    --tok-kw: #6d28d9;
+    --tok-ty: #0369a1;
+    --tok-str: #15803d;
+    --tok-num: #b45309;
+    --tok-cmt: #6b7280;
+    --tok-fn: #1d4ed8;
+    --tok-attr: #be185d;
+    --tok-punc: #6b7280;
+    --co-note: #2f5bea;
+    --co-tip: #16a34a;
+    --co-important: #9333ea;
+    --co-warning: #d97706;
+    --co-caution: #dc2626;
   }}
   @media (prefers-color-scheme: dark) {{
     :root {{
@@ -129,6 +172,19 @@ pub fn render_standalone_html(
       --border: #2e303a;
       --accent: #60a5fa;
       --mark: rgba(245, 158, 11, 0.3);
+      --tok-kw: #c084fc;
+      --tok-ty: #38bdf8;
+      --tok-str: #86efac;
+      --tok-num: #fdba74;
+      --tok-cmt: #737a88;
+      --tok-fn: #7aa2f7;
+      --tok-attr: #f472b6;
+      --tok-punc: #8e93a0;
+      --co-note: #6b93ff;
+      --co-tip: #42b883;
+      --co-important: #c084fc;
+      --co-warning: #f59e0b;
+      --co-caution: #f87171;
     }}
   }}
   * {{ box-sizing: border-box; }}
@@ -162,12 +218,42 @@ pub fn render_standalone_html(
     overflow-x: auto;
   }}
   pre code {{ background: none; padding: 0; font-size: 13px; line-height: 1.55; }}
+  .tok-kw {{ color: var(--tok-kw); }}
+  .tok-ty {{ color: var(--tok-ty); }}
+  .tok-str {{ color: var(--tok-str); }}
+  .tok-num {{ color: var(--tok-num); }}
+  .tok-cmt {{ color: var(--tok-cmt); font-style: italic; }}
+  .tok-fn {{ color: var(--tok-fn); }}
+  .tok-attr {{ color: var(--tok-attr); }}
+  .tok-punc {{ color: var(--tok-punc); }}
   blockquote {{
     margin-left: 0;
     padding: 4px 16px;
     border-left: 3px solid var(--accent);
     color: var(--muted);
   }}
+  .vellir-callout {{
+    margin: 1em 0;
+    padding: 10px 14px;
+    border-radius: 8px;
+    border-left: 3.5px solid var(--co-accent, var(--co-note));
+    background: var(--surface);
+    background: color-mix(in srgb, var(--co-accent, var(--co-note)) 8%, var(--bg));
+  }}
+  .vellir-callout-title {{
+    font-weight: 650;
+    font-size: 0.94em;
+    color: var(--co-accent, var(--co-note));
+    margin-bottom: 4px;
+  }}
+  .vellir-callout-icon {{ margin-right: 6px; }}
+  .vellir-callout-body > :first-child {{ margin-top: 0; }}
+  .vellir-callout-body > :last-child {{ margin-bottom: 0; }}
+  .callout-note {{ --co-accent: var(--co-note); }}
+  .callout-tip {{ --co-accent: var(--co-tip); }}
+  .callout-important {{ --co-accent: var(--co-important); }}
+  .callout-warning {{ --co-accent: var(--co-warning); }}
+  .callout-caution {{ --co-accent: var(--co-caution); }}
   table {{ width: 100%; border-collapse: collapse; font-size: 14.5px; }}
   th, td {{ border: 1px solid var(--border); padding: 8px 12px; text-align: left; }}
   th {{ background: var(--surface); font-weight: 600; }}
@@ -190,9 +276,17 @@ pub fn render_standalone_html(
       --muted: #4b5563;
       --surface: #f8fafc;
       --border: #d1d5db;
+      --tok-kw: #6d28d9;
+      --tok-ty: #0369a1;
+      --tok-str: #15803d;
+      --tok-num: #b45309;
+      --tok-cmt: #6b7280;
+      --tok-fn: #1d4ed8;
+      --tok-attr: #be185d;
+      --tok-punc: #6b7280;
     }}
     body {{ padding: 0; }}
-    pre, blockquote, table, img {{ break-inside: avoid; }}
+    pre, blockquote, .vellir-callout, table, img {{ break-inside: avoid; }}
   }}
 </style>
 </head>
@@ -443,6 +537,182 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn render_highlighted_code_block(lang: &str, code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + 64);
+    if lang.is_empty() {
+        out.push_str("<pre><code>");
+    } else {
+        out.push_str("<pre><code class=\"language-");
+        out.push_str(&escape_html(lang));
+        out.push_str("\">");
+    }
+
+    for line in code.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        if lang.is_empty() || body.is_empty() {
+            out.push_str(&escape_html(body));
+        } else {
+            for tok in highlight_line(lang, body) {
+                let seg = escape_html(&body[tok.range]);
+                if let Some(cls) = token_css_class(tok.kind) {
+                    out.push_str("<span class=\"");
+                    out.push_str(cls);
+                    out.push_str("\">");
+                    out.push_str(&seg);
+                    out.push_str("</span>");
+                } else {
+                    out.push_str(&seg);
+                }
+            }
+        }
+        out.push_str(nl);
+    }
+
+    out.push_str("</code></pre>\n");
+    out
+}
+
+fn token_css_class(kind: TokenKind) -> Option<&'static str> {
+    match kind {
+        TokenKind::Plain => None,
+        TokenKind::Keyword => Some("tok-kw"),
+        TokenKind::TypeName => Some("tok-ty"),
+        TokenKind::String => Some("tok-str"),
+        TokenKind::Number => Some("tok-num"),
+        TokenKind::Comment => Some("tok-cmt"),
+        TokenKind::Function => Some("tok-fn"),
+        TokenKind::Attribute => Some("tok-attr"),
+        TokenKind::Punct => Some("tok-punc"),
+    }
+}
+
+fn callout_css_slug(kind: CalloutKind) -> &'static str {
+    match kind {
+        CalloutKind::Note => "note",
+        CalloutKind::Tip => "tip",
+        CalloutKind::Important => "important",
+        CalloutKind::Warning => "warning",
+        CalloutKind::Caution => "caution",
+    }
+}
+
+/// Converts Obsidian / GitHub Alert blockquotes (`> [!NOTE] ...`) into styled callout cards
+/// while leaving regular blockquotes untouched.
+fn transform_callouts<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
+    if !events
+        .iter()
+        .any(|e| matches!(e, Event::Start(Tag::BlockQuote(_))))
+    {
+        return events;
+    }
+    let mut out = Vec::with_capacity(events.len());
+    transform_callouts_slice(&events, &mut out);
+    out
+}
+
+fn transform_callouts_slice<'a>(events: &[Event<'a>], out: &mut Vec<Event<'a>>) {
+    let mut i = 0usize;
+    while i < events.len() {
+        if matches!(events[i], Event::Start(Tag::BlockQuote(_)))
+            && let Some(end_idx) = find_matching_blockquote_end(events, i)
+            && let Some(callout) = parse_callout_prefix(events, i + 1, end_idx)
+        {
+            let slug = callout_css_slug(callout.kind);
+            let header = format!(
+                "<div class=\"vellir-callout callout-{slug}\"><div class=\"vellir-callout-title\"><span class=\"vellir-callout-icon\">{}</span>{}</div><div class=\"vellir-callout-body\">\n",
+                callout.kind.icon_glyph(),
+                escape_html(&callout.title),
+            );
+            out.push(Event::Html(CowStr::from(header)));
+            if callout.reopen_paragraph {
+                out.push(Event::Start(Tag::Paragraph));
+            }
+            // Recursively preserve any nested callouts inside the body without extra Vec allocs.
+            transform_callouts_slice(&events[callout.body_start..end_idx], out);
+            out.push(Event::Html(CowStr::Borrowed("</div></div>\n")));
+            i = end_idx + 1;
+            continue;
+        }
+        out.push(events[i].clone());
+        i += 1;
+    }
+}
+
+fn find_matching_blockquote_end(events: &[Event<'_>], start_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ev) in events.iter().enumerate().skip(start_idx) {
+        match ev {
+            Event::Start(Tag::BlockQuote(_)) => depth += 1,
+            Event::End(TagEnd::BlockQuote(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+struct ParsedCallout {
+    kind: CalloutKind,
+    title: String,
+    body_start: usize,
+    reopen_paragraph: bool,
+}
+
+fn parse_callout_prefix(
+    events: &[Event<'_>],
+    start: usize,
+    end: usize,
+) -> Option<ParsedCallout> {
+    if start >= end || !matches!(events[start], Event::Start(Tag::Paragraph)) {
+        return None;
+    }
+    let mut idx = start + 1;
+    let mut first_line = String::new();
+    while idx < end {
+        match &events[idx] {
+            Event::Text(t) => {
+                first_line.push_str(t);
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    let trimmed = first_line.trim_start();
+    let after_open = trimmed.strip_prefix("[!")?;
+    let close_bracket = after_open.find(']')?;
+    let kind = CalloutKind::parse(&after_open[..close_bracket])?;
+    let custom_title = after_open[close_bracket + 1..].trim();
+    let title = if custom_title.is_empty() {
+        kind.default_title().to_owned()
+    } else {
+        custom_title.to_owned()
+    };
+
+    // Title line must terminate cleanly at a line break or paragraph end.
+    match events.get(idx) {
+        Some(Event::SoftBreak | Event::HardBreak) => Some(ParsedCallout {
+            kind,
+            title,
+            body_start: idx + 1,
+            reopen_paragraph: true,
+        }),
+        Some(Event::End(TagEnd::Paragraph)) => Some(ParsedCallout {
+            kind,
+            title,
+            body_start: idx + 1,
+            reopen_paragraph: false,
+        }),
+        _ => None,
+    }
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -548,5 +818,29 @@ mod tests {
         assert!(html.contains("![[笔记.pdf]]"));
         assert!(html.contains("data:image/png;base64,"));
         assert!(!html.contains(&abs_png.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn html_export_highlights_fenced_code_and_renders_callouts() {
+        let md = concat!(
+            "> [!TIP] 轻快写作\n",
+            "> 支持 ==高亮== 与正文。\n\n",
+            "> 普通引用块保持原样。\n\n",
+            "```rust\n",
+            "fn main() {\n",
+            "    let msg = \"a < b\"; // 注释\n",
+            "}\n",
+            "```\n"
+        );
+        let html = render_standalone_html("Rich", md, None, None, false);
+
+        assert!(html.contains("vellir-callout callout-tip"));
+        assert!(html.contains("轻快写作"));
+        assert!(html.contains("<mark>高亮</mark>"));
+        assert!(html.contains("<blockquote>\n<p>普通引用块保持原样。</p>\n</blockquote>"));
+        assert!(html.contains("<code class=\"language-rust\">"));
+        assert!(html.contains("<span class=\"tok-kw\">fn</span>"));
+        assert!(html.contains("<span class=\"tok-str\">&quot;a &lt; b&quot;</span>"));
+        assert!(html.contains("<span class=\"tok-cmt\">// 注释</span>"));
     }
 }

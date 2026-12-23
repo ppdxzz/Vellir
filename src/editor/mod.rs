@@ -39,6 +39,12 @@ const IMAGE_PLACEHOLDER_H: f32 = 44.0;
 const MATH_SOURCE_BAR_H: f32 = 26.0;
 const MERMAID_HEADER_H: f32 = 26.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    Wiki(String),
+    Link(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorMode {
     LivePreview,
@@ -226,14 +232,14 @@ pub struct EditorView {
     images: ImageStore,
     current_file: Option<PathBuf>,
     workspace_dir: Option<PathBuf>,
-    pending_wikilink: Option<String>,
+    pending_link: Option<LinkTarget>,
     pending_notice: Option<String>,
     preedit: String,
     preedit_cursor: Option<Range<usize>>,
     focused: bool,
     pointer_drag: PointerDrag,
     hovered_table_action: Option<TableAction>,
-    hovered_wikilink: Option<String>,
+    hovered_link: Option<LinkTarget>,
     hovered_copy_fence: Option<usize>,
     copied_fence: Option<(usize, Instant)>,
     pending_copy_text: Option<String>,
@@ -265,14 +271,14 @@ impl EditorView {
             images: ImageStore::default(),
             current_file: None,
             workspace_dir: None,
-            pending_wikilink: None,
+            pending_link: None,
             pending_notice: None,
             preedit: String::new(),
             preedit_cursor: None,
             focused: false,
             pointer_drag: PointerDrag::None,
             hovered_table_action: None,
-            hovered_wikilink: None,
+            hovered_link: None,
             hovered_copy_fence: None,
             copied_fence: None,
             pending_copy_text: None,
@@ -395,8 +401,8 @@ impl EditorView {
         }
     }
 
-    pub fn take_pending_wikilink(&mut self) -> Option<String> {
-        self.pending_wikilink.take()
+    pub fn take_pending_link(&mut self) -> Option<LinkTarget> {
+        self.pending_link.take()
     }
 
     pub fn take_pending_notice(&mut self) -> Option<String> {
@@ -463,9 +469,49 @@ impl EditorView {
     }
 
     pub fn outline(&mut self) -> &[OutlineItem] {
-        if self.outline_version != self.buffer.version() {
+        let ver = self.buffer.version();
+        if self.outline_version != ver {
+            // Fast path: if a single-line edit cannot affect any heading, skip cloning the full
+            // document and re-running `pulldown-cmark`.
+            if let Some(edit_line) = self.buffer.single_line_edit_since(self.outline_version) {
+                let touches_existing = self
+                    .outline
+                    .binary_search_by_key(&edit_line, |it| it.line)
+                    .is_ok()
+                    || (edit_line > 0
+                        && self
+                            .outline
+                            .binary_search_by_key(&(edit_line - 1), |it| it.line)
+                            .is_ok());
+                if !touches_existing {
+                    let prev_fence = self.layout.doc_id == self.buffer.doc_id()
+                        && self
+                            .layout
+                            .line_kinds
+                            .get(edit_line)
+                            .is_some_and(|k| {
+                                matches!(
+                                    k,
+                                    LineKind::CodeFence { .. } | LineKind::FrontmatterFence { .. }
+                                )
+                            });
+                    let line = self.buffer.line_text(edit_line);
+                    let t = line.trim();
+                    let may_affect_headings = prev_fence
+                        || t.starts_with('#')
+                        || t.starts_with("``")
+                        || t.starts_with("~~")
+                        || t == "..."
+                        || (!t.is_empty()
+                            && t.bytes().all(|b| matches!(b, b'=' | b'-' | b' ' | b'\t')));
+                    if !may_affect_headings {
+                        self.outline_version = ver;
+                        return &self.outline;
+                    }
+                }
+            }
             self.outline = extract_outline(&self.buffer.text()).into();
-            self.outline_version = self.buffer.version();
+            self.outline_version = ver;
         }
         &self.outline
     }
@@ -591,8 +637,8 @@ impl EditorView {
             self.bump_paint();
         }
 
-        self.hovered_wikilink = if is_hovered && ui.input().command {
-            self.wikilink_at_pointer(ui, &response)
+        self.hovered_link = if is_hovered && ui.input().command {
+            self.link_at_pointer(ui, &response)
         } else {
             None
         };
@@ -600,7 +646,7 @@ impl EditorView {
         if is_hovered {
             let cursor = if self.hovered_table_action.is_some()
                 || self.hovered_copy_fence.is_some()
-                || self.hovered_wikilink.is_some()
+                || self.hovered_link.is_some()
                 || self.is_pointer_on_task_checkbox(ui, &response)
             {
                 CursorIcon::Pointer

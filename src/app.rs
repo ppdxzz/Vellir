@@ -9,9 +9,10 @@ use cpui::{App, FileDialog, FileDialogOutcome, Frame, Key, Rect, Shortcut, Ui, W
 
 use crate::command::Command;
 use crate::config::AppConfig;
-use crate::editor::{EDITOR_AREA_TAG, EditorView};
+use crate::editor::{EDITOR_AREA_TAG, EditorView, LinkTarget};
 use crate::export::render_standalone_html;
 use crate::i18n::{format_replaced_count, format_zoom_notice};
+use crate::images::percent_decode;
 use crate::macos_menu::{NativeMenu, NativeMenuState};
 use crate::session::{AppView, DocumentSession};
 use crate::theme::{AppearanceMode, ThemeRegistry, ThemeSpec};
@@ -24,7 +25,7 @@ use crate::ui::shell::{StatusBarProps, ToolbarProps, show_status_bar, show_toolb
 use crate::ui::sidebar::{SidebarProps, show_sidebar};
 use crate::ui::welcome::{WelcomeProps, paint_welcome_hero, show_welcome};
 use crate::ui::{NoticeKind, SidebarTab, StatusNotice, THEME_SWATCH_BASE_TAG, WELCOME_LOGO_TAG};
-use crate::workspace::{FileWatcher, Workspace, atomic_write_file};
+use crate::workspace::{FileWatcher, Workspace, atomic_write_file, is_markdown_file};
 
 const GUIDE_DOC: &str = r#"---
 title: 欢迎使用 Vellir
@@ -99,7 +100,7 @@ enum PendingAction {
     NewDocument,
     OpenWelcome,
     OpenGuide,
-    OpenFile(PathBuf),
+    OpenFile(PathBuf, Option<String>),
     OpenFileDialog,
     OpenWikiLink(String),
     ReloadFromDisk,
@@ -398,12 +399,68 @@ impl VellirApp {
         }
     }
 
+    fn open_markdown_link(&mut self, raw_url: &str, ui: &mut Ui<'_>) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("mailto:")
+        {
+            let _ = std::process::Command::new("open").arg(trimmed).spawn();
+            return;
+        }
+        if let Some(anchor) = trimmed.strip_prefix('#') {
+            self.jump_to_heading_title(&percent_decode(anchor));
+            return;
+        }
+
+        let (raw_path_part, heading_part) = trimmed
+            .split_once('#')
+            .map_or((trimmed, None), |(p, h)| {
+                let decoded = percent_decode(h.trim());
+                (p, (!decoded.is_empty()).then_some(decoded))
+            });
+        let path_part = percent_decode(raw_path_part);
+        let resolved = self
+            .session
+            .file_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join(&path_part))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                self.workspace
+                    .root
+                    .as_deref()
+                    .map(|ws| ws.join(&path_part))
+                    .filter(|p| p.is_file())
+            });
+
+        if let Some(path) = resolved {
+            if is_markdown_file(&path) {
+                self.request_guarded_action(PendingAction::OpenFile(path, heading_part), ui);
+            } else {
+                let _ = std::process::Command::new("open").arg(&path).spawn();
+            }
+        } else {
+            let prefix = self.config.locale.strings().err_note_not_found;
+            self.set_notice(format!("{prefix}{path_part}"), NoticeKind::Warning);
+        }
+    }
+
     fn jump_to_heading_title(&mut self, heading: &str) {
+        let needle = heading.trim();
+        let needle_slug = slugify_heading(needle);
         let target_line = self
             .editor
             .outline()
             .iter()
-            .find(|item| item.title.eq_ignore_ascii_case(heading))
+            .find(|item| {
+                item.title.eq_ignore_ascii_case(needle)
+                    || (!needle_slug.is_empty() && slugify_heading(&item.title) == needle_slug)
+            })
             .map(|item| item.line);
         if let Some(line) = target_line {
             self.editor.jump_to_line(line);
@@ -429,7 +486,12 @@ impl VellirApp {
             PendingAction::NewDocument => self.new_document_now(),
             PendingAction::OpenWelcome => self.open_welcome_now(),
             PendingAction::OpenGuide => self.open_guide_now(),
-            PendingAction::OpenFile(path) => self.open_file_path(path),
+            PendingAction::OpenFile(path, heading) => {
+                self.open_file_path(path);
+                if let Some(h) = heading {
+                    self.jump_to_heading_title(&h);
+                }
+            }
             PendingAction::OpenFileDialog => self.trigger_open_file(ui),
             PendingAction::OpenWikiLink(target) => self.open_wikilink(&target),
             PendingAction::ReloadFromDisk => self.reload_current_from_disk_now(),
@@ -446,7 +508,7 @@ impl VellirApp {
             }
             Command::OpenFolderDialog => self.trigger_open_folder(ui),
             Command::OpenFile(path) => {
-                self.request_guarded_action(PendingAction::OpenFile(path), ui);
+                self.request_guarded_action(PendingAction::OpenFile(path, None), ui);
             }
             Command::OpenFolder(dir) => {
                 self.set_workspace_dir(dir);
@@ -1272,11 +1334,16 @@ impl App for VellirApp {
         }
 
         // Editor async notifications
-        if let Some(target) = self.editor.take_pending_wikilink() {
-            if target.trim_start().starts_with('#') {
-                self.open_wikilink(&target);
-            } else {
-                self.request_guarded_action(PendingAction::OpenWikiLink(target), ui);
+        if let Some(link) = self.editor.take_pending_link() {
+            match link {
+                LinkTarget::Wiki(target) => {
+                    if target.trim_start().starts_with('#') {
+                        self.open_wikilink(&target);
+                    } else {
+                        self.request_guarded_action(PendingAction::OpenWikiLink(target), ui);
+                    }
+                }
+                LinkTarget::Link(url) => self.open_markdown_link(&url, ui),
             }
         }
         if let Some(notice) = self.editor.take_pending_notice() {
@@ -1413,4 +1480,24 @@ fn render_main_pane(
         }
     });
     find_actions
+}
+
+fn slugify_heading(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for ch in s.trim().chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
+        } else if (ch == ' ' || ch == '-' || ch == '_') && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
 }

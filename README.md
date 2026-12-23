@@ -108,7 +108,7 @@ cargo run --release -- path/to/note.md
 | `Cmd + S` / `Cmd + Shift + S` | 保存 / 另存为 |
 | `Cmd + N` | 新建空白文档 |
 | `Cmd + =` / `Cmd + -` / `Cmd + Option + 0` | 放大字号 / 缩小字号 / 重置 100% 缩放 |
-| `F8` / `F9` | 开关专注模式 / 打字机模式 |
+| `Cmd + Shift + F` / `Cmd + Shift + T` | 开关专注模式 / 打字机模式 |
 | `Cmd + Z` / `Cmd + Shift + Z` | 撤销 / 重做 |
 
 ---

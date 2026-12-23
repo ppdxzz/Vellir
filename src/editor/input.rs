@@ -6,7 +6,9 @@ use crate::images::save_pasted_png;
 use crate::markdown::{LineKind, TableRowKind, line_prefix_bytes};
 
 use super::inline::build_row_runs;
-use super::{ActiveTableCell, EditorMode, EditorView, MERMAID_HEADER_H, PointerDrag, VisualRow};
+use super::{
+    ActiveTableCell, EditorMode, EditorView, LinkTarget, MERMAID_HEADER_H, PointerDrag, VisualRow,
+};
 
 impl EditorView {
     pub(super) fn active_table_cell(&self) -> Option<ActiveTableCell> {
@@ -183,7 +185,7 @@ impl EditorView {
         self.bump_paint();
     }
 
-    pub(super) fn wikilink_at_pointer(&self, ui: &Ui<'_>, response: &Response) -> Option<String> {
+    pub(super) fn link_at_pointer(&self, ui: &Ui<'_>, response: &Response) -> Option<LinkTarget> {
         if self.mode != EditorMode::LivePreview {
             return None;
         }
@@ -239,7 +241,10 @@ impl EditorView {
             let total_w = run.pad_left + fonts.measure(run.font, rt) + run.pad_right;
             if local_x >= x && local_x <= x + total_w {
                 if run.style.wikilink {
-                    return run.target.clone();
+                    return run.target.clone().map(LinkTarget::Wiki);
+                }
+                if run.style.link {
+                    return run.target.clone().map(LinkTarget::Link);
                 }
                 return None;
             }
@@ -315,7 +320,7 @@ impl EditorView {
 
         let over_inline_control = self.hovered_table_action.is_some()
             || self.hovered_copy_fence.is_some()
-            || self.hovered_wikilink.is_some()
+            || self.hovered_link.is_some()
             || (self.mode == EditorMode::LivePreview
                 && self.task_checkbox_line_at(local_x, local_y).is_some());
 
@@ -356,11 +361,11 @@ impl EditorView {
                         self.pointer_drag = PointerDrag::ConsumedByControl;
                         return;
                     }
-                    // Cmd+Click on an Obsidian [[WikiLink]] opens the linked note!
+                    // Cmd+Click on an Obsidian [[WikiLink]] or Markdown [label](url) opens it!
                     if ui.input().command
-                        && let Some(target) = self.hovered_wikilink.clone()
+                        && let Some(target) = self.hovered_link.clone()
                     {
-                        self.pending_wikilink = Some(target);
+                        self.pending_link = Some(target);
                         self.pointer_drag = PointerDrag::ConsumedByControl;
                         return;
                     }

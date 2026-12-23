@@ -4,7 +4,8 @@ use std::ops::Range;
 use cpui::{Font, FontSystem, Rect, TextDirection};
 
 use crate::markdown::{
-    LineKind, TableAlign, TableRowKind, classify_document, line_prefix_bytes, parse_inline_spans,
+    LineKind, TableAlign, TableRowKind, classify_lines, classify_non_code_line, line_prefix_bytes,
+    parse_inline_spans,
 };
 
 use super::inline::{
@@ -58,8 +59,25 @@ impl EditorView {
             return;
         }
 
-        let full_text = self.buffer.text();
-        let (line_kinds, tables) = classify_document(&full_text);
+        // O(1) fast path: when only a single ordinary text line was edited, re-wrap just that
+        // line in place instead of re-classifying and re-shaping the entire document.
+        if self.try_incremental_single_line_layout(
+            fonts,
+            viewport_w,
+            scale,
+            font_rev,
+            caret_line,
+        ) {
+            return;
+        }
+
+        let line_count = self.buffer.line_count();
+        let mut line_texts = Vec::with_capacity(line_count);
+        for i in 0..line_count {
+            line_texts.push(self.buffer.line_text(i));
+        }
+        let line_refs: Vec<&str> = line_texts.iter().map(String::as_str).collect();
+        let (line_kinds, tables) = classify_lines(&line_refs);
         let special_blocks = collect_special_blocks(&line_kinds);
         let active_special_block = if self.mode == EditorMode::LivePreview {
             special_blocks
@@ -69,12 +87,6 @@ impl EditorView {
         } else {
             None
         };
-
-        let line_count = self.buffer.line_count();
-        let mut line_texts = Vec::with_capacity(line_count);
-        for i in 0..line_count {
-            line_texts.push(self.buffer.line_text(i));
-        }
 
         let (content_x, content_w) = match self.mode {
             EditorMode::LivePreview => {
@@ -410,63 +422,16 @@ impl EditorView {
                 }
             }
 
-            let (font, extra_top, extra_bottom, indent_px, line_spacing) =
-                self.line_typography(kind);
-
-            y += extra_top;
-
-            let metrics = fonts.metrics(font);
-            let raw_h = (metrics.ascent + metrics.descent).max(font.size);
-            let row_h = match kind {
-                LineKind::Empty if self.mode == EditorMode::LivePreview => 13.0,
-                LineKind::FrontmatterFence { opening: false }
-                    if self.mode == EditorMode::LivePreview =>
-                {
-                    16.0
-                }
-                _ => (raw_h * line_spacing).ceil(),
-            };
-            let baseline = ((row_h - raw_h) * 0.5 + metrics.ascent).round();
-
-            let text_x = content_x + indent_px;
-            let right_pad = if matches!(
+            y = self.append_text_line_rows(
+                fonts,
+                line_idx,
                 kind,
-                LineKind::CodeBlockLine { .. } | LineKind::MathBlockLine { .. }
-            ) {
-                18.0
-            } else {
-                0.0
-            };
-            let wrap_width = (content_w - indent_px - right_pad).max(120.0);
-
-            let hanging_prefix = if self.mode == EditorMode::LivePreview {
-                line_prefix_bytes(kind).min(line_str.len())
-            } else {
-                0
-            };
-
-            let wrapped = wrap_line(fonts, font, line_str, hanging_prefix, wrap_width);
-            for (sub_idx, range) in wrapped.into_iter().enumerate() {
-                rows.push(VisualRow {
-                    line_idx,
-                    byte_range: range,
-                    y,
-                    height: row_h,
-                    baseline,
-                    text_x,
-                    font,
-                    is_first_of_line: sub_idx == 0,
-                    hanging_prefix_bytes: if sub_idx == 0 { hanging_prefix } else { 0 },
-                    table_body_index: 0,
-                    table_wrapped_cells: None,
-                    image: None,
-                    display_math: None,
-                    mermaid: None,
-                });
-                y += row_h;
-            }
-
-            y += extra_bottom;
+                line_str,
+                content_x,
+                content_w,
+                y,
+                &mut rows,
+            );
         }
 
         self.layout = LayoutCache {
@@ -492,6 +457,251 @@ impl EditorView {
             line_first_row,
         };
         self.bump_paint();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_text_line_rows(
+        &self,
+        fonts: &FontSystem,
+        line_idx: usize,
+        kind: &LineKind,
+        line_str: &str,
+        content_x: f32,
+        content_w: f32,
+        mut y: f32,
+        out: &mut Vec<VisualRow>,
+    ) -> f32 {
+        let (font, extra_top, extra_bottom, indent_px, line_spacing) = self.line_typography(kind);
+        y += extra_top;
+
+        let metrics = fonts.metrics(font);
+        let raw_h = (metrics.ascent + metrics.descent).max(font.size);
+        let row_h = match kind {
+            LineKind::Empty if self.mode == EditorMode::LivePreview => 13.0,
+            LineKind::FrontmatterFence { opening: false }
+                if self.mode == EditorMode::LivePreview =>
+            {
+                16.0
+            }
+            _ => (raw_h * line_spacing).ceil(),
+        };
+        let baseline = ((row_h - raw_h) * 0.5 + metrics.ascent).round();
+
+        let text_x = content_x + indent_px;
+        let right_pad = if matches!(
+            kind,
+            LineKind::CodeBlockLine { .. } | LineKind::MathBlockLine { .. }
+        ) {
+            18.0
+        } else {
+            0.0
+        };
+        let wrap_width = (content_w - indent_px - right_pad).max(120.0);
+
+        let hanging_prefix = if self.mode == EditorMode::LivePreview {
+            line_prefix_bytes(kind).min(line_str.len())
+        } else {
+            0
+        };
+
+        let wrapped = wrap_line(fonts, font, line_str, hanging_prefix, wrap_width);
+        for (sub_idx, range) in wrapped.into_iter().enumerate() {
+            out.push(VisualRow {
+                line_idx,
+                byte_range: range,
+                y,
+                height: row_h,
+                baseline,
+                text_x,
+                font,
+                is_first_of_line: sub_idx == 0,
+                hanging_prefix_bytes: if sub_idx == 0 { hanging_prefix } else { 0 },
+                table_body_index: 0,
+                table_wrapped_cells: None,
+                image: None,
+                display_math: None,
+                mermaid: None,
+            });
+            y += row_h;
+        }
+
+        y + extra_bottom
+    }
+
+    /// Re-layouts only a single edited text line when guaranteed equivalent to a full layout.
+    fn try_incremental_single_line_layout(
+        &mut self,
+        fonts: &FontSystem,
+        viewport_w: f32,
+        scale: f32,
+        font_rev: u64,
+        caret_line: usize,
+    ) -> bool {
+        if self.layout.doc_id != self.buffer.doc_id()
+            || self.layout.mode != self.mode
+            || (self.layout.viewport_w - viewport_w).abs() >= 0.5
+            || (self.layout.scale_factor - scale).abs() >= 0.01
+            || (self.layout.font_scale - self.font_scale).abs() >= 0.005
+            || self.layout.column_width != self.typography.column_width
+            || self.layout.line_spacing != self.typography.line_spacing
+            || self.layout.font_rev != font_rev
+        {
+            return false;
+        }
+
+        let Some(edit_line) = self.buffer.single_line_edit_since(self.layout.doc_version) else {
+            return false;
+        };
+        let line_count = self.buffer.line_count();
+        if line_count != self.layout.line_texts.len() || edit_line >= self.layout.line_kinds.len() {
+            return false;
+        }
+
+        // Never bypass if entering/leaving a collapsed Mermaid/Math block.
+        let desired_special = if self.mode == EditorMode::LivePreview {
+            self.layout
+                .special_blocks
+                .iter()
+                .find(|b| caret_line >= b.open_line && caret_line <= b.close_line)
+                .map(|b| b.open_line)
+        } else {
+            None
+        };
+        if self.layout.active_special_block != desired_special {
+            return false;
+        }
+
+        // Don't incrementally edit lines immediately adjacent to a table (could merge/split it).
+        if matches!(
+            self.layout.line_kinds.get(edit_line + 1),
+            Some(LineKind::TableRow { .. })
+        ) || edit_line
+            .checked_sub(1)
+            .and_then(|p| self.layout.line_kinds.get(p))
+            .is_some_and(|k| matches!(k, LineKind::TableRow { .. }))
+        {
+            return false;
+        }
+
+        let new_str = self.buffer.line_text(edit_line);
+        let trimmed = new_str.trim();
+        let old_kind = &self.layout.line_kinds[edit_line];
+
+        let new_kind = match old_kind {
+            LineKind::CodeBlockLine { lang } if !lang.eq_ignore_ascii_case("mermaid") => {
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    return false;
+                }
+                old_kind.clone()
+            }
+            LineKind::Empty
+            | LineKind::Paragraph
+            | LineKind::Heading { .. }
+            | LineKind::Quote { .. }
+            | LineKind::BulletItem { .. }
+            | LineKind::TaskItem { .. }
+            | LineKind::OrderedItem { .. }
+            | LineKind::Rule => {
+                // Any potential multi-line / structural syntax trigger falls back to full layout.
+                if trimmed.starts_with("```")
+                    || trimmed.starts_with("~~~")
+                    || trimmed.starts_with("$$")
+                    || trimmed == "..."
+                    || new_str.contains('|')
+                    || (trimmed.starts_with('>')
+                        && (trimmed.contains("[!")
+                            || edit_line
+                                .checked_sub(1)
+                                .and_then(|p| self.layout.line_kinds.get(p))
+                                .is_some_and(|k| {
+                                    matches!(
+                                        k,
+                                        LineKind::CalloutHeader { .. }
+                                            | LineKind::CalloutBody { .. }
+                                    )
+                                })))
+                    || (edit_line == 0 && trimmed == "---")
+                    || (edit_line > 0
+                        && edit_line < 20
+                        && self.layout.line_kinds.first() == Some(&LineKind::Rule)
+                        && new_str.contains(':'))
+                    || (!trimmed.is_empty()
+                        && trimmed
+                            .bytes()
+                            .all(|b| matches!(b, b'-' | b':' | b'=' | b' ' | b'\t')))
+                {
+                    return false;
+                }
+                let classified = classify_non_code_line(&new_str);
+                if matches!(classified, LineKind::Image { .. }) {
+                    return false;
+                }
+                classified
+            }
+            _ => return false,
+        };
+
+        let old_start = self.layout.line_first_row[edit_line];
+        let old_end = self
+            .layout
+            .line_first_row
+            .get(edit_line + 1)
+            .copied()
+            .unwrap_or(self.layout.rows.len());
+        if old_start >= old_end {
+            return false;
+        }
+
+        let (_, old_extra_top, old_extra_bottom, _, _) = self.line_typography(old_kind);
+        let slot_start_y = self.layout.rows[old_start].y - old_extra_top;
+        let old_last = &self.layout.rows[old_end - 1];
+        let old_slot_end_y = old_last.y + old_last.height + old_extra_bottom;
+
+        let mut new_rows = Vec::with_capacity(old_end - old_start + 1);
+        let new_slot_end_y = self.append_text_line_rows(
+            fonts,
+            edit_line,
+            &new_kind,
+            &new_str,
+            self.layout.content_x,
+            self.layout.content_w,
+            slot_start_y,
+            &mut new_rows,
+        );
+
+        let dy = new_slot_end_y - old_slot_end_y;
+        let old_count = old_end - old_start;
+        let new_count = new_rows.len();
+
+        let tail_start = if new_count == old_count {
+            for (dst, src) in self.layout.rows[old_start..old_end]
+                .iter_mut()
+                .zip(new_rows)
+            {
+                *dst = src;
+            }
+            old_end
+        } else {
+            let delta = new_count as isize - old_count as isize;
+            self.layout.rows.splice(old_start..old_end, new_rows);
+            for first in &mut self.layout.line_first_row[edit_line + 1..] {
+                *first = (*first as isize + delta) as usize;
+            }
+            (old_end as isize + delta) as usize
+        };
+
+        if dy.abs() > 0.0001 {
+            for row in &mut self.layout.rows[tail_start..] {
+                row.y += dy;
+            }
+            self.layout.total_height += dy;
+        }
+
+        self.layout.line_texts[edit_line] = new_str;
+        self.layout.line_kinds[edit_line] = new_kind;
+        self.layout.doc_version = self.buffer.version();
+        self.bump_paint();
+        true
     }
 
     fn line_typography(&self, kind: &LineKind) -> (Font, f32, f32, f32, f32) {
@@ -1064,5 +1274,79 @@ mod tests {
         assert_eq!(editor.first_visible_row_idx(70.0), 3);
         assert_eq!(editor.first_visible_row_idx(102.0), 3);
         assert_eq!(editor.first_visible_row_idx(103.0), 4);
+    }
+
+    #[test]
+    fn incremental_single_line_layout_matches_full_layout_and_outline_fast_path() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).expect("default font set");
+        let doc = "# Heading One\n\nShort paragraph.\n\n```rust\nlet x = 1;\n```\n\n## Heading Two\nTail line.";
+        let mut inc = EditorView::new(doc, Locale::En);
+        inc.ensure_layout(&fonts, 2.0);
+        let initial_outline = inc.outline().to_vec();
+        assert_eq!(initial_outline.len(), 2);
+
+        // 1. Typing on paragraph line 2 (growing enough to wrap onto multiple visual rows)
+        let l2_end = inc.buffer.line_content_byte_range(2).end;
+        inc.buffer.set_caret(l2_end, false);
+        inc.buffer.insert_text(
+            " Adding a long continuation sentence with plenty of words so that the paragraph wraps across multiple visual rows cleanly.",
+        );
+        inc.ensure_layout(&fonts, 2.0);
+        // Outline fast path must preserve exact headings without full re-parse.
+        assert_eq!(inc.outline(), initial_outline.as_slice());
+
+        // Compare incremental layout field-for-field against a fresh full layout of the same text!
+        let mut fresh = EditorView::new(&inc.buffer.text(), Locale::En);
+        fresh.ensure_layout(&fonts, 2.0);
+        assert_eq!(inc.layout.line_kinds, fresh.layout.line_kinds);
+        assert_eq!(inc.layout.line_texts, fresh.layout.line_texts);
+        assert_eq!(inc.layout.line_first_row, fresh.layout.line_first_row);
+        assert_eq!(inc.layout.rows.len(), fresh.layout.rows.len());
+        assert!((inc.layout.total_height - fresh.layout.total_height).abs() < 0.01);
+        for (a, b) in inc.layout.rows.iter().zip(fresh.layout.rows.iter()) {
+            assert_eq!(a.line_idx, b.line_idx);
+            assert_eq!(a.byte_range, b.byte_range);
+            assert!((a.y - b.y).abs() < 0.01);
+            assert!((a.height - b.height).abs() < 0.01);
+        }
+
+        // 2. Editing inside a Rust code block stays on incremental fast path and matches full layout.
+        let code_end = inc.buffer.line_content_byte_range(5).end;
+        inc.buffer.set_caret(code_end, false);
+        inc.buffer.insert_text(" // comment");
+        inc.ensure_layout(&fonts, 2.0);
+
+        let mut fresh2 = EditorView::new(&inc.buffer.text(), Locale::En);
+        fresh2.ensure_layout(&fonts, 2.0);
+        assert_eq!(inc.layout.rows.len(), fresh2.layout.rows.len());
+        assert!((inc.layout.total_height - fresh2.layout.total_height).abs() < 0.01);
+
+        // 3. Converting the tail line into a heading updates outline accurately.
+        let tail_start = inc.buffer.line_content_byte_range(9).start;
+        inc.buffer.set_caret(tail_start, false);
+        inc.buffer.set_heading_level(3);
+        inc.ensure_layout(&fonts, 2.0);
+        assert_eq!(inc.outline().len(), 3);
+        assert_eq!(inc.outline()[2].title, "Tail line.");
+
+        // 4. Extending a Callout on the following line and unclosing a code fence must fall back cleanly.
+        let mut co = EditorView::new("> [!NOTE] Hi\nbody", Locale::En);
+        co.ensure_layout(&fonts, 2.0);
+        let l1_start = co.buffer.line_content_byte_range(1).start;
+        co.buffer.set_caret(l1_start, false);
+        co.buffer.insert_text("> ");
+        co.ensure_layout(&fonts, 2.0);
+        assert!(matches!(
+            co.layout.line_kinds[1],
+            LineKind::CalloutBody { is_last: true, .. }
+        ));
+
+        let mut fence = EditorView::new("```\n# Hidden Heading\n```", Locale::En);
+        fence.ensure_layout(&fonts, 2.0);
+        assert!(fence.outline().is_empty());
+        fence.buffer.set_caret(3, false);
+        fence.buffer.backspace(); // "```" -> "``", exposing "# Hidden Heading"
+        assert_eq!(fence.outline().len(), 1);
+        assert_eq!(fence.outline()[0].title, "Hidden Heading");
     }
 }

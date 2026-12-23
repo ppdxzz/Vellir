@@ -36,6 +36,9 @@ pub struct DocumentBuffer {
     content_id: u64,
     saved_content_id: u64,
     version: u64,
+    /// Tracks consecutive edits confined to a single line (no `\n` added/removed) as
+    /// `(since_version, line_idx)` so layout & outline can update in O(1) while typing.
+    single_line_streak: Option<(u64, usize)>,
     cached_word_count: Cell<(u64, usize)>,
 }
 
@@ -56,6 +59,7 @@ impl DocumentBuffer {
             content_id,
             saved_content_id: content_id,
             version: 1,
+            single_line_streak: None,
             cached_word_count: Cell::new((0, 0)),
         }
     }
@@ -66,6 +70,17 @@ impl DocumentBuffer {
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// If every edit strictly after `cached_version` was confined to a single logical line
+    /// (with no newlines inserted or removed), returns that line index.
+    pub fn single_line_edit_since(&self, cached_version: u64) -> Option<usize> {
+        let (since, line) = self.single_line_streak?;
+        if cached_version >= since && cached_version < self.version {
+            Some(line)
+        } else {
+            None
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -263,6 +278,8 @@ impl DocumentBuffer {
         let range = self.selection_range();
         let start_char = self.rope.byte_to_char(range.start);
         let end_char = self.rope.byte_to_char(range.end);
+        let start_line = self.rope.char_to_line(start_char);
+        let end_line = self.rope.char_to_line(end_char);
         if start_char != end_char {
             self.rope.remove(start_char..end_char);
         }
@@ -270,7 +287,11 @@ impl DocumentBuffer {
         let new_caret = range.start + text.len();
         self.caret = new_caret;
         self.anchor = new_caret;
-        self.mark_edited();
+        if start_line == end_line && !text.contains('\n') {
+            self.mark_edited_single_line(start_line);
+        } else {
+            self.mark_edited();
+        }
     }
 
     /// Inserts a newline with light Markdown list continuation (`- `, `* `, `- [ ] `, `1. `, `> `).
@@ -297,7 +318,7 @@ impl DocumentBuffer {
                     self.rope.remove(start_char..end_char);
                     self.caret = range.start;
                     self.anchor = range.start;
-                    self.mark_edited();
+                    self.mark_edited_single_line(line_idx);
                 }
             }
         } else {
@@ -316,11 +337,17 @@ impl DocumentBuffer {
         self.push_undo();
         let end_char = self.rope.byte_to_char(self.caret);
         let start_char = end_char - 1;
+        let removed_nl = self.rope.char(start_char) == '\n';
+        let line_idx = self.rope.char_to_line(start_char);
         let new_caret = self.rope.char_to_byte(start_char);
         self.rope.remove(start_char..end_char);
         self.caret = new_caret;
         self.anchor = new_caret;
-        self.mark_edited();
+        if !removed_nl {
+            self.mark_edited_single_line(line_idx);
+        } else {
+            self.mark_edited();
+        }
     }
 
     pub fn delete_forward(&mut self) {
@@ -334,8 +361,14 @@ impl DocumentBuffer {
         self.push_undo();
         let start_char = self.rope.byte_to_char(self.caret);
         let end_char = start_char + 1;
+        let removed_nl = self.rope.char(start_char) == '\n';
+        let line_idx = self.rope.char_to_line(start_char);
         self.rope.remove(start_char..end_char);
-        self.mark_edited();
+        if !removed_nl {
+            self.mark_edited_single_line(line_idx);
+        } else {
+            self.mark_edited();
+        }
     }
 
     pub fn delete_selection(&mut self) -> String {
@@ -347,10 +380,16 @@ impl DocumentBuffer {
         self.push_undo();
         let start_char = self.rope.byte_to_char(range.start);
         let end_char = self.rope.byte_to_char(range.end);
+        let start_line = self.rope.char_to_line(start_char);
+        let end_line = self.rope.char_to_line(end_char);
         self.rope.remove(start_char..end_char);
         self.caret = range.start;
         self.anchor = range.start;
-        self.mark_edited();
+        if start_line == end_line {
+            self.mark_edited_single_line(start_line);
+        } else {
+            self.mark_edited();
+        }
         removed
     }
 
@@ -555,6 +594,8 @@ impl DocumentBuffer {
         self.push_undo();
         let s_char = self.rope.byte_to_char(start);
         let e_char = self.rope.byte_to_char(end);
+        let start_line = self.rope.char_to_line(s_char);
+        let end_line = self.rope.char_to_line(e_char);
         if s_char != e_char {
             self.rope.remove(s_char..e_char);
         }
@@ -562,7 +603,11 @@ impl DocumentBuffer {
         let new_pos = start + norm.len();
         self.anchor = new_pos;
         self.caret = new_pos;
-        self.mark_edited();
+        if start_line == end_line && !norm.contains('\n') {
+            self.mark_edited_single_line(start_line);
+        } else {
+            self.mark_edited();
+        }
     }
 
     /// Replaces every occurrence of `query` with `replacement` in a single atomic undo step.
@@ -595,30 +640,37 @@ impl DocumentBuffer {
     /// or inserts a paired delimiter with the caret placed inside when nothing is selected.
     pub fn toggle_inline_wrap(&mut self, marker: &str) {
         let mlen = marker.len();
+        let mchars = marker.chars().count();
         let range = self.selection_range();
-        let doc = self.rope.to_string();
+        let s_char = self.rope.byte_to_char(range.start);
+        let e_char = self.rope.byte_to_char(range.end);
+        let start_line = self.rope.char_to_line(s_char);
+        let end_line = self.rope.char_to_line(e_char);
+        let single_line = start_line == end_line && !marker.contains('\n');
 
-        // UTF-8 safe prefix/suffix check (never slices inside multi-byte CJK/Emoji characters!).
-        if doc[..range.start].ends_with(marker) && doc[range.end..].starts_with(marker) {
+        // UTF-8 safe prefix/suffix check directly on Rope slices (zero full-doc String clone!).
+        let has_before = s_char >= mchars && self.rope.slice(s_char - mchars..s_char) == marker;
+        let has_after =
+            e_char + mchars <= self.rope.len_chars() && self.rope.slice(e_char..e_char + mchars) == marker;
+        if has_before && has_after {
             self.push_undo();
             let outer_start = range.start - mlen;
-            let outer_end = range.end + mlen;
-            let inner = doc[range.clone()].to_owned();
-            let s_char = self.rope.byte_to_char(outer_start);
-            let e_char = self.rope.byte_to_char(outer_end);
-            self.rope.remove(s_char..e_char);
-            self.rope.insert(s_char, &inner);
+            let inner = self.rope.slice(s_char..e_char).to_string();
+            self.rope.remove(s_char - mchars..e_char + mchars);
+            self.rope.insert(s_char - mchars, &inner);
             self.anchor = outer_start;
             self.caret = outer_start + inner.len();
-            self.mark_edited();
+            if single_line {
+                self.mark_edited_single_line(start_line);
+            } else {
+                self.mark_edited();
+            }
             return;
         }
 
         self.push_undo();
-        let inner = doc[range.clone()].to_owned();
+        let inner = self.rope.slice(s_char..e_char).to_string();
         let wrapped = format!("{marker}{inner}{marker}");
-        let s_char = self.rope.byte_to_char(range.start);
-        let e_char = self.rope.byte_to_char(range.end);
         if s_char != e_char {
             self.rope.remove(s_char..e_char);
         }
@@ -631,7 +683,11 @@ impl DocumentBuffer {
             self.anchor = range.start + mlen;
             self.caret = range.start + mlen + inner.len();
         }
-        self.mark_edited();
+        if single_line {
+            self.mark_edited_single_line(start_line);
+        } else {
+            self.mark_edited();
+        }
     }
 
     /// Wraps the current selection in `[selection](url)` (selecting `url`), or inserts `[](url)`
@@ -642,6 +698,8 @@ impl DocumentBuffer {
         self.push_undo();
         let s_char = self.rope.byte_to_char(range.start);
         let e_char = self.rope.byte_to_char(range.end);
+        let start_line = self.rope.char_to_line(s_char);
+        let end_line = self.rope.char_to_line(e_char);
         if s_char != e_char {
             self.rope.remove(s_char..e_char);
         }
@@ -657,7 +715,11 @@ impl DocumentBuffer {
             self.anchor = url_start;
             self.caret = url_end;
         }
-        self.mark_edited();
+        if start_line == end_line {
+            self.mark_edited_single_line(start_line);
+        } else {
+            self.mark_edited();
+        }
     }
 
     /// Sets the Markdown heading level (`1..=6`) on the caret's current line, or removes any
@@ -699,7 +761,7 @@ impl DocumentBuffer {
         let new_caret = line_range.start + new_prefix.len() + body_col.min(body.len());
         self.caret = new_caret;
         self.anchor = new_caret;
-        self.mark_edited();
+        self.mark_edited_single_line(line_idx);
     }
 
     /// Inserts an empty GFM table row directly below `after_line` and moves the caret into its
@@ -883,10 +945,22 @@ impl DocumentBuffer {
         self.caret = self.clamp_to_char_boundary(snap.caret);
         self.anchor = self.clamp_to_char_boundary(snap.anchor);
         self.content_id = snap.content_id;
+        self.single_line_streak = None;
         self.bump_version();
     }
 
     fn mark_edited(&mut self) {
+        self.single_line_streak = None;
+        self.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
+        self.bump_version();
+    }
+
+    fn mark_edited_single_line(&mut self, line_idx: usize) {
+        let prev_ver = self.version;
+        self.single_line_streak = match self.single_line_streak {
+            Some((since, prev_line)) if prev_line == line_idx => Some((since, line_idx)),
+            _ => Some((prev_ver, line_idx)),
+        };
         self.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
         self.bump_version();
     }
@@ -1203,5 +1277,38 @@ mod tests {
         let buf2 = DocumentBuffer::new("Aİ 中İ aİb");
         assert!(buf2.find_matches("ai", false).is_empty());
         assert!(buf2.find_matches("中i", false).is_empty());
+    }
+
+    #[test]
+    fn single_line_edit_streak_tracks_and_invalidates_accurately() {
+        let mut buf = DocumentBuffer::new("line 0\nline 1\nline 2");
+        let v0 = buf.version();
+        assert_eq!(buf.single_line_edit_since(v0), None);
+
+        // Consecutive edits on line 1 preserve the streak since v0.
+        let l1_start = buf.line_content_byte_range(1).start;
+        buf.set_caret(l1_start, false);
+        buf.insert_text("A");
+        let v1 = buf.version();
+        buf.insert_text("B");
+        assert_eq!(buf.single_line_edit_since(v0), Some(1));
+        assert_eq!(buf.single_line_edit_since(v1), Some(1));
+
+        // Moving to line 2 starts a fresh streak from v2; older v0 consumer must fall back.
+        let v2 = buf.version();
+        let l2_start = buf.line_content_byte_range(2).start;
+        buf.set_caret(l2_start, false);
+        buf.insert_text("C");
+        assert_eq!(buf.single_line_edit_since(v2), Some(2));
+        assert_eq!(buf.single_line_edit_since(v0), None);
+
+        // Inserting a newline or undoing always clears the single-line streak.
+        let v3 = buf.version();
+        buf.insert_text("\n");
+        assert_eq!(buf.single_line_edit_since(v3), None);
+
+        let v4 = buf.version();
+        assert!(buf.undo());
+        assert_eq!(buf.single_line_edit_since(v4), None);
     }
 }
