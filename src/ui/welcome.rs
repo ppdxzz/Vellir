@@ -270,24 +270,26 @@ pub fn paint_welcome_hero(frame: &mut Frame<'_>, rect: Rect, spec: ThemeSpec, lo
         rect,
     );
 
-    // Minimalist geometric "V" folded-vellum vector mark
+    // 沿用应用图标的 V 字比例和光标位置，颜色随主题变化。
     let mut left_wing = Path::new();
     left_wing
-        .move_to(bx + 16.0, by + 17.0)
-        .line_to(bx + 24.0, by + 17.0)
-        .line_to(bx + 31.0, by + 39.5)
-        .line_to(bx + 26.2, by + 42.5)
+        .move_to(bx + 13.0, by + 14.0)
+        .line_to(bx + 21.0, by + 14.0)
+        .line_to(bx + 30.0, by + 38.5)
+        .line_to(bx + 27.0, by + 44.0)
+        .line_to(bx + 26.0, by + 44.0)
         .close();
     frame.fill_path(&left_wing, FillRule::NonZero, spec.heading, rect);
 
     let mut right_wing = Path::new();
     right_wing
-        .move_to(bx + 42.0, by + 17.0)
-        .line_to(bx + 34.5, by + 17.0)
-        .line_to(bx + 27.5, by + 39.5)
-        .line_to(bx + 31.8, by + 42.5)
+        .move_to(bx + 45.0, by + 14.0)
+        .line_to(bx + 37.0, by + 14.0)
+        .line_to(bx + 26.5, by + 44.0)
+        .line_to(bx + 32.0, by + 44.0)
         .close();
     frame.fill_path(&right_wing, FillRule::NonZero, theme.accent, rect);
+    frame.rounded(Rect::new(bx + 40.0, by + 35.0, 2.0, 8.5), 1.0, theme.accent);
 
     // Wordmark
     let title_font = Font::ui(27.0).bold();
