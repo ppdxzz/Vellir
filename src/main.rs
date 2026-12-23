@@ -1,47 +1,26 @@
 mod app;
 mod buffer;
+mod command;
+mod config;
 mod editor;
 mod export;
 mod i18n;
 mod images;
+mod macos_menu;
 mod markdown;
 mod math;
 mod mermaid;
+mod session;
 mod syntax;
+mod theme;
+mod ui;
+mod workspace;
 
-use cpui::{Appearance, Color, Options, Theme};
+use cpui::Options;
 
 use crate::app::VellirApp;
-
-fn light_theme() -> Theme {
-    let accent = Color::hex(0x3b6cf5);
-    Theme {
-        background: Color::hex(0xfcfcfa),
-        surface: Color::hex(0xf5f5f2),
-        foreground: Color::hex(0x1f2328),
-        muted: Color::hex(0xebebe6),
-        muted_foreground: Color::hex(0x6b7280),
-        border: Color::hex(0xe2e2dc),
-        border_strong: Color::hex(0xc9c9c0),
-        selection: accent.alpha(0.18),
-        ..Theme::light().with_accent(accent)
-    }
-}
-
-fn dark_theme() -> Theme {
-    let accent = Color::hex(0x5b8def);
-    Theme {
-        background: Color::hex(0x161619),
-        surface: Color::hex(0x1b1b1f),
-        foreground: Color::hex(0xe4e4e7),
-        muted: Color::hex(0x232329),
-        muted_foreground: Color::hex(0x8e8e98),
-        border: Color::hex(0x2b2b33),
-        border_strong: Color::hex(0x3d3d48),
-        selection: accent.alpha(0.26),
-        ..Theme::dark().with_accent(accent)
-    }
-}
+use crate::config::AppConfig;
+use crate::theme::{BuiltinTheme, ThemeRegistry};
 
 fn main() -> Result<(), cpui::Error> {
     let initial_path = std::env::args_os()
@@ -49,12 +28,25 @@ fn main() -> Result<(), cpui::Error> {
         .find(|arg| !arg.to_string_lossy().starts_with("-psn_"))
         .map(std::path::PathBuf::from);
 
+    let config = AppConfig::load();
+    let mut themes = ThemeRegistry::new();
+    if let Some(dir) = AppConfig::themes_dir() {
+        themes.reload_custom_themes(&dir);
+    }
+
+    let light_spec = themes.resolve_key(&config.light_theme, BuiltinTheme::Paper);
+    let dark_spec = themes.resolve_key(&config.dark_theme, BuiltinTheme::Graphite);
+
     let options = Options::new("Vellir")
-        .size(1160, 760)
+        .size(1200, 780)
         .min_size(680, 460)
         .centered()
-        .appearance(Appearance::System)
-        .themes(light_theme(), dark_theme());
+        .integrated_title_bar(true)
+        .appearance(config.appearance.to_cpui())
+        .themes(light_spec.ui, dark_spec.ui);
 
-    cpui::run(options, VellirApp::with_initial_path(initial_path))
+    cpui::run(
+        options,
+        VellirApp::with_config_and_path(config, themes, initial_path),
+    )
 }

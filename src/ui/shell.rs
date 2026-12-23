@@ -1,0 +1,219 @@
+//! Unified macOS integrated titlebar and quiet status bar.
+
+use cpui::{Align, IconName, Ui};
+
+use crate::command::Command;
+use crate::editor::EditorMode;
+use crate::i18n::{Locale, format_ln_col, format_word_stats};
+use crate::session::AppView;
+use crate::theme::{ThemeSpec, TypographyConfig};
+use crate::ui::overlays::{AppearanceDialogProps, render_appearance_panel_content};
+use crate::ui::{NoticeKind, StatusNotice};
+
+pub struct ToolbarProps<'a> {
+    pub view: AppView,
+    pub locale: Locale,
+    pub spec: ThemeSpec,
+    pub can_show_sidebar: bool,
+    pub show_sidebar: bool,
+    pub doc_name: &'a str,
+    pub is_dirty: bool,
+    pub external_conflict: bool,
+    pub mode: EditorMode,
+    pub scrolled: bool,
+    pub appearance: &'a AppearanceDialogProps<'a>,
+}
+
+pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Command>) {
+    let s = props.locale.strings();
+    let in_editor = props.view == AppView::Editor;
+    let theme = props.spec.ui;
+    let insets = ui.title_bar_insets();
+    let bar_h = insets.height.max(40.0);
+    let pad_l = if insets.left > 0.0 {
+        insets.left + 8.0
+    } else {
+        12.0
+    };
+    let pad_r = insets.right + 12.0;
+
+    let mut palette_resp = None;
+
+    ui.row()
+        .w_fill()
+        .h(bar_h)
+        .pl(pad_l)
+        .pr(pad_r)
+        .gap(4)
+        .items_center()
+        .bg(theme.background)
+        .drag_window()
+        .children(|ui| {
+            if props.can_show_sidebar {
+                let sidebar_icon = if props.show_sidebar {
+                    IconName::Sidebar
+                } else {
+                    IconName::SidebarCollapsed
+                };
+                if ui
+                    .button("")
+                    .icon(sidebar_icon)
+                    .ghost()
+                    .small()
+                    .tooltip(s.toggle_sidebar_tip)
+                    .clicked()
+                {
+                    out.push(Command::ToggleSidebar);
+                }
+            }
+
+            if in_editor {
+                if ui
+                    .button("")
+                    .icon(IconName::Plus)
+                    .ghost()
+                    .small()
+                    .tooltip(s.new_doc_tip)
+                    .clicked()
+                {
+                    out.push(Command::NewDocument);
+                }
+
+                if props.external_conflict
+                    && ui
+                        .button(s.reload_btn)
+                        .icon(IconName::Refresh)
+                        .outline()
+                        .small()
+                        .tooltip(s.reload_tip)
+                        .clicked()
+                {
+                    out.push(Command::ReloadFromDisk);
+                }
+            }
+
+            ui.spacer();
+
+            if in_editor {
+                let dirty_mark = if props.is_dirty { " •" } else { "" };
+                ui.text(format_args!("{}{dirty_mark}", props.doc_name))
+                    .text_sm()
+                    .font_bold()
+                    .text_color(theme.foreground.alpha(0.84))
+                    .truncate();
+            }
+
+            ui.spacer();
+
+            if in_editor {
+                if ui
+                    .button("")
+                    .icon(IconName::Search)
+                    .ghost()
+                    .small()
+                    .tooltip(s.find_tip)
+                    .clicked()
+                {
+                    out.push(Command::ToggleFind);
+                }
+
+                let mode_btn = match props.mode {
+                    EditorMode::Source => ui.button("").icon(IconName::Code).outline().small(),
+                    EditorMode::LivePreview => ui.button("").icon(IconName::Code).ghost().small(),
+                };
+                if mode_btn.tooltip(s.toggle_mode_tip).clicked() {
+                    out.push(Command::ToggleMode);
+                }
+            }
+
+            palette_resp = Some(
+                ui.button("")
+                    .icon(IconName::Palette)
+                    .ghost()
+                    .small()
+                    .tooltip(s.appearance_tip)
+                    .response(),
+            );
+        });
+
+    if let Some(trigger) = palette_resp {
+        ui.popover(&trigger)
+            .align(Align::End)
+            .w(348)
+            .children(|ui| {
+                render_appearance_panel_content(ui, props.appearance, out);
+            });
+    }
+
+    // Seamless paper canvas when at top; whisper-thin hairline only after scrolling.
+    if in_editor && props.scrolled {
+        ui.separator();
+    }
+}
+
+pub struct StatusBarProps<'a> {
+    pub locale: Locale,
+    pub spec: ThemeSpec,
+    pub line: usize,
+    pub col: usize,
+    pub words: usize,
+    pub chars: usize,
+    pub mode: EditorMode,
+    pub typography: TypographyConfig,
+    pub notice: Option<&'a StatusNotice>,
+    pub approx_win_w: f32,
+}
+
+pub fn show_status_bar(ui: &mut Ui<'_>, props: &StatusBarProps<'_>) {
+    let theme = props.spec.ui;
+    let s = props.locale.strings();
+    let show_word_stats = props.approx_win_w >= 680.0;
+    let quiet = theme.muted_foreground.alpha(0.74);
+
+    ui.separator();
+    ui.row()
+        .w_fill()
+        .h(26)
+        .px(14)
+        .gap(12)
+        .items_center()
+        .bg(theme.background)
+        .children(|ui| {
+            ui.text(format_ln_col(props.locale, props.line, props.col))
+                .text_sm()
+                .text_color(quiet);
+
+            if let Some(notice) = props.notice {
+                let color = match notice.kind {
+                    NoticeKind::Info => theme.muted_foreground,
+                    NoticeKind::Success => theme.success,
+                    NoticeKind::Warning => theme.warning,
+                    NoticeKind::Error => theme.danger,
+                };
+                ui.text(&notice.text).text_sm().text_color(color).truncate();
+            }
+
+            ui.spacer();
+
+            if props.typography.focus_mode {
+                ui.text(s.focus_badge)
+                    .text_sm()
+                    .text_color(theme.accent.alpha(0.88));
+            }
+            if props.typography.typewriter_mode {
+                ui.text(s.typewriter_badge)
+                    .text_sm()
+                    .text_color(theme.accent.alpha(0.88));
+            }
+
+            if show_word_stats {
+                ui.text(format_word_stats(props.locale, props.words, props.chars))
+                    .text_sm()
+                    .text_color(quiet);
+            }
+
+            ui.text(props.mode.label(props.locale))
+                .text_sm()
+                .text_color(quiet);
+        });
+}

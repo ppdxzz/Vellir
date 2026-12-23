@@ -1,0 +1,657 @@
+mod inline;
+mod input;
+mod layout;
+mod paint;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cpui::{CursorIcon, Font, Key, Rect, Response, Sizing, Ui};
+
+use crate::buffer::DocumentBuffer;
+use crate::i18n::Locale;
+use crate::images::ImageStore;
+use crate::markdown::{
+    InlineStyle, LineKind, OutlineItem, TableAlign, TableBlock, TableRowKind, extract_outline,
+    line_prefix_bytes,
+};
+use crate::theme::{BuiltinTheme, ColumnWidth, LineSpacing, ThemeSpec, TypographyConfig};
+
+pub const EDITOR_AREA_TAG: u32 = 1;
+
+const TOP_PADDING: f32 = 36.0;
+const BOTTOM_PADDING: f32 = 160.0;
+const SOURCE_GUTTER_WIDTH: f32 = 52.0;
+const HORIZONTAL_MARGIN: f32 = 52.0;
+const BODY_FONT_SIZE: f32 = 15.0;
+const SOURCE_FONT_SIZE: f32 = 13.5;
+const CODE_FONT_SIZE: f32 = 13.0;
+const TABLE_FONT_SIZE: f32 = 13.0;
+const TABLE_ROW_HEIGHT: f32 = 32.0;
+const TABLE_TOP_GAP: f32 = 28.0;
+const TABLE_TOOLBAR_H: f32 = 24.0;
+const IMAGE_MAX_HEIGHT: f32 = 640.0;
+const IMAGE_SOURCE_BAR_H: f32 = 26.0;
+const IMAGE_PLACEHOLDER_H: f32 = 44.0;
+const MATH_SOURCE_BAR_H: f32 = 26.0;
+const MERMAID_HEADER_H: f32 = 26.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorMode {
+    LivePreview,
+    Source,
+}
+
+impl EditorMode {
+    pub fn label(self, locale: Locale) -> &'static str {
+        let s = locale.strings();
+        match self {
+            Self::LivePreview => s.mode_preview_full,
+            Self::Source => s.mode_source_full,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ImageDisplay {
+    resolved_path: Option<PathBuf>,
+    phys_w: u32,
+    phys_h: u32,
+    img_w: f32,
+    img_h: f32,
+    alt: String,
+    target: String,
+}
+
+#[derive(Debug, Clone)]
+struct DisplayMathVisual {
+    expr: String,
+    formula_h: f32,
+    single_line: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MermaidVisual {
+    source: String,
+    diagram_h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpecialBlockRange {
+    open_line: usize,
+    close_line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct VisualRow {
+    line_idx: usize,
+    /// Byte range within the logical line (excluding trailing `\n`).
+    byte_range: Range<usize>,
+    /// Top y in document coordinates (before scroll).
+    y: f32,
+    height: f32,
+    /// Baseline offset relative to `y`.
+    baseline: f32,
+    /// Left x of the line's main body text in canvas-local coordinates.
+    text_x: f32,
+    font: Font,
+    is_first_of_line: bool,
+    /// Leading prefix byte count drawn in the hanging left gutter when active in Live Preview.
+    hanging_prefix_bytes: usize,
+    /// For rendered table body rows: 0-based body row index for subtle zebra striping.
+    table_body_index: usize,
+    /// Multi-line wrapped plain cell lines for wide table rows (allocated only when any cell wraps).
+    table_wrapped_cells: Option<Vec<Vec<String>>>,
+    /// For standalone image lines in Live Preview.
+    image: Option<ImageDisplay>,
+    /// For `$$ ... $$` display math cards in Live Preview.
+    display_math: Option<DisplayMathVisual>,
+    /// For ` ```mermaid ` vector diagram cards in Live Preview.
+    mermaid: Option<MermaidVisual>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTableCell {
+    table_id: usize,
+    line_idx: usize,
+    col_idx: usize,
+    role: TableRowKind,
+    content_range: Range<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableAction {
+    Align(TableAlign),
+    AddRow,
+    DeleteRow,
+    AddCol,
+    DeleteCol,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableToolbarButton {
+    rect: Rect,
+    label: &'static str,
+    action: TableAction,
+    active: bool,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RenderRun {
+    /// Byte range relative to the row's `slice` (`&line_text[row.byte_range]`).
+    slice_range: Range<usize>,
+    /// Optional visual text replacement (used for collapsed inline `$math$` spans).
+    display_override: Option<String>,
+    font: Font,
+    style: InlineStyle,
+    is_marker: bool,
+    pad_left: f32,
+    pad_right: f32,
+    target: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutCache {
+    doc_id: u64,
+    doc_version: u64,
+    mode: EditorMode,
+    viewport_w: f32,
+    scale_factor: f32,
+    font_scale: f32,
+    column_width: ColumnWidth,
+    line_spacing: LineSpacing,
+    font_rev: u64,
+    active_special_block: Option<usize>,
+    special_blocks: Vec<SpecialBlockRange>,
+    content_x: f32,
+    content_w: f32,
+    total_height: f32,
+    line_kinds: Vec<LineKind>,
+    line_texts: Vec<String>,
+    tables: Vec<TableBlock>,
+    table_col_widths: HashMap<usize, Vec<f32>>,
+    rows: Vec<VisualRow>,
+    line_first_row: Vec<usize>,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            doc_id: 0,
+            doc_version: 0,
+            mode: EditorMode::LivePreview,
+            viewport_w: 0.0,
+            scale_factor: 1.0,
+            font_scale: 1.0,
+            column_width: ColumnWidth::Standard,
+            line_spacing: LineSpacing::Comfortable,
+            font_rev: 0,
+            active_special_block: None,
+            special_blocks: Vec::new(),
+            content_x: HORIZONTAL_MARGIN,
+            content_w: 600.0,
+            total_height: 0.0,
+            line_kinds: Vec::new(),
+            line_texts: Vec::new(),
+            tables: Vec::new(),
+            table_col_widths: HashMap::new(),
+            rows: Vec::new(),
+            line_first_row: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerDrag {
+    None,
+    Selecting,
+    /// Press was handled by an inline control (Copy button, table toolbar, checkbox, WikiLink);
+    /// suppress drag-selection until pointer release.
+    ConsumedByControl,
+}
+
+pub struct EditorView {
+    pub buffer: DocumentBuffer,
+    pub mode: EditorMode,
+    pub scroll_y: f32,
+    locale: Locale,
+    font_scale: f32,
+    outline_version: u64,
+    outline: Arc<[OutlineItem]>,
+    layout: LayoutCache,
+    images: ImageStore,
+    current_file: Option<PathBuf>,
+    workspace_dir: Option<PathBuf>,
+    pending_wikilink: Option<String>,
+    pending_notice: Option<String>,
+    preedit: String,
+    preedit_cursor: Option<Range<usize>>,
+    focused: bool,
+    pointer_drag: PointerDrag,
+    hovered_table_action: Option<TableAction>,
+    hovered_wikilink: Option<String>,
+    hovered_copy_fence: Option<usize>,
+    copied_fence: Option<(usize, Instant)>,
+    pending_copy_text: Option<String>,
+    search_matches: Vec<Range<usize>>,
+    active_search_match: Option<usize>,
+    theme_spec: ThemeSpec,
+    typography: TypographyConfig,
+    viewport_size: (f32, f32),
+    paint_revision: u64,
+    need_scroll_to_caret: bool,
+    pending_scroll_anchor_line: Option<usize>,
+    request_initial_focus: bool,
+}
+
+impl EditorView {
+    pub fn new(initial_text: &str, locale: Locale) -> Self {
+        let buffer = DocumentBuffer::new(initial_text);
+        let outline: Arc<[OutlineItem]> = extract_outline(&buffer.text()).into();
+        let outline_version = buffer.version();
+        Self {
+            buffer,
+            mode: EditorMode::LivePreview,
+            scroll_y: 0.0,
+            locale,
+            font_scale: 1.0,
+            outline_version,
+            outline,
+            layout: LayoutCache::default(),
+            images: ImageStore::default(),
+            current_file: None,
+            workspace_dir: None,
+            pending_wikilink: None,
+            pending_notice: None,
+            preedit: String::new(),
+            preedit_cursor: None,
+            focused: false,
+            pointer_drag: PointerDrag::None,
+            hovered_table_action: None,
+            hovered_wikilink: None,
+            hovered_copy_fence: None,
+            copied_fence: None,
+            pending_copy_text: None,
+            search_matches: Vec::new(),
+            active_search_match: None,
+            theme_spec: BuiltinTheme::Paper.spec(),
+            typography: TypographyConfig::default(),
+            viewport_size: (800.0, 600.0),
+            paint_revision: 1,
+            need_scroll_to_caret: false,
+            pending_scroll_anchor_line: None,
+            request_initial_focus: true,
+        }
+    }
+
+    pub fn request_focus(&mut self) {
+        self.request_initial_focus = true;
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn viewport_width(&self) -> f32 {
+        self.viewport_size.0
+    }
+
+    pub fn set_locale(&mut self, locale: Locale) {
+        if self.locale != locale {
+            self.locale = locale;
+            self.bump_paint();
+        }
+    }
+
+    pub fn set_theme_spec(&mut self, spec: ThemeSpec) {
+        if self.theme_spec != spec {
+            self.theme_spec = spec;
+            self.bump_paint();
+        }
+    }
+
+    pub fn set_typography(&mut self, typography: TypographyConfig) {
+        if self.typography != typography {
+            if self.typography.column_width != typography.column_width
+                || self.typography.line_spacing != typography.line_spacing
+            {
+                self.pending_scroll_anchor_line = self.top_visible_line();
+            }
+            self.typography = typography;
+            if self.typography.typewriter_mode {
+                self.need_scroll_to_caret = true;
+            }
+            self.bump_paint();
+        }
+    }
+
+    pub fn font_scale(&self) -> f32 {
+        self.font_scale
+    }
+
+    pub fn set_font_scale(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.8, 1.5);
+        if (clamped - self.font_scale).abs() > 0.005 {
+            self.font_scale = clamped;
+            self.bump_paint();
+        }
+    }
+
+    fn top_visible_line(&self) -> Option<usize> {
+        let start = self.first_visible_row_idx(self.scroll_y);
+        self.layout.rows[start..]
+            .iter()
+            .find(|r| r.height > 0.0 && r.y + r.height >= self.scroll_y)
+            .map(|r| r.line_idx)
+    }
+
+    pub fn adjust_font_scale(&mut self, delta: f32) -> u32 {
+        let next = ((self.font_scale + delta) * 10.0).round() / 10.0;
+        let clamped = next.clamp(0.8, 1.5);
+        if (clamped - self.font_scale).abs() > 0.005 {
+            self.pending_scroll_anchor_line = self.top_visible_line();
+            self.font_scale = clamped;
+            self.bump_paint();
+        }
+        (self.font_scale * 100.0).round() as u32
+    }
+
+    pub fn reset_font_scale(&mut self) -> u32 {
+        if (self.font_scale - 1.0).abs() > 0.005 {
+            self.pending_scroll_anchor_line = self.top_visible_line();
+            self.font_scale = 1.0;
+            self.bump_paint();
+        }
+        100
+    }
+
+    pub fn set_search_highlights(&mut self, matches: Vec<Range<usize>>, active: Option<usize>) {
+        if self.search_matches != matches || self.active_search_match != active {
+            self.search_matches = matches;
+            self.active_search_match = active;
+            self.bump_paint();
+        }
+    }
+
+    pub fn reveal_byte_range(&mut self, range: Range<usize>) {
+        self.buffer.set_selection(range.start, range.end);
+        self.need_scroll_to_caret = true;
+        self.bump_paint();
+    }
+
+    pub fn set_paths(&mut self, current_file: Option<&Path>, workspace_dir: Option<&Path>) {
+        let new_file = current_file.map(Path::to_path_buf);
+        let new_ws = workspace_dir.map(Path::to_path_buf);
+        if self.current_file != new_file || self.workspace_dir != new_ws {
+            self.current_file = new_file;
+            self.workspace_dir = new_ws;
+            self.images.clear_resolution_cache();
+            self.layout.doc_version = 0;
+            self.bump_paint();
+        }
+    }
+
+    pub fn take_pending_wikilink(&mut self) -> Option<String> {
+        self.pending_wikilink.take()
+    }
+
+    pub fn take_pending_notice(&mut self) -> Option<String> {
+        self.pending_notice.take()
+    }
+
+    /// Reloads document text from disk while preserving scroll position and clamping caret.
+    pub fn reload_preserving_view(&mut self, text: &str) {
+        let prev_caret = self.buffer.caret();
+        let prev_scroll = self.scroll_y;
+        self.buffer = DocumentBuffer::new(text);
+        self.buffer.set_caret(prev_caret.min(self.buffer.len_bytes()), false);
+        self.buffer.mark_saved();
+        self.scroll_y = prev_scroll;
+        self.preedit.clear();
+        self.preedit_cursor = None;
+        self.outline_version = 0;
+        self.layout.doc_version = 0;
+        self.bump_paint();
+    }
+
+    pub fn load_text(&mut self, text: &str) {
+        self.buffer = DocumentBuffer::new(text);
+        self.scroll_y = 0.0;
+        self.preedit.clear();
+        self.preedit_cursor = None;
+        self.outline_version = 0;
+        self.layout.doc_version = 0;
+        self.bump_paint();
+    }
+
+    pub fn set_mode(&mut self, mode: EditorMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.need_scroll_to_caret = true;
+            self.bump_paint();
+        }
+    }
+
+    pub fn toggle_mode(&mut self) {
+        let next = match self.mode {
+            EditorMode::LivePreview => EditorMode::Source,
+            EditorMode::Source => EditorMode::LivePreview,
+        };
+        self.set_mode(next);
+    }
+
+    pub fn toggle_inline_wrap(&mut self, marker: &str) {
+        self.buffer.toggle_inline_wrap(marker);
+        self.need_scroll_to_caret = true;
+        self.bump_paint();
+    }
+
+    pub fn insert_link(&mut self) {
+        self.buffer.insert_link();
+        self.need_scroll_to_caret = true;
+        self.bump_paint();
+    }
+
+    pub fn set_heading_level(&mut self, level: u8) {
+        self.buffer.set_heading_level(level);
+        self.need_scroll_to_caret = true;
+        self.bump_paint();
+    }
+
+    pub fn outline(&mut self) -> &[OutlineItem] {
+        if self.outline_version != self.buffer.version() {
+            self.outline = extract_outline(&self.buffer.text()).into();
+            self.outline_version = self.buffer.version();
+        }
+        &self.outline
+    }
+
+    pub fn outline_arc(&mut self) -> Arc<[OutlineItem]> {
+        let _ = self.outline();
+        Arc::clone(&self.outline)
+    }
+
+    pub fn active_outline_index(&mut self) -> Option<usize> {
+        let (caret_line, _) = self.buffer.byte_to_line_col(self.buffer.caret());
+        let outline = self.outline();
+        outline
+            .partition_point(|item| item.line <= caret_line)
+            .checked_sub(1)
+    }
+
+    pub fn jump_to_line(&mut self, line_idx: usize) {
+        let clamped = line_idx.min(self.buffer.line_count().saturating_sub(1));
+        let range = self.buffer.line_content_byte_range(clamped);
+        let prefix = if self.mode == EditorMode::LivePreview {
+            self.layout
+                .line_kinds
+                .get(clamped)
+                .map_or(0, line_prefix_bytes)
+                .min(range.len())
+        } else {
+            0
+        };
+        self.buffer.set_caret(range.start + prefix, false);
+        if let Some(&row_idx) = self.layout.line_first_row.get(clamped)
+            && let Some(row) = self.layout.rows.get(row_idx)
+        {
+            let target = (row.y - 36.0).max(0.0);
+            self.scroll_y = target.min(self.max_scroll());
+        } else {
+            self.need_scroll_to_caret = true;
+        }
+        self.bump_paint();
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>) -> Response {
+        let response = ui
+            .custom_area(EDITOR_AREA_TAG, Sizing::FILL, Sizing::FILL)
+            .ime()
+            .keys(&[Key::Tab, Key::PageUp, Key::PageDown])
+            .opaque()
+            .track_pointer()
+            .revision(self.paint_revision)
+            .response();
+
+        if std::mem::take(&mut self.request_initial_focus) {
+            ui.focus(&response);
+        }
+
+        let rect = response.rect();
+        if rect.w > 1.0
+            && rect.h > 1.0
+            && ((rect.w - self.viewport_size.0).abs() > 0.5
+                || (rect.h - self.viewport_size.1).abs() > 0.5)
+        {
+            self.viewport_size = (rect.w, rect.h);
+            self.bump_paint();
+        }
+
+        if self.focused != response.focused() {
+            self.focused = response.focused();
+            if !self.focused {
+                self.preedit.clear();
+                self.preedit_cursor = None;
+            }
+            self.bump_paint();
+        }
+
+        // Drain any images that finished decoding/resampling in the background.
+        // Repaint normally; only invalidate layout if a file's natural aspect ratio changed!
+        let img_poll = self.images.poll_ready();
+        if img_poll.dims_changed {
+            self.layout.doc_version = 0;
+        }
+        if img_poll.arrived {
+            self.bump_paint();
+        }
+
+        // Expire "Copied!" badge cleanly after 1.5s.
+        if let Some((_, at)) = self.copied_fence {
+            if at.elapsed() >= Duration::from_millis(1500) {
+                self.copied_fence = None;
+                self.bump_paint();
+            } else {
+                ui.request_repaint_after(Duration::from_millis(400));
+            }
+        }
+
+        if let Some(code) = self.pending_copy_text.take() {
+            ui.copy_text(code);
+        }
+
+        let waker = ui.waker();
+        self.ensure_layout(ui.font_system(), ui.scale_factor());
+
+        // Track hover over floating table toolbar buttons, code Copy buttons, task checkboxes,
+        // and Cmd+hover WikiLinks ONLY when the pointer is actually over the editor canvas
+        // (prevents bleed-through hover repaints behind open modal dialogs or sidebar).
+        let is_hovered = response.hovered();
+        let prev_hover = self.hovered_table_action;
+        self.hovered_table_action = if is_hovered {
+            self.table_toolbar_action_at_pointer(ui, &response)
+        } else {
+            None
+        };
+        if prev_hover != self.hovered_table_action {
+            self.bump_paint();
+        }
+
+        let prev_copy_hover = self.hovered_copy_fence;
+        self.hovered_copy_fence = if is_hovered {
+            self.copy_fence_at_pointer(ui, &response)
+        } else {
+            None
+        };
+        if prev_copy_hover != self.hovered_copy_fence {
+            self.bump_paint();
+        }
+
+        self.hovered_wikilink = if is_hovered && ui.input().command {
+            self.wikilink_at_pointer(ui, &response)
+        } else {
+            None
+        };
+
+        if is_hovered {
+            let cursor = if self.hovered_table_action.is_some()
+                || self.hovered_copy_fence.is_some()
+                || self.hovered_wikilink.is_some()
+                || self.is_pointer_on_task_checkbox(ui, &response)
+            {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Text
+            };
+            ui.set_cursor(cursor);
+        }
+
+        // Smooth trackpad/wheel scrolling when pointer is over the editor.
+        if is_hovered {
+            let wheel = ui.input().scroll;
+            if wheel.abs() > 0.01 {
+                let next = (self.scroll_y + wheel).clamp(0.0, self.max_scroll());
+                if (next - self.scroll_y).abs() > 0.01 {
+                    self.scroll_y = next;
+                    self.bump_paint();
+                }
+            }
+        }
+
+        self.handle_pointer(ui, &response);
+
+        if response.focused() {
+            self.handle_keyboard_and_ime(ui, &response);
+        }
+
+        self.ensure_layout(ui.font_system(), ui.scale_factor());
+
+        if let Some(anchor_line) = self.pending_scroll_anchor_line.take()
+            && let Some(&row_idx) = self.layout.line_first_row.get(anchor_line)
+            && let Some(row) = self.layout.rows.get(row_idx)
+        {
+            self.scroll_y = (row.y - TOP_PADDING).max(0.0);
+        }
+        if std::mem::take(&mut self.need_scroll_to_caret) {
+            self.scroll_caret_into_view();
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+
+        // Decode ONLY images inside or within ~1 screen of the current viewport so documents
+        // with >64 MiB of total images never thrash the LRU cache!
+        self.request_visible_images(&waker);
+
+        if response.focused()
+            && let Some(caret_rect) = self.compute_ime_caret_rect(ui.font_system())
+        {
+            ui.set_ime_caret(&response, caret_rect);
+        }
+
+        response
+    }
+
+}

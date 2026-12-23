@@ -2,6 +2,8 @@ use std::ops::Range;
 
 use cpui::{Color, Theme};
 
+use crate::theme::CodePalette;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     Plain,
@@ -51,7 +53,23 @@ fn detect_lang(lang: &str) -> Lang {
     }
 }
 
-/// Returns a theme-matched color for a syntax token (tuned for both Light & Dark themes).
+/// Returns a theme-matched color for a syntax token from the active `CodePalette`.
+pub fn token_color_with_palette(kind: TokenKind, palette: CodePalette, plain: Color) -> Color {
+    match kind {
+        TokenKind::Plain => plain,
+        TokenKind::Keyword => palette.keyword,
+        TokenKind::TypeName => palette.type_name,
+        TokenKind::String => palette.string,
+        TokenKind::Number => palette.number,
+        TokenKind::Comment => palette.comment,
+        TokenKind::Function => palette.function,
+        TokenKind::Attribute => palette.attribute,
+        TokenKind::Punct => palette.punct,
+    }
+}
+
+/// Returns a theme-matched color for a syntax token (fallback helper).
+#[allow(dead_code)]
 pub fn token_color(kind: TokenKind, theme: Theme) -> Color {
     let dark = theme.is_dark();
     match kind {

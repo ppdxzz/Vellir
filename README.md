@@ -4,7 +4,7 @@
 
 **轻量、本地优先、纯 Rust + CPU 渲染的 macOS Markdown 编辑器**
 
-零 WebView · 零 Electron · ~3.4 MB 安装包 · 原生中文输入法体验
+零 WebView · 零 Electron · ~3.6 MB 安装包 · 原生中文输入法体验
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: macOS](https://img.shields.io/badge/Platform-macOS%2012%2B-black.svg)](#安装与使用)
@@ -18,19 +18,21 @@
 
 **Vellir** 是一款面向日常写作与本地知识库的开源桌面 Markdown 编辑器。它基于纯 Rust 原生 GUI 框架 [CPUI](https://github.com/DEEIX-AI/cpui)（Apache-2.0）构建，直接通过 CPU 帧缓冲渲染界面，不嵌入任何浏览器内核或 JavaScript 运行时，力求做到**启动即写、克制安静、内存轻盈、文件完全归你所有**。
 
-- **极致轻量**：Release 单可执行文件约 **5.3 MB**，压缩后 macOS `.dmg` 安装包仅约 **3.4 MB**。
+- **极致轻量**：Release 单可执行文件约 **5.7 MB**，压缩后 macOS `.dmg` 安装包仅约 **3.6 MB**，启动即写、极低内存占用。
 - **无损纯文本**：底层由 `ropey::Rope` 单一缓冲区驱动，`.md` 文件始终是唯一事实来源，**即时预览**与**源码模式**随时无损切换（`Cmd + /`）。
 - **兼顾 Typora 写作体验与 Obsidian 库兼容**：无需改写现有笔记即可直接打开本地目录或 Obsidian Vault。
+- **更新日志**：查看 [CHANGELOG.md](CHANGELOG.md) 了解各版本新功能与性能优化。
 
 ---
 
 ## 核心特性
 
-### 写作与排版（Typora 风格）
+### 写作、主题与原生 macOS 体验
 - **零跳动即时预览**：标题、列表圆点、待办复选框、引用块在编辑时保持稳定排版，不闪烁原始符号；行内格式仅在光标触及该片段时展开标记。
-- **表格原位单元格编辑**：点击单元格直接输入或编辑中文，不切回源码；支持 `Tab` / `Shift + Tab` 切格、尾格自动新增行、方向键导航，以及表头悬浮工具栏一键调整列对齐与增删行列。
-- **原生 macOS 中文体验**：完整支持系统中文 IME 组合输入与候选框精准跟随，内置中文行首禁则折行保护、CJK 词数统计，以及**简体中文 / English 一键界面切换**。
-- **效率编辑**：支持文内查找替换（`Cmd + F` / `Cmd + Option + F`）、快速模糊切文件（`Cmd + P`）、大纲实时高亮与点击跳转、可折叠文件树与拖放打开。
+- **多列表格自适应与原位编辑**：点击单元格直接输入或编辑中文，不切回源码；宽表自动弹性扩展与智能换行（保护日期/编号等短列与完整英文单词）；支持 `Tab` / `Shift + Tab` 切格、尾格自动新增行、方向键导航，以及表头悬浮工具栏一键调整列对齐与增删行列。
+- **极简主题与自定义扩展**：内置 **Paper**、**Vue**、**Graphite**、**Vue Dark** 4 套现代极简主题，支持浅色/深色自动跟随系统，并在 `~/Library/Application Support/Vellir/themes/` 下支持零配置自定义 `.theme` 主题。
+- **原生 macOS 集成与沉浸模式**：一体化无双层标题栏 + 完整 macOS 顶部系统菜单栏；支持**专注模式**、**打字机模式**、正文列宽/行距调节、简体中文 / English 一键切换及原生中文 IME 候选框精准跟随。
+- **效率编辑**：支持文内查找替换（`Cmd + F` / `Cmd + Option + F`）、快速模糊切文件（`Cmd + P`）、大纲实时高亮与点击跳转、可折叠文件树、最近文档列表与拖放打开。
 
 ### Obsidian 语法与本地工作流
 - **完整兼容常用扩展**：YAML Frontmatter 属性卡、Obsidian / GitHub Callouts（`[!NOTE]`、`[!TIP]`、`[!IMPORTANT]`、`[!WARNING]`、`[!CAUTION]`）、`==高亮==`、`[[双链]]`（`Cmd + 点击` 跳转）以及 `![[image.png|400]]`。
@@ -106,6 +108,7 @@ cargo run --release -- path/to/note.md
 | `Cmd + S` / `Cmd + Shift + S` | 保存 / 另存为 |
 | `Cmd + N` | 新建空白文档 |
 | `Cmd + =` / `Cmd + -` / `Cmd + Option + 0` | 放大字号 / 缩小字号 / 重置 100% 缩放 |
+| `F8` / `F9` | 开关专注模式 / 打字机模式 |
 | `Cmd + Z` / `Cmd + Shift + Z` | 撤销 / 重做 |
 
 ---
