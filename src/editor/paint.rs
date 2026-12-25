@@ -1,24 +1,17 @@
 use std::ops::Range;
 
-use cpui::{Color, Font, Frame, Rect, Response, TextDirection, Theme, Ui};
+use cpui::{Color, Font, Frame, Rect, TextDirection, Theme};
 
-use crate::markdown::{
-    InlineSpan, LineKind, TableAlign, TableCell, TableRowKind, line_prefix_bytes,
-    parse_inline_spans, prefix_marker_range,
-};
+use crate::markdown::{InlineSpan, LineKind, line_prefix_bytes, prefix_marker_range};
 use crate::math::paint_display_math;
 use crate::mermaid::paint_mermaid;
 use crate::syntax::{highlight_line, token_color_with_palette};
 
-use super::inline::{
-    aligned_cell_x, build_row_runs, callout_accent_color, measure_inline_spans, styled_font,
-    table_cell_pad_x,
-};
+use super::inline::{build_row_runs, callout_accent_color, styled_font};
 use super::{
-    ActiveTableCell, BODY_FONT_SIZE, DisplayMathVisual, EditorMode, EditorView,
-    IMAGE_PLACEHOLDER_H, IMAGE_SOURCE_BAR_H, ImageDisplay, MATH_SOURCE_BAR_H, MERMAID_HEADER_H,
-    MermaidVisual, SOURCE_GUTTER_WIDTH, TABLE_FONT_SIZE, TABLE_TOOLBAR_H, TableAction,
-    TableToolbarButton, VisualRow,
+    BODY_FONT_SIZE, DisplayMathVisual, EditorMode, EditorView, IMAGE_PLACEHOLDER_H,
+    IMAGE_SOURCE_BAR_H, ImageDisplay, MATH_SOURCE_BAR_H, MERMAID_HEADER_H, MermaidVisual,
+    SOURCE_GUTTER_WIDTH, VisualRow,
 };
 
 impl EditorView {
@@ -31,11 +24,13 @@ impl EditorView {
         let visible_bottom = self.scroll_y + rect.h + 48.0;
         let (caret_line, caret_col) = self.buffer.byte_to_line_col(self.buffer.caret());
         let sel_range = self.buffer.selection_range();
-        let active_cell = if self.mode == EditorMode::LivePreview {
-            self.active_table_cell()
+        let table_sel = if self.mode == EditorMode::LivePreview {
+            self.valid_table_selection()
         } else {
             None
         };
+        let active_cell = self.active_editing_table_cell();
+        let mut visible_tables: Vec<usize> = Vec::new();
 
         // Source mode gutter background & divider.
         if self.mode == EditorMode::Source {
@@ -98,7 +93,8 @@ impl EditorView {
                 );
             }
 
-            // GFM Table row ALWAYS renders visually in Live Preview — with Typora-style in-cell editing!
+            // GFM Table row ALWAYS renders visually in Live Preview — with refined in-cell
+            // editing, multi-row range selection, and zero-allocation cached spans!
             if self.mode == EditorMode::LivePreview
                 && let LineKind::TableRow {
                     table_id,
@@ -108,6 +104,9 @@ impl EditorView {
                     alignments,
                 } = kind
             {
+                if visible_tables.last() != Some(table_id) {
+                    visible_tables.push(*table_id);
+                }
                 let active_col = active_cell
                     .as_ref()
                     .filter(|c| c.line_idx == line_idx)
@@ -126,6 +125,7 @@ impl EditorView {
                     active_col,
                     caret_col,
                     &sel_range,
+                    table_sel,
                     theme,
                 );
                 continue;
@@ -224,448 +224,15 @@ impl EditorView {
             }
         }
 
-        // Paint the floating mini table toolbar above the currently active table in Live Preview.
-        if self.mode == EditorMode::LivePreview
-            && self.focused
-            && let Some(cell) = &active_cell
-        {
-            self.paint_table_toolbar(frame, rect, cell, theme);
+        // Paint crisp per-table rounded frames, selection range borders, hover handles, and toolbar.
+        if self.mode == EditorMode::LivePreview {
+            if !visible_tables.is_empty() {
+                self.paint_table_overlays(frame, rect, &visible_tables, table_sel, theme);
+            }
+            self.paint_table_toolbar(frame, rect, theme);
         }
 
         self.paint_scrollbar(frame, rect, theme);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_table_row(
-        &self,
-        frame: &mut Frame<'_>,
-        clip: Rect,
-        row: &VisualRow,
-        screen_y: f32,
-        line_text: &str,
-        table_id: usize,
-        role: &TableRowKind,
-        is_last_row: bool,
-        cells: &[TableCell],
-        alignments: &[TableAlign],
-        active_col: Option<usize>,
-        caret_col: usize,
-        sel_range: &Range<usize>,
-        theme: Theme,
-    ) {
-        if *role == TableRowKind::Separator {
-            return;
-        }
-        let Some(col_widths) = self.layout.table_col_widths.get(&table_id) else {
-            return;
-        };
-        let table_w: f32 = col_widths.iter().sum();
-        let table_x = clip.x + self.table_origin_x(table_w);
-        let row_rect = Rect::new(table_x, screen_y, table_w, row.height);
-
-        let is_header = *role == TableRowKind::Header;
-        let row_bg = if is_header {
-            self.theme_spec.code.header_bg
-        } else if row.table_body_index % 2 == 1 {
-            self.theme_spec.elevated.alpha(0.45)
-        } else {
-            theme.background
-        };
-
-        // Pixel-aligned crisp fill matching the 1px border grid (no square corners poking past
-        // rounded backgrounds).
-        frame.rect(row_rect, row_bg);
-
-        let outer_border = theme.border.alpha(0.9);
-        if is_header {
-            frame.rect(Rect::new(table_x, screen_y, table_w, 1.0), outer_border);
-            frame.rect(
-                Rect::new(table_x, screen_y + row.height - 1.5, table_w, 1.5),
-                theme.border_strong.alpha(0.85),
-            );
-        } else {
-            let bottom_color = if is_last_row {
-                outer_border
-            } else {
-                theme.border.alpha(0.65)
-            };
-            frame.rect(
-                Rect::new(table_x, screen_y + row.height - 1.0, table_w, 1.0),
-                bottom_color,
-            );
-        }
-        frame.rect(Rect::new(table_x, screen_y, 1.0, row.height), outer_border);
-        frame.rect(
-            Rect::new(table_x + table_w - 1.0, screen_y, 1.0, row.height),
-            outer_border,
-        );
-
-        let cell_font = if is_header {
-            Font::ui(TABLE_FONT_SIZE).bold()
-        } else {
-            Font::ui(TABLE_FONT_SIZE)
-        };
-        let pad_x = table_cell_pad_x(col_widths.len());
-        let baseline_y = screen_y + row.baseline;
-        let line_start_byte = self.buffer.line_content_byte_range(row.line_idx).start;
-        let mut cell_x = table_x;
-
-        for (col_idx, &col_w) in col_widths.iter().enumerate() {
-            if col_idx > 0 {
-                frame.rect(
-                    Rect::new(cell_x, screen_y, 1.0, row.height),
-                    theme.border.alpha(0.32),
-                );
-            }
-
-            let is_active_cell = self.focused && active_col == Some(col_idx);
-            let cell = cells.get(col_idx);
-            let align = alignments.get(col_idx).copied().unwrap_or(TableAlign::Left);
-            let inner_clip = Rect::new(
-                cell_x + 4.0,
-                screen_y,
-                (col_w - 8.0).max(0.0),
-                row.height,
-            )
-            .intersect(clip);
-
-            // Subtle accent ring around the cell currently being edited.
-            if is_active_cell {
-                frame.rect(
-                    Rect::new(cell_x + 1.0, screen_y + 1.0, (col_w - 2.0).max(0.0), row.height - 2.0),
-                    theme.accent.alpha(0.08),
-                );
-                let ring = theme.accent.alpha(0.7);
-                frame.rect(Rect::new(cell_x, screen_y, col_w, 1.5), ring);
-                frame.rect(Rect::new(cell_x, screen_y + row.height - 1.5, col_w, 1.5), ring);
-                frame.rect(Rect::new(cell_x, screen_y, 1.5, row.height), ring);
-                frame.rect(Rect::new(cell_x + col_w - 1.5, screen_y, 1.5, row.height), ring);
-            }
-
-            if is_active_cell && let Some(cell) = cell {
-                // Draw editable raw cell content + selection + IME preedit + caret right inside cell!
-                let raw_cell = &line_text[cell.content_range.clone()];
-                let raw_w = frame.measure(cell_font, raw_cell)
-                    + if self.preedit.is_empty() {
-                        0.0
-                    } else {
-                        frame.measure(cell_font, &self.preedit)
-                    };
-                let draw_x = aligned_cell_x(cell_x, col_w, raw_w, align, pad_x);
-                let cell_metrics = frame.metrics(cell_font);
-                let caret_h = (cell_metrics.ascent + cell_metrics.descent).max(16.0);
-                let caret_y = baseline_y - cell_metrics.ascent;
-
-                // Cell selection highlight
-                let cell_abs_start = line_start_byte + cell.content_range.start;
-                let cell_abs_end = line_start_byte + cell.content_range.end;
-                if sel_range.start < sel_range.end
-                    && sel_range.end > cell_abs_start
-                    && sel_range.start < cell_abs_end
-                {
-                    let ls = sel_range.start.saturating_sub(cell_abs_start);
-                    let le = (sel_range.end - cell_abs_start).min(raw_cell.len());
-                    let mut spans = Vec::new();
-                    frame.selection_spans(
-                        cell_font,
-                        raw_cell,
-                        TextDirection::Ltr,
-                        ls..le,
-                        |l, r| spans.push((l, r)),
-                    );
-                    for (l, r) in spans {
-                        frame.rounded(
-                            Rect::new(draw_x + l, caret_y - 1.0, (r - l).max(4.0), caret_h + 2.0),
-                            3.0,
-                            theme.selection,
-                        );
-                    }
-                }
-
-                let local_caret = caret_col
-                    .saturating_sub(cell.content_range.start)
-                    .min(raw_cell.len());
-
-                if !self.preedit.is_empty() {
-                    let before = &raw_cell[..local_caret];
-                    let after = &raw_cell[local_caret..];
-                    let mut x = draw_x;
-                    if !before.is_empty() {
-                        x = frame.text(cell_font, (x, baseline_y), before, theme.foreground, inner_clip);
-                    }
-                    let pre_start = x;
-                    let pre_end = frame.text(
-                        cell_font,
-                        (pre_start, baseline_y),
-                        &self.preedit,
-                        theme.foreground,
-                        inner_clip,
-                    );
-                    frame.rect(
-                        Rect::new(pre_start, baseline_y + 2.0, (pre_end - pre_start).max(2.0), 1.5),
-                        theme.accent,
-                    );
-                    if !after.is_empty() {
-                        frame.text(cell_font, (pre_end, baseline_y), after, theme.foreground, inner_clip);
-                    }
-                    let cx = match &self.preedit_cursor {
-                        Some(r) => pre_start + frame.measure(cell_font, &self.preedit[..r.end.min(self.preedit.len())]),
-                        None => pre_end,
-                    };
-                    frame.rounded(
-                        Rect::new(cx, caret_y, 2.0, caret_h),
-                        1.0,
-                        theme.accent,
-                    );
-                } else {
-                    if !raw_cell.is_empty() {
-                        frame.text(cell_font, (draw_x, baseline_y), raw_cell, theme.foreground, inner_clip);
-                    }
-                    let cx = draw_x
-                        + frame.caret_x(cell_font, raw_cell, TextDirection::Ltr, local_caret);
-                    frame.rounded(
-                        Rect::new(cx, caret_y, 2.0, caret_h),
-                        1.0,
-                        theme.accent,
-                    );
-                }
-            } else {
-                // Non-active cell: render wrapped multi-line text when needed, otherwise clean inline spans.
-                let cell_color = if is_header {
-                    self.theme_spec.heading
-                } else {
-                    theme.foreground.alpha(0.92)
-                };
-                if let Some(wrapped_row) = &row.table_wrapped_cells
-                    && let Some(wrapped_lines) = wrapped_row.get(col_idx)
-                    && !wrapped_lines.is_empty()
-                {
-                    let metrics = frame.metrics(cell_font);
-                    let raw_h = (metrics.ascent + metrics.descent).max(cell_font.size);
-                    let line_h = (raw_h * 1.32).ceil();
-                    let block_h = wrapped_lines.len() as f32 * line_h;
-                    let start_y = screen_y
-                        + ((row.height - block_h) * 0.5).max(7.0)
-                        + (line_h - raw_h) * 0.5
-                        + metrics.ascent;
-                    for (li, line_txt) in wrapped_lines.iter().enumerate() {
-                        if line_txt.is_empty() {
-                            continue;
-                        }
-                        let lw = frame.measure(cell_font, line_txt);
-                        let dx = aligned_cell_x(cell_x, col_w, lw, align, pad_x);
-                        frame.text(
-                            cell_font,
-                            (dx, start_y + li as f32 * line_h),
-                            line_txt,
-                            cell_color,
-                            inner_clip,
-                        );
-                    }
-                } else {
-                    let cell_text = cell.map(|c| c.text.as_str()).unwrap_or("");
-                    let spans = parse_inline_spans(cell_text);
-                    let measured_w = measure_inline_spans(frame, cell_font, &spans);
-                    let mut draw_x = aligned_cell_x(cell_x, col_w, measured_w, align, pad_x);
-                    for span in &spans {
-                        draw_x = self.paint_inline_span(
-                            frame,
-                            inner_clip,
-                            cell_font,
-                            row.height,
-                            screen_y,
-                            baseline_y,
-                            draw_x,
-                            span,
-                            cell_color,
-                            false,
-                            theme,
-                        );
-                    }
-                }
-            }
-
-            cell_x += col_w;
-        }
-    }
-
-    fn paint_table_toolbar(
-        &self,
-        frame: &mut Frame<'_>,
-        clip: Rect,
-        cell: &ActiveTableCell,
-        theme: Theme,
-    ) {
-        let buttons = self.compute_table_toolbar_buttons(cell);
-        if buttons.is_empty() {
-            return;
-        }
-        let left = buttons.first().unwrap().rect.x - 4.0;
-        let right = buttons.last().unwrap().rect.x + buttons.last().unwrap().rect.w + 4.0;
-        let top = buttons.first().unwrap().rect.y - 2.0;
-        let bar_rect = Rect::new(
-            clip.x + left,
-            clip.y + top,
-            right - left,
-            TABLE_TOOLBAR_H + 4.0,
-        );
-
-        frame.rounded(bar_rect, 6.0, theme.surface);
-        // Subtle 1px border around floating toolbar
-        frame.rect(Rect::new(bar_rect.x, bar_rect.y, bar_rect.w, 1.0), theme.border);
-        frame.rect(
-            Rect::new(bar_rect.x, bar_rect.y + bar_rect.h - 1.0, bar_rect.w, 1.0),
-            theme.border,
-        );
-        frame.rect(Rect::new(bar_rect.x, bar_rect.y, 1.0, bar_rect.h), theme.border);
-        frame.rect(
-            Rect::new(bar_rect.x + bar_rect.w - 1.0, bar_rect.y, 1.0, bar_rect.h),
-            theme.border,
-        );
-
-        let font = Font::ui(11.5);
-        let metrics = frame.metrics(font);
-        let raw_h = metrics.ascent + metrics.descent;
-
-        for btn in buttons {
-            let r = Rect::new(
-                clip.x + btn.rect.x,
-                clip.y + btn.rect.y,
-                btn.rect.w,
-                btn.rect.h,
-            );
-            let hovered = self.hovered_table_action == Some(btn.action);
-            if btn.active {
-                frame.rounded(r, 4.0, theme.accent.alpha(0.22));
-            } else if hovered && btn.enabled {
-                frame.rounded(r, 4.0, theme.muted);
-            }
-            let color = if !btn.enabled {
-                theme.muted_foreground.alpha(0.35)
-            } else if btn.active {
-                theme.accent
-            } else {
-                theme.foreground.alpha(0.9)
-            };
-            let w = frame.measure(font, btn.label);
-            let tx = r.x + (r.w - w) * 0.5;
-            let ty = r.y + (r.h - raw_h) * 0.5 + metrics.ascent;
-            frame.text(font, (tx, ty), btn.label, color, clip);
-        }
-    }
-
-    fn compute_table_toolbar_buttons(&self, cell: &ActiveTableCell) -> Vec<TableToolbarButton> {
-        let Some(table) = self.layout.tables.get(cell.table_id) else {
-            return Vec::new();
-        };
-        let Some(&header_row_idx) = self.layout.line_first_row.get(table.header_line) else {
-            return Vec::new();
-        };
-        let Some(header_row) = self.layout.rows.get(header_row_idx) else {
-            return Vec::new();
-        };
-        let Some(col_widths) = self.layout.table_col_widths.get(&cell.table_id) else {
-            return Vec::new();
-        };
-        let table_w: f32 = col_widths.iter().sum();
-        let bar_y = header_row.y - self.scroll_y - TABLE_TOOLBAR_H - 5.0;
-        let current_align = table
-            .alignments
-            .get(cell.col_idx)
-            .copied()
-            .unwrap_or(TableAlign::Left);
-        let can_del_row = cell.role == TableRowKind::Body;
-        let can_del_col = table.col_count > 1;
-
-        let s = self.locale.strings();
-        let specs: [(&'static str, f32, TableAction, bool, bool); 7] = [
-            ("L", 22.0, TableAction::Align(TableAlign::Left), current_align == TableAlign::Left, true),
-            ("C", 22.0, TableAction::Align(TableAlign::Center), current_align == TableAlign::Center, true),
-            ("R", 22.0, TableAction::Align(TableAlign::Right), current_align == TableAlign::Right, true),
-            (s.tbl_add_row, 42.0, TableAction::AddRow, false, true),
-            (s.tbl_del_row, 40.0, TableAction::DeleteRow, false, can_del_row),
-            (s.tbl_add_col, 40.0, TableAction::AddCol, false, true),
-            (s.tbl_del_col, 38.0, TableAction::DeleteCol, false, can_del_col),
-        ];
-
-        let total_w: f32 = specs.iter().map(|s| s.1).sum::<f32>() + (specs.len() as f32 - 1.0) * 3.0;
-        let table_x = self.table_origin_x(table_w);
-        let mut x = (table_x + table_w - total_w - 4.0).max(table_x);
-        let mut out = Vec::with_capacity(specs.len());
-        for (label, w, action, active, enabled) in specs {
-            out.push(TableToolbarButton {
-                rect: Rect::new(x, bar_y, w, TABLE_TOOLBAR_H),
-                label,
-                action,
-                active,
-                enabled,
-            });
-            x += w + 3.0;
-        }
-        out
-    }
-
-    pub(super) fn table_toolbar_action_at_pointer(&self, ui: &Ui<'_>, response: &Response) -> Option<TableAction> {
-        if self.mode != EditorMode::LivePreview || !self.focused {
-            return None;
-        }
-        let (px, py) = ui.pointer()?;
-        let rect = response.rect();
-        let lx = px - rect.x;
-        let ly = py - rect.y;
-        let cell = self.active_table_cell()?;
-        for btn in self.compute_table_toolbar_buttons(&cell) {
-            if btn.enabled && btn.rect.contains(lx, ly) {
-                return Some(btn.action);
-            }
-        }
-        None
-    }
-
-    pub(super) fn execute_table_action(&mut self, action: TableAction) {
-        let Some(cell) = self.active_table_cell() else {
-            return;
-        };
-        let Some(table) = self.layout.tables.get(cell.table_id).cloned() else {
-            return;
-        };
-        match action {
-            TableAction::Align(align) => {
-                self.buffer
-                    .table_set_column_align(table.separator_line, cell.col_idx, align);
-            }
-            TableAction::AddRow => {
-                let target_after = if cell.line_idx == table.header_line {
-                    table.separator_line
-                } else {
-                    cell.line_idx
-                };
-                self.buffer
-                    .table_insert_row_after(target_after, table.col_count);
-            }
-            TableAction::DeleteRow => {
-                if cell.role == TableRowKind::Body {
-                    let fallback = if cell.line_idx > table.separator_line + 1 {
-                        cell.line_idx - 1
-                    } else {
-                        table.header_line
-                    };
-                    self.buffer.table_delete_body_row(cell.line_idx, fallback);
-                }
-            }
-            TableAction::AddCol => {
-                self.buffer
-                    .table_add_column(table.header_line, table.separator_line, table.last_line);
-            }
-            TableAction::DeleteCol => {
-                if table.col_count > 1 {
-                    self.buffer
-                        .table_delete_column(table.header_line, table.last_line, cell.col_idx);
-                }
-            }
-        }
-        self.need_scroll_to_caret = true;
-        self.bump_paint();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2096,7 +1663,7 @@ impl EditorView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_inline_span(
+    pub(super) fn paint_inline_span(
         &self,
         frame: &mut Frame<'_>,
         clip: Rect,

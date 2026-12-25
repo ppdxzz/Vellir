@@ -1,14 +1,11 @@
-use std::collections::HashMap;
 use std::ops::Range;
 
-use cpui::{Color, Font, FontKind, FontSystem, Frame, Theme};
+use cpui::{Color, Font, FontKind, FontSystem, Theme};
 
-use crate::markdown::{
-    CalloutKind, InlineSpan, InlineStyle, LineKind, TableAlign, TableRowKind, parse_inline_spans,
-};
+use crate::markdown::{CalloutKind, InlineStyle, LineKind, parse_inline_spans};
 use crate::math::measure_display_math;
 
-use super::{RenderRun, SpecialBlockRange, TABLE_FONT_SIZE};
+use super::{RenderRun, SpecialBlockRange};
 
 pub(super) fn build_row_runs(
     line_text: &str,
@@ -246,137 +243,6 @@ pub(super) fn measure_multiline_math_height(fonts: &FontSystem, expr: &str) -> f
         .max(40.0)
 }
 
-/// Adaptive horizontal cell padding: generous for small tables, tighter for wide data tables.
-pub(super) fn table_cell_pad_x(col_count: usize) -> f32 {
-    if col_count >= 9 {
-        7.0
-    } else if col_count >= 6 {
-        9.0
-    } else {
-        12.0
-    }
-}
-
-pub(super) fn aligned_cell_x(
-    cell_x: f32,
-    col_w: f32,
-    content_w: f32,
-    align: TableAlign,
-    pad_x: f32,
-) -> f32 {
-    let avail_w = (col_w - pad_x * 2.0).max(0.0);
-    match align {
-        TableAlign::Left => cell_x + pad_x,
-        TableAlign::Center => cell_x + pad_x + ((avail_w - content_w) * 0.5).max(0.0),
-        TableAlign::Right => cell_x + pad_x + (avail_w - content_w).max(0.0),
-    }
-}
-
-pub(super) fn measure_inline_spans(frame: &mut Frame<'_>, base_font: Font, spans: &[InlineSpan]) -> f32 {
-    let mut total = 0.0;
-    for span in spans {
-        let font = styled_font(base_font, span.style);
-        if span.style.code {
-            total += frame.measure(font, &span.text) + 10.0;
-        } else {
-            total += frame.measure(font, &span.text);
-        }
-    }
-    total
-}
-
-pub(super) fn compute_table_column_widths(
-    fonts: &FontSystem,
-    kinds: &[LineKind],
-    content_w: f32,
-    max_table_w: f32,
-) -> HashMap<usize, Vec<f32>> {
-    let mut natural: HashMap<usize, Vec<f32>> = HashMap::new();
-    let header_font = Font::ui(TABLE_FONT_SIZE).bold();
-    let body_font = Font::ui(TABLE_FONT_SIZE);
-
-    for kind in kinds {
-        if let LineKind::TableRow {
-            table_id,
-            role,
-            cells,
-            ..
-        } = kind
-        {
-            if *role == TableRowKind::Separator {
-                continue;
-            }
-            let font = if *role == TableRowKind::Header {
-                header_font
-            } else {
-                body_font
-            };
-            let entry = natural
-                .entry(*table_id)
-                .or_insert_with(|| vec![56.0; cells.len()]);
-            if entry.len() < cells.len() {
-                entry.resize(cells.len(), 56.0);
-            }
-            let pad_x = table_cell_pad_x(cells.len());
-            for (i, cell) in cells.iter().enumerate() {
-                let plain: String = parse_inline_spans(&cell.text)
-                    .into_iter()
-                    .map(|s| s.text)
-                    .collect();
-                let w = fonts.measure(font, &plain) + pad_x * 2.0 + 4.0;
-                if w > entry[i] {
-                    entry[i] = w;
-                }
-            }
-        }
-    }
-
-    let min_target = content_w.max(200.0);
-    let max_target = max_table_w.max(min_target);
-
-    for widths in natural.values_mut() {
-        let sum: f32 = widths.iter().sum();
-        if sum <= 0.0 {
-            continue;
-        }
-        if sum <= min_target {
-            // Narrow table: stretch gently to align cleanly with prose column.
-            let extra_per_col = (min_target - sum) / widths.len() as f32;
-            for w in widths.iter_mut() {
-                *w += extra_per_col;
-            }
-        } else if sum > max_target {
-            // Wide table exceeding viewport budget: protect narrow/compact columns up to 112px
-            // (keeps dates like `2026-01-15`, IDs like `TASK-1024`, and short CJK headers
-            // on a single line) while compressing wide prose columns cleanly.
-            let floors: Vec<f32> = widths.iter().map(|&w| w.clamp(42.0, 112.0)).collect();
-            let floor_sum: f32 = floors.iter().sum();
-            if floor_sum >= max_target {
-                let scale = max_target / sum;
-                for w in widths.iter_mut() {
-                    *w = (*w * scale).max(44.0);
-                }
-            } else {
-                let surplus_avail = max_target - floor_sum;
-                let surplus_total: f32 = widths
-                    .iter()
-                    .zip(&floors)
-                    .map(|(&w, &f)| (w - f).max(0.0))
-                    .sum();
-                if surplus_total > 0.0 {
-                    for (w, &f) in widths.iter_mut().zip(&floors) {
-                        let extra = (*w - f).max(0.0) / surplus_total * surplus_avail;
-                        *w = f + extra;
-                    }
-                }
-            }
-        }
-        // If `min_target < sum <= max_target`: keep exact natural widths with zero clipping!
-    }
-
-    natural
-}
-
 pub(super) fn wrap_line(
     fonts: &FontSystem,
     font: Font,
@@ -494,7 +360,7 @@ pub(super) fn wrap_line(
     ranges
 }
 
-fn is_cjk_line_start_forbidden(ch: char) -> bool {
+pub(super) fn is_cjk_line_start_forbidden(ch: char) -> bool {
     matches!(
         ch,
         '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '】' | '》' | '」' | '』' | '”' | '’'

@@ -854,10 +854,34 @@ impl DocumentBuffer {
         last_line: usize,
         col_idx: usize,
     ) {
+        self.table_delete_columns(header_line, last_line, col_idx, col_idx);
+    }
+
+    /// Removes inclusive column range `col_start..=col_end` in a single atomic undo step,
+    /// always preserving at least one column.
+    pub fn table_delete_columns(
+        &mut self,
+        header_line: usize,
+        last_line: usize,
+        col_start: usize,
+        col_end: usize,
+    ) {
         let header_cells = split_table_cells_with_ranges(&self.line_text(header_line));
-        if header_cells.len() <= 1 || col_idx >= header_cells.len() {
+        let total_cols = header_cells.len();
+        if total_cols <= 1 || col_start > col_end || col_start >= total_cols {
             return;
         }
+        let mut clamped_end = col_end.min(total_cols - 1);
+        let remove_count = clamped_end - col_start + 1;
+        if remove_count >= total_cols {
+            // Never delete the final remaining column.
+            if clamped_end > col_start {
+                clamped_end -= 1;
+            } else {
+                return;
+            }
+        }
+
         let range = self.line_content_byte_range(header_line).start
             ..self.line_content_byte_range(last_line).end;
         let mut rebuilt = Vec::with_capacity(last_line - header_line + 1);
@@ -867,8 +891,9 @@ impl DocumentBuffer {
                 .into_iter()
                 .map(|c| escape_table_cell(&c.text))
                 .collect();
-            if col_idx < cells.len() {
-                cells.remove(col_idx);
+            let hi = clamped_end.min(cells.len().saturating_sub(1));
+            if col_start <= hi && cells.len() > 1 {
+                cells.drain(col_start..=hi);
             }
             rebuilt.push(format_table_row(&cells));
         }
@@ -881,7 +906,7 @@ impl DocumentBuffer {
 
         let new_header = self.line_text(header_line);
         let new_cells = split_table_cells_with_ranges(&new_header);
-        let target_col = col_idx.min(new_cells.len().saturating_sub(1));
+        let target_col = col_start.min(new_cells.len().saturating_sub(1));
         let caret = new_cells
             .get(target_col)
             .map_or(range.start, |c| range.start + c.content_range.start);
@@ -897,6 +922,20 @@ impl DocumentBuffer {
         col_idx: usize,
         align: TableAlign,
     ) {
+        self.table_set_columns_align(sep_line, col_idx, col_idx, align);
+    }
+
+    /// Updates alignment tokens for inclusive columns `col_start..=col_end` in a single atomic undo step.
+    pub fn table_set_columns_align(
+        &mut self,
+        sep_line: usize,
+        col_start: usize,
+        col_end: usize,
+        align: TableAlign,
+    ) {
+        if col_start > col_end {
+            return;
+        }
         let (caret_line, caret_col) = self.byte_to_line_col(self.caret);
         let sep_range = self.line_content_byte_range(sep_line);
         let sep_text = self.line_text(sep_line);
@@ -904,10 +943,13 @@ impl DocumentBuffer {
             .into_iter()
             .map(|c| c.text)
             .collect();
-        if col_idx >= cells.len() {
+        if col_start >= cells.len() {
             return;
         }
-        cells[col_idx] = align.separator_token().to_owned();
+        let hi = col_end.min(cells.len() - 1);
+        for cell in &mut cells[col_start..=hi] {
+            *cell = align.separator_token().to_owned();
+        }
         let updated = format_table_row(&cells);
         self.push_undo();
         let s_char = self.rope.byte_to_char(sep_range.start);
@@ -921,6 +963,215 @@ impl DocumentBuffer {
         self.caret = self.clamp_to_char_boundary(restored);
         self.anchor = self.caret;
         self.mark_edited();
+    }
+
+    /// Clears all cells inside the editable-row rectangle `row_start..=row_end` × `col_start..=col_end`
+    /// in a single atomic undo step without ever breaking `|` column structure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn table_clear_rect(
+        &mut self,
+        header_line: usize,
+        last_line: usize,
+        editable_lines: &[usize],
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    ) {
+        if editable_lines.is_empty() || row_start > row_end || col_start > col_end {
+            return;
+        }
+        let max_row = row_end.min(editable_lines.len() - 1);
+        let target_lines = &editable_lines[row_start..=max_row];
+        let range = self.line_content_byte_range(header_line).start
+            ..self.line_content_byte_range(last_line).end;
+
+        let mut rebuilt = Vec::with_capacity(last_line - header_line + 1);
+        let mut changed = false;
+        for line_i in header_line..=last_line {
+            let line = self.line_text(line_i);
+            if target_lines.contains(&line_i) {
+                let mut cells: Vec<String> = split_table_cells_with_ranges(&line)
+                    .into_iter()
+                    .map(|c| escape_table_cell(&c.text))
+                    .collect();
+                for ci in col_start..=col_end.min(cells.len().saturating_sub(1)) {
+                    if !cells[ci].is_empty() {
+                        cells[ci].clear();
+                        changed = true;
+                    }
+                }
+                rebuilt.push(format_table_row(&cells));
+            } else {
+                rebuilt.push(line);
+            }
+        }
+        if !changed {
+            let anchor_line = editable_lines[row_start].min(self.line_count().saturating_sub(1));
+            let anchor_text = self.line_text(anchor_line);
+            let anchor_start = self.line_content_byte_range(anchor_line).start;
+            let caret = split_table_cells_with_ranges(&anchor_text)
+                .get(col_start)
+                .map_or(anchor_start, |c| anchor_start + c.content_range.start);
+            self.caret = self.clamp_to_char_boundary(caret);
+            self.anchor = self.caret;
+            return;
+        }
+        let replacement = rebuilt.join("\n");
+        self.push_undo();
+        let s_char = self.rope.byte_to_char(range.start);
+        let e_char = self.rope.byte_to_char(range.end);
+        self.rope.remove(s_char..e_char);
+        self.rope.insert(s_char, &replacement);
+
+        let anchor_line = editable_lines[row_start].min(self.line_count().saturating_sub(1));
+        let anchor_text = self.line_text(anchor_line);
+        let anchor_start = self.line_content_byte_range(anchor_line).start;
+        let caret = split_table_cells_with_ranges(&anchor_text)
+            .get(col_start)
+            .map_or(anchor_start, |c| anchor_start + c.content_range.start);
+        self.caret = self.clamp_to_char_boundary(caret);
+        self.anchor = self.caret;
+        self.mark_edited();
+    }
+
+    /// Deletes one or more body rows in a single atomic undo step.
+    pub fn table_delete_body_rows(&mut self, row_lines: &[usize], fallback_line: usize) {
+        let mut sorted: Vec<usize> = row_lines
+            .iter()
+            .copied()
+            .filter(|&l| l < self.line_count())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for &row_line in sorted.iter().rev() {
+            let line_start = self.rope.line_to_byte(row_line);
+            let line_slice = self.rope.line(row_line);
+            let mut remove_start = line_start;
+            let remove_end = line_start + line_slice.len_bytes();
+            if remove_end == self.len_bytes() && remove_start > 0 {
+                remove_start -= 1;
+            }
+            let s_char = self.rope.byte_to_char(remove_start);
+            let e_char = self.rope.byte_to_char(remove_end);
+            self.rope.remove(s_char..e_char);
+        }
+
+        let target_line = fallback_line.min(self.line_count().saturating_sub(1));
+        let target_text = self.line_text(target_line);
+        let target_start = self.line_content_byte_range(target_line).start;
+        let caret = split_table_cells_with_ranges(&target_text)
+            .first()
+            .map_or(target_start, |c| target_start + c.content_range.start);
+        self.caret = self.clamp_to_char_boundary(caret);
+        self.anchor = self.caret;
+        self.mark_edited();
+    }
+
+    /// Pastes a 2D TSV grid into a GFM table starting at `(start_editable_row, start_col)`,
+    /// automatically expanding rows/columns when the pasted region overflows the current grid.
+    /// Returns the inclusive bottom-right `(end_editable_row, end_col)` written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn table_paste_tsv(
+        &mut self,
+        header_line: usize,
+        sep_line: usize,
+        last_line: usize,
+        col_count: usize,
+        start_editable_row: usize,
+        start_col: usize,
+        grid: &[Vec<String>],
+    ) -> (usize, usize) {
+        if grid.is_empty() {
+            return (start_editable_row, start_col);
+        }
+        let max_paste_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if max_paste_cols == 0 {
+            return (start_editable_row, start_col);
+        }
+
+        let new_col_count = col_count.max(1).max(start_col + max_paste_cols);
+        let mut editable_rows: Vec<Vec<String>> = Vec::new();
+        let mut sep_cells: Vec<String> = Vec::new();
+
+        for line_i in header_line..=last_line {
+            let line = self.line_text(line_i);
+            let mut cells: Vec<String> = split_table_cells_with_ranges(&line)
+                .into_iter()
+                .map(|c| {
+                    if line_i == sep_line {
+                        c.text
+                    } else {
+                        escape_table_cell(&c.text)
+                    }
+                })
+                .collect();
+            if line_i == sep_line {
+                cells.resize(new_col_count, "---".to_owned());
+                sep_cells = cells;
+            } else {
+                cells.resize(new_col_count, String::new());
+                editable_rows.push(cells);
+            }
+        }
+        if editable_rows.is_empty() {
+            editable_rows.push(vec![String::new(); new_col_count]);
+        }
+        if sep_cells.is_empty() {
+            sep_cells = vec!["---".to_owned(); new_col_count];
+        }
+
+        let needed_rows = start_editable_row + grid.len();
+        while editable_rows.len() < needed_rows {
+            editable_rows.push(vec![String::new(); new_col_count]);
+        }
+
+        for (r_off, paste_row) in grid.iter().enumerate() {
+            let dst_row = &mut editable_rows[start_editable_row + r_off];
+            for (c_off, raw_val) in paste_row.iter().enumerate() {
+                let sanitized = raw_val.replace(['\r', '\n'], " ");
+                dst_row[start_col + c_off] = escape_table_cell(sanitized.trim());
+            }
+        }
+
+        let mut rebuilt = Vec::with_capacity(editable_rows.len() + 1);
+        rebuilt.push(format_table_row(&editable_rows[0]));
+        rebuilt.push(format_table_row(&sep_cells));
+        for row in &editable_rows[1..] {
+            rebuilt.push(format_table_row(row));
+        }
+
+        let range = self.line_content_byte_range(header_line).start
+            ..self.line_content_byte_range(last_line).end;
+        let replacement = rebuilt.join("\n");
+        self.push_undo();
+        let s_char = self.rope.byte_to_char(range.start);
+        let e_char = self.rope.byte_to_char(range.end);
+        self.rope.remove(s_char..e_char);
+        self.rope.insert(s_char, &replacement);
+
+        let end_editable_row = start_editable_row + grid.len() - 1;
+        let end_col = start_col + max_paste_cols - 1;
+        let end_line = if end_editable_row == 0 {
+            header_line
+        } else {
+            sep_line + end_editable_row
+        }
+        .min(self.line_count().saturating_sub(1));
+        let end_text = self.line_text(end_line);
+        let end_line_start = self.line_content_byte_range(end_line).start;
+        let caret = split_table_cells_with_ranges(&end_text)
+            .get(end_col)
+            .map_or(end_line_start, |c| end_line_start + c.content_range.end);
+        self.caret = self.clamp_to_char_boundary(caret);
+        self.anchor = self.caret;
+        self.mark_edited();
+
+        (end_editable_row, end_col)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -1266,6 +1517,57 @@ mod tests {
         assert_eq!(buf.text(), "| Col |  |\n| --- | --- |\n| a\\|b |  |");
         buf.table_delete_column(0, 2, 1);
         assert_eq!(buf.text(), "| Col |\n| --- |\n| a\\|b |");
+    }
+
+    #[test]
+    fn table_clear_rect_delete_rows_and_paste_tsv_are_lossless_and_atomic() {
+        let initial = "| Name | Score | Note |\n| :--- | :---: | ---: |\n| Alice | 95 | ok |\n| Bob | 88 | good |\n| Carol | 91 | fine |";
+        let mut buf = DocumentBuffer::new(initial);
+
+        // 1. Clear 2x2 sub-rectangle (rows 1..=2, cols 0..=1) while keeping col 2 and pipes intact.
+        buf.table_clear_rect(0, 4, &[0, 2, 3, 4], 1, 2, 0, 1);
+        assert_eq!(buf.line_text(2), "|  |  | ok |");
+        assert_eq!(buf.line_text(3), "|  |  | good |");
+        assert_eq!(buf.line_text(4), "| Carol | 91 | fine |");
+
+        // Single undo restores all cleared cells cleanly.
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
+
+        // 2. Delete multiple body rows in one atomic undo step.
+        buf.table_delete_body_rows(&[2, 4], 0);
+        assert_eq!(buf.line_count(), 3);
+        assert_eq!(buf.line_text(2), "| Bob | 88 | good |");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
+
+        // 3. Paste a 3x3 TSV grid starting at (row=2, col=1) -> auto-expands rows & columns and escapes `|`.
+        let grid = vec![
+            vec!["100".to_owned(), "a|b".to_owned(), "extra1".to_owned()],
+            vec!["200".to_owned(), "c".to_owned(), "extra2".to_owned()],
+            vec!["300".to_owned(), "d".to_owned(), "extra3".to_owned()],
+        ];
+        let (end_r, end_c) = buf.table_paste_tsv(0, 1, 4, 3, 2, 1, &grid);
+        assert_eq!((end_r, end_c), (4, 3));
+        assert_eq!(buf.line_count(), 6);
+        assert_eq!(buf.line_text(1), "| :--- | :---: | ---: | --- |");
+        assert_eq!(buf.line_text(3), "| Bob | 100 | a\\|b | extra1 |");
+        assert_eq!(buf.line_text(4), "| Carol | 200 | c | extra2 |");
+        assert_eq!(buf.line_text(5), "|  | 300 | d | extra3 |");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
+
+        // 4. Atomic multi-column align and multi-column delete (preserving at least 1 column).
+        buf.table_set_columns_align(1, 0, 2, TableAlign::Right);
+        assert_eq!(buf.line_text(1), "| ---: | ---: | ---: |");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
+
+        buf.table_delete_columns(0, 4, 0, 2); // attempts all 3 cols -> safely keeps last col!
+        assert_eq!(buf.line_text(0), "| Note |");
+        assert_eq!(buf.line_text(2), "| ok |");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
     }
 
     #[test]

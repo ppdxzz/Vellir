@@ -104,6 +104,8 @@ pub struct Strings {
     pub notice_exported_html: &'static str,
     pub notice_print_preview: &'static str,
     pub notice_copied_code: &'static str,
+    pub notice_copied_table: &'static str,
+    pub notice_copied_table_md: &'static str,
     pub err_open_failed: &'static str,
     pub err_save_failed: &'static str,
     pub err_reload_failed: &'static str,
@@ -126,6 +128,7 @@ pub struct Strings {
     pub tbl_del_row: &'static str,
     pub tbl_add_col: &'static str,
     pub tbl_del_col: &'static str,
+    pub tbl_copy_md: &'static str,
 
     // Modern minimalist shell, Welcome & Appearance panel
     pub new_doc_tip: &'static str,
@@ -230,6 +233,8 @@ static ZH_CN: Strings = Strings {
     notice_exported_html: "已导出 HTML",
     notice_print_preview: "已打开打印预览（可存为 PDF）",
     notice_copied_code: "已复制代码块",
+    notice_copied_table: "已复制表格数据 (TSV)",
+    notice_copied_table_md: "已复制 Markdown 表格",
     err_open_failed: "打开失败：",
     err_save_failed: "保存失败：",
     err_reload_failed: "重载失败：",
@@ -251,6 +256,7 @@ static ZH_CN: Strings = Strings {
     tbl_del_row: "-行",
     tbl_add_col: "+列",
     tbl_del_col: "-列",
+    tbl_copy_md: "MD",
 
     new_doc_tip: "新建文档 (Cmd+N)",
     toggle_mode_tip: "切换即时预览 / 源码模式 (Cmd+/)",
@@ -354,6 +360,8 @@ static EN: Strings = Strings {
     notice_exported_html: "Exported HTML",
     notice_print_preview: "Opened print preview (Save as PDF)",
     notice_copied_code: "Copied code block",
+    notice_copied_table: "Copied table data (TSV)",
+    notice_copied_table_md: "Copied Markdown table",
     err_open_failed: "Open failed: ",
     err_save_failed: "Save failed: ",
     err_reload_failed: "Reload failed: ",
@@ -375,6 +383,7 @@ static EN: Strings = Strings {
     tbl_del_row: "-Row",
     tbl_add_col: "+Col",
     tbl_del_col: "-Col",
+    tbl_copy_md: "MD",
 
     new_doc_tip: "New Document (Cmd+N)",
     toggle_mode_tip: "Toggle Preview / Source (Cmd+/)",

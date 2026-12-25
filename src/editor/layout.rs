@@ -1,22 +1,21 @@
-use std::collections::HashMap;
 use std::ops::Range;
 
 use cpui::{Font, FontSystem, Rect, TextDirection};
 
 use crate::markdown::{
-    LineKind, TableAlign, TableRowKind, classify_lines, classify_non_code_line, line_prefix_bytes,
-    parse_inline_spans,
+    LineKind, TableRowKind, classify_lines, classify_non_code_line, line_prefix_bytes,
 };
 
-use super::inline::{
-    aligned_cell_x, build_row_runs, collect_special_blocks, compute_table_column_widths,
-    measure_multiline_math_height, table_cell_pad_x, wrap_line,
+use super::inline::{build_row_runs, collect_special_blocks, measure_multiline_math_height, wrap_line};
+use super::table::{
+    TABLE_BOTTOM_GAP, TABLE_TOP_GAP, TableMetrics, build_table_visual_row,
+    compute_single_table_widths, table_body_font_size, table_origin_x_for,
 };
 use super::{
     BODY_FONT_SIZE, BOTTOM_PADDING, CODE_FONT_SIZE, DisplayMathVisual, EditorMode, EditorView,
     HORIZONTAL_MARGIN, IMAGE_MAX_HEIGHT, IMAGE_PLACEHOLDER_H, IMAGE_SOURCE_BAR_H, ImageDisplay,
     LayoutCache, MATH_SOURCE_BAR_H, MERMAID_HEADER_H, MermaidVisual, SOURCE_FONT_SIZE,
-    SOURCE_GUTTER_WIDTH, TABLE_FONT_SIZE, TABLE_ROW_HEIGHT, TABLE_TOP_GAP, TOP_PADDING, VisualRow,
+    SOURCE_GUTTER_WIDTH, TOP_PADDING, VisualRow,
 };
 use crate::math::measure_display_math;
 use crate::mermaid::measure_mermaid_height;
@@ -103,12 +102,35 @@ impl EditorView {
         };
 
         let max_table_w = (viewport_w - 56.0).max(content_w);
-        let table_col_widths =
-            compute_table_column_widths(fonts, &line_kinds, content_w, max_table_w);
+        let mut table_metrics: Vec<TableMetrics> = tables
+            .iter()
+            .map(|table| {
+                let col_widths = compute_single_table_widths(
+                    fonts,
+                    &line_kinds,
+                    table,
+                    content_w,
+                    max_table_w,
+                    self.font_scale,
+                );
+                let total_w: f32 = col_widths.iter().sum();
+                let origin_x = table_origin_x_for(total_w, content_x, content_w, viewport_w);
+                let editable_lines: Vec<usize> = (table.header_line..=table.last_line)
+                    .filter(|&l| l != table.separator_line)
+                    .collect();
+                TableMetrics::new(
+                    table.table_id,
+                    origin_x,
+                    col_widths,
+                    editable_lines,
+                    self.font_scale,
+                )
+            })
+            .collect();
 
         let mut rows = Vec::with_capacity(line_count + 16);
         let mut line_first_row = Vec::with_capacity(line_count);
-        let mut table_body_counters: HashMap<usize, usize> = HashMap::new();
+        let mut table_body_counters = vec![0usize; tables.len()];
         let mut y = TOP_PADDING;
 
         for line_idx in 0..line_count {
@@ -133,8 +155,7 @@ impl EditorView {
                     font: Font::mono(CODE_FONT_SIZE),
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
-                    table_body_index: 0,
-                    table_wrapped_cells: None,
+                    table_row: None,
                     image: None,
                     display_math: None,
                     mermaid: None,
@@ -165,8 +186,7 @@ impl EditorView {
                     font: Font::mono(CODE_FONT_SIZE),
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
-                    table_body_index: 0,
-                    table_wrapped_cells: None,
+                    table_row: None,
                     image: None,
                     display_math: None,
                     mermaid: Some(MermaidVisual { source, diagram_h }),
@@ -197,8 +217,7 @@ impl EditorView {
                     font: Font::mono(CODE_FONT_SIZE),
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
-                    table_body_index: 0,
-                    table_wrapped_cells: None,
+                    table_row: None,
                     image: None,
                     display_math: Some(DisplayMathVisual {
                         expr,
@@ -231,8 +250,7 @@ impl EditorView {
                     font: Font::mono(12.5),
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
-                    table_body_index: 0,
-                    table_wrapped_cells: None,
+                    table_row: None,
                     image: None,
                     display_math: Some(DisplayMathVisual {
                         expr: expr.clone(),
@@ -288,8 +306,7 @@ impl EditorView {
                     font: Font::mono(12.5),
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
-                    table_body_index: 0,
-                    table_wrapped_cells: None,
+                    table_row: None,
                     image: Some(ImageDisplay {
                         resolved_path,
                         phys_w,
@@ -315,21 +332,21 @@ impl EditorView {
                     ..
                 } = kind
             {
-                let col_widths = table_col_widths.get(table_id);
+                let tid = *table_id;
                 match role {
                     TableRowKind::Separator => {
+                        let origin_x = table_metrics.get(tid).map_or(content_x, |m| m.origin_x);
                         rows.push(VisualRow {
                             line_idx,
                             byte_range: 0..line_str.len(),
                             y,
                             height: 0.0,
                             baseline: 0.0,
-                            text_x: content_x,
-                            font: Font::ui(TABLE_FONT_SIZE),
+                            text_x: origin_x,
+                            font: Font::ui(table_body_font_size(self.font_scale)),
                             is_first_of_line: true,
                             hanging_prefix_bytes: 0,
-                            table_body_index: 0,
-                            table_wrapped_cells: None,
+                            table_row: None,
                             image: None,
                             display_math: None,
                             mermaid: None,
@@ -338,84 +355,35 @@ impl EditorView {
                     }
                     TableRowKind::Header | TableRowKind::Body => {
                         let is_header = *role == TableRowKind::Header;
-                        let body_idx = if is_header {
+                        let (editable_row_idx, body_idx) = if is_header {
                             y += TABLE_TOP_GAP;
-                            0
-                        } else {
-                            let idx = *table_body_counters.entry(*table_id).or_insert(0);
-                            *table_body_counters.entry(*table_id).or_insert(0) += 1;
-                            idx
-                        };
-                        let font = if is_header {
-                            Font::ui(TABLE_FONT_SIZE).bold()
-                        } else {
-                            Font::ui(TABLE_FONT_SIZE)
-                        };
-                        let metrics = fonts.metrics(font);
-                        let raw_h = (metrics.ascent + metrics.descent).max(font.size);
-                        let line_h = (raw_h * 1.32).ceil();
-
-                        let mut max_lines = 1usize;
-                        let mut wrapped_all: Vec<Vec<String>> = Vec::with_capacity(cells.len());
-                        if let Some(widths) = col_widths {
-                            let pad_x = table_cell_pad_x(widths.len());
-                            for (ci, cell) in cells.iter().enumerate() {
-                                let col_w = widths.get(ci).copied().unwrap_or(100.0);
-                                let avail_w = (col_w - pad_x * 2.0).max(24.0);
-                                let plain: String = parse_inline_spans(&cell.text)
-                                    .into_iter()
-                                    .map(|s| s.text)
-                                    .collect();
-                                let ranges = wrap_line(fonts, font, &plain, 0, avail_w);
-                                max_lines = max_lines.max(ranges.len());
-                                let lines: Vec<String> = ranges
-                                    .into_iter()
-                                    .map(|r| plain[r].trim().to_owned())
-                                    .collect();
-                                wrapped_all.push(lines);
+                            if let Some(m) = table_metrics.get_mut(tid) {
+                                m.top_y = y;
                             }
-                        }
-
-                        let min_h = if is_header {
-                            TABLE_ROW_HEIGHT + 4.0
+                            (0, 0)
                         } else {
-                            TABLE_ROW_HEIGHT
+                            let idx = table_body_counters[tid];
+                            table_body_counters[tid] += 1;
+                            (idx + 1, idx)
                         };
-                        let row_h = if max_lines > 1 {
-                            (max_lines as f32 * line_h + 14.0).max(min_h)
-                        } else {
-                            min_h
-                        };
-                        let baseline = if max_lines > 1 {
-                            (7.0 + (line_h - raw_h) * 0.5 + metrics.ascent).round()
-                        } else {
-                            ((row_h - raw_h) * 0.5 + metrics.ascent).round()
-                        };
-                        let wrapped_opt = if max_lines > 1 {
-                            Some(wrapped_all)
-                        } else {
-                            None
-                        };
-
-                        rows.push(VisualRow {
+                        let vrow = build_table_visual_row(
+                            fonts,
                             line_idx,
-                            byte_range: 0..line_str.len(),
+                            line_str,
+                            role,
+                            cells,
+                            &table_metrics[tid],
+                            editable_row_idx,
+                            body_idx,
                             y,
-                            height: row_h,
-                            baseline,
-                            text_x: content_x,
-                            font,
-                            is_first_of_line: true,
-                            hanging_prefix_bytes: 0,
-                            table_body_index: body_idx,
-                            table_wrapped_cells: wrapped_opt,
-                            image: None,
-                            display_math: None,
-                            mermaid: None,
-                        });
-                        y += row_h;
+                        );
+                        y += vrow.height;
+                        rows.push(vrow);
                         if *is_last_row {
-                            y += 12.0;
+                            if let Some(m) = table_metrics.get_mut(tid) {
+                                m.bottom_y = y;
+                            }
+                            y += TABLE_BOTTOM_GAP;
                         }
                         continue;
                     }
@@ -452,7 +420,7 @@ impl EditorView {
             line_kinds,
             line_texts,
             tables,
-            table_col_widths,
+            table_metrics,
             rows,
             line_first_row,
         };
@@ -516,8 +484,7 @@ impl EditorView {
                 font,
                 is_first_of_line: sub_idx == 0,
                 hanging_prefix_bytes: if sub_idx == 0 { hanging_prefix } else { 0 },
-                table_body_index: 0,
-                table_wrapped_cells: None,
+                table_row: None,
                 image: None,
                 display_math: None,
                 mermaid: None,
@@ -569,6 +536,15 @@ impl EditorView {
         };
         if self.layout.active_special_block != desired_special {
             return false;
+        }
+
+        // Fast path for edits inside a visual GFM table cell: update ONLY this table (or just
+        // this single row in O(1)) instead of re-laying out the whole document!
+        if matches!(
+            self.layout.line_kinds.get(edit_line),
+            Some(LineKind::TableRow { .. })
+        ) {
+            return self.try_incremental_table_line_layout(fonts, edit_line);
         }
 
         // Don't incrementally edit lines immediately adjacent to a table (could merge/split it).
@@ -694,6 +670,17 @@ impl EditorView {
             for row in &mut self.layout.rows[tail_start..] {
                 row.y += dy;
             }
+            for (table, metrics) in self
+                .layout
+                .tables
+                .iter()
+                .zip(&mut self.layout.table_metrics)
+            {
+                if table.header_line > edit_line {
+                    metrics.top_y += dy;
+                    metrics.bottom_y += dy;
+                }
+            }
             self.layout.total_height += dy;
         }
 
@@ -818,16 +805,6 @@ impl EditorView {
         row.byte_range.end >= line_len
     }
 
-    /// Horizontal left origin for a table of width `table_w`:
-    /// wide tables break out symmetrically past the prose column up to viewport margins.
-    pub(super) fn table_origin_x(&self, table_w: f32) -> f32 {
-        if table_w > self.layout.content_w + 1.0 {
-            ((self.layout.viewport_w - table_w) * 0.5).max(28.0)
-        } else {
-            self.layout.content_x
-        }
-    }
-
     /// O(log N) binary search for the first row whose bottom edge reaches `min_y`.
     pub(super) fn first_visible_row_idx(&self, min_y: f32) -> usize {
         self.layout
@@ -871,7 +848,7 @@ impl EditorView {
         let line_start = self.buffer.line_content_byte_range(row.line_idx).start;
         let kind = &self.layout.line_kinds[row.line_idx];
 
-        // Hit-test directly into the exact clicked GFM table cell and character!
+        // Hit-test directly into the exact clicked GFM table cell and wrapped line/character!
         if self.mode == EditorMode::LivePreview
             && let LineKind::TableRow {
                 table_id,
@@ -881,38 +858,11 @@ impl EditorView {
                 ..
             } = kind
             && *role != TableRowKind::Separator
-            && let Some(col_widths) = self.layout.table_col_widths.get(table_id)
         {
-            let table_w: f32 = col_widths.iter().sum();
-            let mut cell_x = self.table_origin_x(table_w);
-            let mut hit_col = col_widths.len().saturating_sub(1);
-            let mut hit_cell_x = cell_x;
-            let mut hit_col_w = col_widths.last().copied().unwrap_or(100.0);
-            for (ci, &cw) in col_widths.iter().enumerate() {
-                if local_x < cell_x + cw {
-                    hit_col = ci;
-                    hit_cell_x = cell_x;
-                    hit_col_w = cw;
-                    break;
-                }
-                cell_x += cw;
-            }
-            if let Some(cell) = cells.get(hit_col) {
-                let cell_font = if *role == TableRowKind::Header {
-                    Font::ui(TABLE_FONT_SIZE).bold()
-                } else {
-                    Font::ui(TABLE_FONT_SIZE)
-                };
-                let align = alignments.get(hit_col).copied().unwrap_or(TableAlign::Left);
-                let raw_cell = &line_text[cell.content_range.clone()];
-                let raw_w = fonts.measure(cell_font, raw_cell);
-                let pad_x = table_cell_pad_x(col_widths.len());
-                let text_start_x = aligned_cell_x(hit_cell_x, hit_col_w, raw_w, align, pad_x);
-                let rel_x = (local_x - text_start_x).max(0.0);
-                let rel_byte = fonts.index_at(cell_font, raw_cell, TextDirection::Ltr, rel_x);
-                return line_start + cell.content_range.start + rel_byte;
-            }
-            return line_start;
+            return self.table_hit_test_row(
+                fonts, row, line_text, line_start, *table_id, role, cells, alignments, local_x,
+                local_y,
+            );
         }
 
         // Clicking to the left of `text_x` on a Live Preview list/quote/heading snaps cleanly to
@@ -1050,53 +1000,13 @@ impl EditorView {
         let line_text = &self.layout.line_texts[row.line_idx];
         let kind = &self.layout.line_kinds[row.line_idx];
 
-        // Active visual table cell IME caret positioning!
+        // Active visual table cell multi-line IME caret positioning!
         if self.mode == EditorMode::LivePreview
-            && let Some(cell) = self.active_table_cell()
+            && let Some(cell) = self.active_editing_table_cell()
             && cell.line_idx == row.line_idx
-            && let Some(col_widths) = self.layout.table_col_widths.get(&cell.table_id)
-            && let LineKind::TableRow { alignments, .. } = kind
+            && let Some(rect) = self.table_ime_caret_rect(fonts, row, &cell, caret_col)
         {
-            let table_w: f32 = col_widths.iter().sum();
-            let cell_x: f32 =
-                self.table_origin_x(table_w) + col_widths.iter().take(cell.col_idx).sum::<f32>();
-            let col_w = col_widths.get(cell.col_idx).copied().unwrap_or(100.0);
-            let cell_font = if cell.role == TableRowKind::Header {
-                Font::ui(TABLE_FONT_SIZE).bold()
-            } else {
-                Font::ui(TABLE_FONT_SIZE)
-            };
-            let align = alignments
-                .get(cell.col_idx)
-                .copied()
-                .unwrap_or(TableAlign::Left);
-            let raw_cell = &line_text[cell.content_range.clone()];
-            let pre_w = if self.preedit.is_empty() {
-                0.0
-            } else {
-                fonts.measure(cell_font, &self.preedit)
-            };
-            let pad_x = table_cell_pad_x(col_widths.len());
-            let draw_x = aligned_cell_x(
-                cell_x,
-                col_w,
-                fonts.measure(cell_font, raw_cell) + pre_w,
-                align,
-                pad_x,
-            );
-            let local_caret = caret_col
-                .saturating_sub(cell.content_range.start)
-                .min(raw_cell.len());
-            let mut x =
-                draw_x + fonts.caret_x(cell_font, raw_cell, TextDirection::Ltr, local_caret);
-            if !self.preedit.is_empty() {
-                let before = match &self.preedit_cursor {
-                    Some(c) => &self.preedit[..c.end.min(self.preedit.len())],
-                    None => &self.preedit,
-                };
-                x += fonts.measure(cell_font, before);
-            }
-            return Some(Rect::new(x, row.y - self.scroll_y, 2.0, row.height));
+            return Some(rect);
         }
 
         if self.mode == EditorMode::LivePreview && row.image.is_some() {
@@ -1243,8 +1153,7 @@ mod tests {
             font: Font::ui(15.0),
             is_first_of_line: true,
             hanging_prefix_bytes: 0,
-            table_body_index: 0,
-            table_wrapped_cells: None,
+            table_row: None,
             image: None,
             display_math: None,
             mermaid: None,

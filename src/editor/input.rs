@@ -6,6 +6,7 @@ use crate::images::save_pasted_png;
 use crate::markdown::{LineKind, TableRowKind, line_prefix_bytes};
 
 use super::inline::build_row_runs;
+use super::table::{TableDragMode, TableHandle, TableRangeSelection};
 use super::{
     ActiveTableCell, EditorMode, EditorView, LinkTarget, MERMAID_HEADER_H, PointerDrag, VisualRow,
 };
@@ -43,20 +44,8 @@ impl EditorView {
     }
 
     fn jump_to_table_cell(&mut self, line_idx: usize, col_idx: usize, select_all_cell: bool) {
-        let Some(LineKind::TableRow { cells, .. }) = self.layout.line_kinds.get(line_idx) else {
-            return;
-        };
-        let Some(cell) = cells.get(col_idx) else {
-            return;
-        };
-        let line_start = self.buffer.line_content_byte_range(line_idx).start;
-        let start = line_start + cell.content_range.start;
-        let end = line_start + cell.content_range.end;
-        if select_all_cell && start < end {
-            self.buffer.set_selection(start, end);
-        } else {
-            self.buffer.set_caret(end, false);
-        }
+        self.table_selection = None;
+        self.move_caret_into_cell(line_idx, col_idx, select_all_cell);
     }
 
     fn navigate_table_tab(&mut self, backwards: bool, allow_insert_row: bool, select_cell: bool) {
@@ -66,9 +55,12 @@ impl EditorView {
         let Some(table) = self.layout.tables.get(cell.table_id).cloned() else {
             return;
         };
-        let editable_rows: Vec<usize> = (table.header_line..=table.last_line)
-            .filter(|&l| l != table.separator_line)
-            .collect();
+        let Some(editable_rows) = self
+            .table_metrics(cell.table_id)
+            .map(|m| m.editable_lines.clone())
+        else {
+            return;
+        };
         let Some(pos) = editable_rows.iter().position(|&l| l == cell.line_idx) else {
             return;
         };
@@ -79,10 +71,11 @@ impl EditorView {
             } else if pos + 1 < editable_rows.len() {
                 self.jump_to_table_cell(editable_rows[pos + 1], 0, select_cell);
             } else if allow_insert_row {
-                // Classic Typora behavior: Tab on very last cell adds a new row!
+                self.table_selection = None;
                 self.buffer
                     .table_insert_row_after(table.last_line, table.col_count);
             } else if table.last_line + 1 < self.buffer.line_count() {
+                self.table_selection = None;
                 let next_start = self.buffer.line_content_byte_range(table.last_line + 1).start;
                 self.buffer.set_caret(next_start, false);
             }
@@ -91,6 +84,7 @@ impl EditorView {
         } else if pos > 0 {
             self.jump_to_table_cell(editable_rows[pos - 1], table.col_count - 1, select_cell);
         } else if !allow_insert_row && table.header_line > 0 {
+            self.table_selection = None;
             let prev_end = self.buffer.line_content_byte_range(table.header_line - 1).end;
             self.buffer.set_caret(prev_end, false);
         }
@@ -103,9 +97,12 @@ impl EditorView {
         let Some(table) = self.layout.tables.get(cell.table_id).cloned() else {
             return false;
         };
-        let editable_rows: Vec<usize> = (table.header_line..=table.last_line)
-            .filter(|&l| l != table.separator_line)
-            .collect();
+        let Some(editable_rows) = self
+            .table_metrics(cell.table_id)
+            .map(|m| m.editable_lines.clone())
+        else {
+            return false;
+        };
         let Some(pos) = editable_rows.iter().position(|&l| l == cell.line_idx) else {
             return false;
         };
@@ -114,8 +111,8 @@ impl EditorView {
                 self.jump_to_table_cell(editable_rows[pos + 1], cell.col_idx, false);
                 return true;
             }
-            // Exit table downward cleanly.
             if table.last_line + 1 < self.buffer.line_count() {
+                self.table_selection = None;
                 let next_start = self.buffer.line_content_byte_range(table.last_line + 1).start;
                 self.buffer.set_caret(next_start, false);
                 return true;
@@ -125,8 +122,8 @@ impl EditorView {
                 self.jump_to_table_cell(editable_rows[pos - 1], cell.col_idx, false);
                 return true;
             }
-            // Exit table upward cleanly.
             if table.header_line > 0 {
+                self.table_selection = None;
                 let prev_end = self.buffer.line_content_byte_range(table.header_line - 1).end;
                 self.buffer.set_caret(prev_end, false);
                 return true;
@@ -319,6 +316,7 @@ impl EditorView {
         let local_y = py - rect.y;
 
         let over_inline_control = self.hovered_table_action.is_some()
+            || self.hovered_table_handle.is_some()
             || self.hovered_copy_fence.is_some()
             || self.hovered_link.is_some()
             || (self.mode == EditorMode::LivePreview
@@ -328,8 +326,25 @@ impl EditorView {
             if over_inline_control || self.pointer_drag == PointerDrag::ConsumedByControl {
                 return;
             }
+            self.table_selection = None;
             let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
             self.buffer.select_word_at(byte_idx);
+            // Guard double-click inside a visual table cell so selection NEVER crosses a `|` pipe!
+            if self.mode == EditorMode::LivePreview
+                && let Some(cell) = self.active_table_cell()
+            {
+                let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
+                let cell_s = line_start + cell.content_range.start;
+                let cell_e = line_start + cell.content_range.end;
+                let sel = self.buffer.selection_range();
+                let clamped_s = sel.start.clamp(cell_s, cell_e);
+                let clamped_e = sel.end.clamp(cell_s, cell_e);
+                if clamped_s < clamped_e {
+                    self.buffer.set_selection(clamped_s, clamped_e);
+                } else {
+                    self.buffer.set_caret(byte_idx.clamp(cell_s, cell_e), false);
+                }
+            }
             self.pointer_drag = PointerDrag::None;
             self.bump_paint();
             return;
@@ -338,6 +353,26 @@ impl EditorView {
             if over_inline_control || self.pointer_drag == PointerDrag::ConsumedByControl {
                 return;
             }
+            // Triple-click inside a visual table row selects the ENTIRE visual row cleanly!
+            if let Some(coord) = self.table_cell_at_point(local_x, local_y)
+                && let Some(metrics) = self.table_metrics(coord.table_id)
+                && metrics.col_count() > 0
+            {
+                let cols = metrics.col_count();
+                let line_idx = metrics.editable_lines[coord.editable_row];
+                self.table_selection = Some(TableRangeSelection {
+                    table_id: coord.table_id,
+                    anchor_row: coord.editable_row,
+                    anchor_col: 0,
+                    focus_row: coord.editable_row,
+                    focus_col: cols - 1,
+                });
+                self.move_caret_into_cell(line_idx, 0, false);
+                self.pointer_drag = PointerDrag::None;
+                self.bump_paint();
+                return;
+            }
+            self.table_selection = None;
             let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
             let (line, _) = self.buffer.byte_to_line_col(byte_idx);
             self.buffer.select_line(line);
@@ -349,19 +384,88 @@ impl EditorView {
         if response.pressed() {
             match self.pointer_drag {
                 PointerDrag::None => {
-                    // First check floating table toolbar clicks!
+                    // 1. Floating table toolbar clicks
                     if let Some(action) = self.hovered_table_action {
                         self.execute_table_action(action);
                         self.pointer_drag = PointerDrag::ConsumedByControl;
                         return;
                     }
-                    // Next check code block Copy button clicks!
+                    // 2. Subtle row / column handle clicks (select full row/col, drag to sweep)
+                    if let Some(handle) = self.hovered_table_handle {
+                        let shift = ui.input().shift;
+                        match handle {
+                            TableHandle::Row {
+                                table_id,
+                                editable_row,
+                            } => {
+                                if let Some(metrics) = self.table_metrics(table_id).cloned()
+                                    && metrics.col_count() > 0
+                                {
+                                    let anchor_row = if shift
+                                        && let Some(prev) = self.valid_table_selection()
+                                        && prev.table_id == table_id
+                                    {
+                                        prev.anchor_row
+                                    } else {
+                                        editable_row
+                                    };
+                                    self.table_selection = Some(TableRangeSelection {
+                                        table_id,
+                                        anchor_row,
+                                        anchor_col: 0,
+                                        focus_row: editable_row,
+                                        focus_col: metrics.col_count() - 1,
+                                    });
+                                    self.move_caret_into_cell(
+                                        metrics.editable_lines[editable_row],
+                                        0,
+                                        false,
+                                    );
+                                    self.pointer_drag = PointerDrag::TableRect {
+                                        table_id,
+                                        mode: TableDragMode::Rows,
+                                    };
+                                    self.bump_paint();
+                                    return;
+                                }
+                            }
+                            TableHandle::Col { table_id, col } => {
+                                if let Some(metrics) = self.table_metrics(table_id).cloned()
+                                    && metrics.row_count() > 0
+                                {
+                                    let anchor_col = if shift
+                                        && let Some(prev) = self.valid_table_selection()
+                                        && prev.table_id == table_id
+                                    {
+                                        prev.anchor_col
+                                    } else {
+                                        col
+                                    };
+                                    self.table_selection = Some(TableRangeSelection {
+                                        table_id,
+                                        anchor_row: 0,
+                                        anchor_col,
+                                        focus_row: metrics.row_count() - 1,
+                                        focus_col: col,
+                                    });
+                                    self.move_caret_into_cell(metrics.editable_lines[0], col, false);
+                                    self.pointer_drag = PointerDrag::TableRect {
+                                        table_id,
+                                        mode: TableDragMode::Cols,
+                                    };
+                                    self.bump_paint();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    // 3. Code block Copy button clicks
                     if let Some(fence_line) = self.hovered_copy_fence {
                         self.copy_code_block(fence_line);
                         self.pointer_drag = PointerDrag::ConsumedByControl;
                         return;
                     }
-                    // Cmd+Click on an Obsidian [[WikiLink]] or Markdown [label](url) opens it!
+                    // 4. Cmd+Click on an Obsidian [[WikiLink]] or Markdown [label](url)
                     if ui.input().command
                         && let Some(target) = self.hovered_link.clone()
                     {
@@ -369,7 +473,7 @@ impl EditorView {
                         self.pointer_drag = PointerDrag::ConsumedByControl;
                         return;
                     }
-                    // Next check task checkbox toggle clicks (works even on the active line!).
+                    // 5. Task checkbox toggle clicks
                     if self.mode == EditorMode::LivePreview
                         && let Some(task_line) = self.task_checkbox_line_at(local_x, local_y)
                     {
@@ -377,17 +481,159 @@ impl EditorView {
                         self.pointer_drag = PointerDrag::ConsumedByControl;
                         return;
                     }
-                    let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
+
+                    let cell_coord = self.table_cell_at_point(local_x, local_y);
                     let extend = ui.input().shift;
+
+                    // Shift+Click across cells in the same table forms a crisp rectangular range!
+                    if extend && let Some(coord) = cell_coord {
+                        if let Some(prev) = self.valid_table_selection()
+                            && prev.table_id == coord.table_id
+                        {
+                            self.table_selection = Some(TableRangeSelection {
+                                focus_row: coord.editable_row,
+                                focus_col: coord.col,
+                                ..prev
+                            });
+                            if let Some(line_idx) = self
+                                .table_metrics(coord.table_id)
+                                .and_then(|m| m.editable_lines.get(coord.editable_row).copied())
+                            {
+                                self.move_caret_into_cell(line_idx, coord.col, false);
+                            }
+                            self.pointer_drag = PointerDrag::TableRect {
+                                table_id: coord.table_id,
+                                mode: TableDragMode::Cells,
+                            };
+                            self.bump_paint();
+                            return;
+                        } else if let Some(active) = self.active_table_cell()
+                            && active.table_id == coord.table_id
+                            && let Some(metrics) = self.table_metrics(coord.table_id)
+                            && let Some(active_er) = metrics.editable_row_of_line(active.line_idx)
+                            && (active_er != coord.editable_row || active.col_idx != coord.col)
+                        {
+                            let line_idx = metrics.editable_lines[coord.editable_row];
+                            self.table_selection = Some(TableRangeSelection {
+                                table_id: coord.table_id,
+                                anchor_row: active_er,
+                                anchor_col: active.col_idx,
+                                focus_row: coord.editable_row,
+                                focus_col: coord.col,
+                            });
+                            self.move_caret_into_cell(line_idx, coord.col, false);
+                            self.pointer_drag = PointerDrag::TableRect {
+                                table_id: coord.table_id,
+                                mode: TableDragMode::Cells,
+                            };
+                            self.bump_paint();
+                            return;
+                        }
+                    }
+
+                    self.table_selection = None;
+                    let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
                     self.buffer.set_caret(byte_idx, extend);
-                    self.pointer_drag = PointerDrag::Selecting;
+                    self.pointer_drag = PointerDrag::Selecting {
+                        table_anchor: cell_coord,
+                    };
                     self.bump_paint();
                 }
-                PointerDrag::Selecting => {
+                PointerDrag::Selecting { table_anchor } => {
+                    // Seamless drag-to-range upgrade: once pointer crosses into another cell of
+                    // the same table, switch cleanly to `TableRangeSelection`!
+                    if let Some(anchor) = table_anchor {
+                        if let Some(cur) = self.table_cell_at_point(local_x, local_y)
+                            && cur.table_id == anchor.table_id
+                            && (cur.editable_row != anchor.editable_row || cur.col != anchor.col)
+                        {
+                            self.table_selection = Some(TableRangeSelection {
+                                table_id: anchor.table_id,
+                                anchor_row: anchor.editable_row,
+                                anchor_col: anchor.col,
+                                focus_row: cur.editable_row,
+                                focus_col: cur.col,
+                            });
+                            if let Some(line_idx) = self
+                                .table_metrics(anchor.table_id)
+                                .and_then(|m| m.editable_lines.get(cur.editable_row).copied())
+                            {
+                                self.move_caret_into_cell(line_idx, cur.col, false);
+                            }
+                            self.pointer_drag = PointerDrag::TableRect {
+                                table_id: anchor.table_id,
+                                mode: TableDragMode::Cells,
+                            };
+                            self.bump_paint();
+                            return;
+                        }
+                        // If pointer moved outside the table vertically, downgrade cleanly to stream selection.
+                        if let Some(metrics) = self.table_metrics(anchor.table_id) {
+                            let doc_y = local_y + self.scroll_y;
+                            if doc_y < metrics.top_y - 4.0 || doc_y > metrics.bottom_y + 4.0 {
+                                self.pointer_drag = PointerDrag::Selecting { table_anchor: None };
+                            }
+                        }
+                    }
                     let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
                     if byte_idx != self.buffer.caret() {
                         self.buffer.set_caret(byte_idx, true);
                         self.bump_paint();
+                    }
+                }
+                PointerDrag::TableRect { table_id, mode } => {
+                    let Some(metrics) = self.table_metrics(table_id).cloned() else {
+                        return;
+                    };
+                    // If user drags a cell range outside the table vertically into prose,
+                    // smoothly transition to document stream selection so table + prose copy together!
+                    if mode == TableDragMode::Cells {
+                        let doc_y = local_y + self.scroll_y;
+                        if (doc_y < metrics.top_y - 12.0 || doc_y > metrics.bottom_y + 12.0)
+                            && let Some(sel) = self.valid_table_selection()
+                            && let Some(&anchor_line) = metrics.editable_lines.get(sel.anchor_row)
+                        {
+                            let line_range = self.buffer.line_content_byte_range(anchor_line);
+                            let anchor_byte = if doc_y < metrics.top_y {
+                                line_range.end
+                            } else {
+                                line_range.start
+                            };
+                            let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
+                            self.table_selection = None;
+                            self.buffer.set_selection(anchor_byte, byte_idx);
+                            self.pointer_drag = PointerDrag::Selecting { table_anchor: None };
+                            self.bump_paint();
+                            return;
+                        }
+                    }
+                    if let Some((r, c)) =
+                        self.table_cell_clamped_at_point(table_id, local_x, local_y)
+                        && let Some(prev) = self.valid_table_selection()
+                    {
+                        let next = match mode {
+                            TableDragMode::Cells => TableRangeSelection {
+                                focus_row: r,
+                                focus_col: c,
+                                ..prev
+                            },
+                            TableDragMode::Rows => TableRangeSelection {
+                                anchor_col: 0,
+                                focus_row: r,
+                                focus_col: metrics.col_count().saturating_sub(1),
+                                ..prev
+                            },
+                            TableDragMode::Cols => TableRangeSelection {
+                                anchor_row: 0,
+                                focus_row: metrics.row_count().saturating_sub(1),
+                                focus_col: c,
+                                ..prev
+                            },
+                        };
+                        if Some(next) != self.table_selection {
+                            self.table_selection = Some(next);
+                            self.bump_paint();
+                        }
                     }
                 }
                 PointerDrag::ConsumedByControl => {
@@ -403,6 +649,11 @@ impl EditorView {
     pub(super) fn handle_keyboard_and_ime(&mut self, ui: &mut Ui<'_>, response: &Response) {
         let shift = ui.input().shift;
         let mut edited = false;
+        let table_sel = if self.mode == EditorMode::LivePreview {
+            self.valid_table_selection()
+        } else {
+            None
+        };
         let in_live_table = if self.mode == EditorMode::LivePreview {
             self.active_table_cell()
         } else {
@@ -416,20 +667,34 @@ impl EditorView {
                 self.preedit.clear();
                 self.preedit.push_str(preedit);
                 self.preedit_cursor = preedit_cursor;
+                if !self.preedit.is_empty() && self.table_selection.is_some() {
+                    self.clear_table_selection_cells();
+                    self.table_selection = None;
+                }
                 self.bump_paint();
             }
 
             let committed = ime.text();
             let pasted_flag = ime.pasted();
             if !committed.is_empty() {
-                if in_live_table.is_some() && committed.contains('|') {
-                    // Escape raw pipe inside visual table cell so columns never break.
-                    let safe = committed.replace('|', "\\|");
-                    self.buffer.insert_text(&safe);
+                if (table_sel.is_some() || in_live_table.is_some())
+                    && self.try_paste_tsv_into_table(committed)
+                {
+                    edited = true;
                 } else {
-                    self.buffer.insert_text(committed);
+                    if table_sel.is_some() {
+                        self.clear_table_selection_cells();
+                        self.table_selection = None;
+                    }
+                    if (table_sel.is_some() || in_live_table.is_some()) && committed.contains('|') {
+                        // Escape raw pipe inside visual table cell so columns never break.
+                        let safe = committed.replace('|', "\\|");
+                        self.buffer.insert_text(&safe);
+                    } else {
+                        self.buffer.insert_text(committed);
+                    }
+                    edited = true;
                 }
-                edited = true;
             } else if pasted_flag
                 && let Some(clip_img) = ui.clipboard_image()
             {
@@ -439,6 +704,7 @@ impl EditorView {
                     self.workspace_dir.as_deref(),
                 ) {
                     Ok((_, rel_path)) => {
+                        self.table_selection = None;
                         let (line_idx, _) = self.buffer.byte_to_line_col(self.buffer.caret());
                         let line_non_empty = !self.buffer.line_text(line_idx).trim().is_empty();
                         let snippet = if line_non_empty {
@@ -461,8 +727,18 @@ impl EditorView {
             }
         }
 
+        if table_sel.is_some() && ui.key_pressed_on(response, Key::Escape) {
+            self.table_selection = None;
+            self.bump_paint();
+            return;
+        }
+
         if ui.key_pressed_on(response, Key::Backspace) {
-            if let Some(cell) = &in_live_table
+            if table_sel.is_some() {
+                if self.clear_table_selection_cells() {
+                    edited = true;
+                }
+            } else if let Some(cell) = &in_live_table
                 && !self.buffer.has_selection()
             {
                 let (_, caret_col) = self.buffer.byte_to_line_col(self.buffer.caret());
@@ -495,7 +771,11 @@ impl EditorView {
             }
         }
         if ui.key_pressed_on(response, Key::Delete) {
-            if let Some(cell) = &in_live_table
+            if table_sel.is_some() {
+                if self.clear_table_selection_cells() {
+                    edited = true;
+                }
+            } else if let Some(cell) = &in_live_table
                 && !self.buffer.has_selection()
             {
                 let (_, caret_col) = self.buffer.byte_to_line_col(self.buffer.caret());
@@ -509,7 +789,11 @@ impl EditorView {
             }
         }
         if ui.key_pressed_on(response, Key::Enter) {
-            if let Some(cell) = &in_live_table {
+            if table_sel.is_some() {
+                self.table_selection = None;
+                self.navigate_table_vertical(true);
+                edited = true;
+            } else if let Some(cell) = &in_live_table {
                 let Some(table) = self.layout.tables.get(cell.table_id).cloned() else {
                     return;
                 };
@@ -524,7 +808,8 @@ impl EditorView {
             }
         }
         if ui.key_pressed_on(response, Key::Tab) {
-            if in_live_table.is_some() {
+            if table_sel.is_some() || in_live_table.is_some() {
+                self.table_selection = None;
                 self.navigate_table_tab(shift, true, true);
             } else {
                 self.buffer.insert_text("  ");
@@ -532,7 +817,22 @@ impl EditorView {
             edited = true;
         }
         if ui.key_pressed_on(response, Key::Left) {
-            if let Some(cell) = &in_live_table
+            if shift && table_sel.is_some() {
+                if self.extend_table_selection(0, -1) {
+                    edited = true;
+                }
+            } else if shift
+                && let Some(cell) = &in_live_table
+                && self.buffer.byte_to_line_col(self.buffer.caret()).1 <= cell.content_range.start
+            {
+                if self.extend_table_selection(0, -1) {
+                    edited = true;
+                }
+            } else if !shift && table_sel.is_some() {
+                self.table_selection = None;
+                self.navigate_table_tab(true, false, false);
+                edited = true;
+            } else if let Some(cell) = &in_live_table
                 && !shift
                 && !self.buffer.has_selection()
             {
@@ -542,6 +842,7 @@ impl EditorView {
                 } else {
                     self.buffer.move_left(false);
                 }
+                edited = true;
             } else if self.mode == EditorMode::LivePreview
                 && !shift
                 && !self.buffer.has_selection()
@@ -560,13 +861,29 @@ impl EditorView {
                 } else {
                     self.buffer.move_left(false);
                 }
+                edited = true;
             } else {
                 self.buffer.move_left(shift);
+                edited = true;
             }
-            edited = true;
         }
         if ui.key_pressed_on(response, Key::Right) {
-            if let Some(cell) = &in_live_table
+            if shift && table_sel.is_some() {
+                if self.extend_table_selection(0, 1) {
+                    edited = true;
+                }
+            } else if shift
+                && let Some(cell) = &in_live_table
+                && self.buffer.byte_to_line_col(self.buffer.caret()).1 >= cell.content_range.end
+            {
+                if self.extend_table_selection(0, 1) {
+                    edited = true;
+                }
+            } else if !shift && table_sel.is_some() {
+                self.table_selection = None;
+                self.navigate_table_tab(false, false, false);
+                edited = true;
+            } else if let Some(cell) = &in_live_table
                 && !shift
                 && !self.buffer.has_selection()
             {
@@ -576,23 +893,52 @@ impl EditorView {
                 } else {
                     self.buffer.move_right(false);
                 }
+                edited = true;
             } else {
                 self.buffer.move_right(shift);
+                edited = true;
+            }
+        }
+        if ui.key_pressed_on(response, Key::WordLeft) {
+            self.table_selection = None;
+            if let Some(cell) = &in_live_table {
+                let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
+                let cell_s = line_start + cell.content_range.start;
+                self.buffer.move_word_left(shift);
+                if self.buffer.caret() < cell_s {
+                    self.buffer.set_caret(cell_s, shift);
+                }
+            } else {
+                self.buffer.move_word_left(shift);
             }
             edited = true;
         }
-        if ui.key_pressed_on(response, Key::WordLeft) {
-            self.buffer.move_word_left(shift);
-            edited = true;
-        }
         if ui.key_pressed_on(response, Key::WordRight) {
-            self.buffer.move_word_right(shift);
+            self.table_selection = None;
+            if let Some(cell) = &in_live_table {
+                let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
+                let cell_e = line_start + cell.content_range.end;
+                self.buffer.move_word_right(shift);
+                if self.buffer.caret() > cell_e {
+                    self.buffer.set_caret(cell_e, shift);
+                }
+            } else {
+                self.buffer.move_word_right(shift);
+            }
             edited = true;
         }
         if ui.key_pressed_on(response, Key::Up) {
-            if in_live_table.is_some() && !shift && self.navigate_table_vertical(false) {
+            if shift && (table_sel.is_some() || in_live_table.is_some()) {
+                if self.extend_table_selection(-1, 0) {
+                    edited = true;
+                }
+            } else if (table_sel.is_some() || in_live_table.is_some())
+                && !shift
+                && self.navigate_table_vertical(false)
+            {
                 edited = true;
             } else {
+                self.table_selection = None;
                 self.buffer.move_vertical(-1, shift);
                 if self.mode == EditorMode::LivePreview && !shift {
                     self.clamp_caret_past_prefix();
@@ -601,9 +947,17 @@ impl EditorView {
             }
         }
         if ui.key_pressed_on(response, Key::Down) {
-            if in_live_table.is_some() && !shift && self.navigate_table_vertical(true) {
+            if shift && (table_sel.is_some() || in_live_table.is_some()) {
+                if self.extend_table_selection(1, 0) {
+                    edited = true;
+                }
+            } else if (table_sel.is_some() || in_live_table.is_some())
+                && !shift
+                && self.navigate_table_vertical(true)
+            {
                 edited = true;
             } else {
+                self.table_selection = None;
                 self.buffer.move_vertical(1, shift);
                 if self.mode == EditorMode::LivePreview && !shift {
                     self.clamp_caret_past_prefix();
@@ -612,14 +966,17 @@ impl EditorView {
             }
         }
         if ui.key_pressed_on(response, Key::PageUp) {
+            self.table_selection = None;
             self.buffer.move_vertical(-16, shift);
             edited = true;
         }
         if ui.key_pressed_on(response, Key::PageDown) {
+            self.table_selection = None;
             self.buffer.move_vertical(16, shift);
             edited = true;
         }
         if ui.key_pressed_on(response, Key::Home) {
+            self.table_selection = None;
             if let Some(cell) = &in_live_table {
                 let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
                 self.buffer
@@ -642,6 +999,7 @@ impl EditorView {
             edited = true;
         }
         if ui.key_pressed_on(response, Key::End) {
+            self.table_selection = None;
             if let Some(cell) = &in_live_table {
                 let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
                 self.buffer
@@ -652,32 +1010,47 @@ impl EditorView {
             edited = true;
         }
         if ui.key_pressed_on(response, Key::SelectAll) {
-            if let Some(cell) = &in_live_table {
-                let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
-                let s = line_start + cell.content_range.start;
-                let e = line_start + cell.content_range.end;
-                if self.buffer.selection_range() == (s..e) {
-                    self.buffer.select_all();
-                } else {
-                    self.buffer.set_selection(s, e);
-                }
-            } else {
+            if !self.handle_table_select_all() {
+                self.table_selection = None;
                 self.buffer.select_all();
             }
             edited = true;
         }
-        if ui.key_pressed_on(response, Key::Copy) && self.buffer.has_selection() {
-            ui.copy_text(self.buffer.selected_text());
+        if ui.key_pressed_on(response, Key::Copy) {
+            if let Some(sel) = table_sel {
+                if shift {
+                    ui.copy_text(self.serialize_table_range_markdown(sel));
+                    self.pending_notice =
+                        Some(self.locale.strings().notice_copied_table_md.to_owned());
+                } else {
+                    ui.copy_text(self.serialize_table_range_tsv(sel));
+                    self.pending_notice =
+                        Some(self.locale.strings().notice_copied_table.to_owned());
+                }
+            } else if self.buffer.has_selection() {
+                ui.copy_text(self.buffer.selected_text());
+            }
         }
-        if ui.key_pressed_on(response, Key::Cut) && self.buffer.has_selection() {
-            let cut = self.buffer.delete_selection();
-            ui.copy_text(cut);
-            edited = true;
+        if ui.key_pressed_on(response, Key::Cut) {
+            if let Some(sel) = table_sel {
+                ui.copy_text(self.serialize_table_range_tsv(sel));
+                self.pending_notice =
+                    Some(self.locale.strings().notice_copied_table.to_owned());
+                if self.clear_table_selection_cells() {
+                    edited = true;
+                }
+            } else if self.buffer.has_selection() {
+                let cut = self.buffer.delete_selection();
+                ui.copy_text(cut);
+                edited = true;
+            }
         }
         if ui.key_pressed_on(response, Key::Undo) && self.buffer.undo() {
+            self.table_selection = None;
             edited = true;
         }
         if ui.key_pressed_on(response, Key::Redo) && self.buffer.redo() {
+            self.table_selection = None;
             edited = true;
         }
 

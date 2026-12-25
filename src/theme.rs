@@ -146,6 +146,17 @@ pub struct CodePalette {
     pub punct: Color,
 }
 
+/// Semantic, low-contrast table palette (`Copy`, zero runtime allocation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TablePalette {
+    pub header_bg: Color,
+    pub stripe_bg: Color,
+    pub hover_bg: Color,
+    pub border: Color,
+    pub header_border: Color,
+    pub grid: Color,
+}
+
 /// Complete semantic theme token set consumed by both CPUI chrome and custom `Frame` painting.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeSpec {
@@ -160,6 +171,7 @@ pub struct ThemeSpec {
     pub link: Color,
     pub highlight_bg: Color,
     pub code: CodePalette,
+    pub table: TablePalette,
     pub swatch_bg: Color,
     pub swatch_accent: Color,
 }
@@ -409,6 +421,14 @@ fn paper_spec() -> ThemeSpec {
             attribute: Color::hex(0xbe185d),
             punct: Color::hex(0x6b7280),
         },
+        table: TablePalette {
+            header_bg: Color::hex(0xf3f3ee),
+            stripe_bg: Color::hex(0xf7f7f4),
+            hover_bg: accent.alpha(0.035),
+            border: Color::hex(0xe2e2dc),
+            header_border: Color::hex(0xd4d4cc),
+            grid: Color::hex(0xe8e8e2),
+        },
         swatch_bg: bg,
         swatch_accent: accent,
     }
@@ -456,6 +476,14 @@ fn vue_spec() -> ThemeSpec {
             attribute: Color::hex(0xc02668),
             punct: Color::hex(0x708090),
         },
+        table: TablePalette {
+            header_bg: Color::hex(0xf6f8fa),
+            stripe_bg: Color::hex(0xfafbfc),
+            hover_bg: accent.alpha(0.045),
+            border: Color::hex(0xdfe2e5),
+            header_border: Color::hex(0xcfd6dd),
+            grid: Color::hex(0xeaecef),
+        },
         swatch_bg: bg,
         swatch_accent: accent,
     }
@@ -499,6 +527,14 @@ fn graphite_spec() -> ThemeSpec {
             function: Color::hex(0x7aa2f7),
             attribute: Color::hex(0xf472b6),
             punct: Color::hex(0x8e93a0),
+        },
+        table: TablePalette {
+            header_bg: Color::hex(0x20222a),
+            stripe_bg: Color::hex(0x1c1e25),
+            hover_bg: accent.alpha(0.055),
+            border: Color::hex(0x2f323f),
+            header_border: Color::hex(0x3e4254),
+            grid: Color::hex(0x282b36),
         },
         swatch_bg: bg,
         swatch_accent: accent,
@@ -545,6 +581,14 @@ fn vue_dark_spec() -> ThemeSpec {
             function: Color::hex(0x7aa2f7),
             attribute: Color::hex(0xf472b6),
             punct: Color::hex(0x90929a),
+        },
+        table: TablePalette {
+            header_bg: Color::hex(0x222226),
+            stripe_bg: Color::hex(0x1e1e21),
+            hover_bg: accent.alpha(0.055),
+            border: Color::hex(0x303036),
+            header_border: Color::hex(0x414149),
+            grid: Color::hex(0x29292e),
         },
         swatch_bg: bg,
         swatch_accent: accent,
@@ -616,6 +660,13 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
             "code_comment" => spec.code.comment = color,
             "code_function" => spec.code.function = color,
             "code_attribute" => spec.code.attribute = color,
+            "table_header_bg" => spec.table.header_bg = color,
+            "table_stripe_bg" => spec.table.stripe_bg = color,
+            "table_border" => {
+                spec.table.border = color;
+                spec.table.header_border = color;
+            }
+            "table_grid" => spec.table.grid = color,
             _ => {}
         }
     }
@@ -623,6 +674,7 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
     if let Some(accent) = accent_override {
         spec.ui = spec.ui.with_accent(accent);
         spec.ui.selection = accent.alpha(if base.is_dark() { 0.24 } else { 0.18 });
+        spec.table.hover_bg = accent.alpha(if base.is_dark() { 0.055 } else { 0.04 });
         spec.swatch_accent = accent;
     }
 
@@ -663,6 +715,10 @@ pub fn ensure_themes_readme(dir: &Path) {
 #   inline_code_bg = #e9f5ef
 #   code_bg = #f3f8f5
 #   code_header_bg = #e8f2ec
+#   table_header_bg = #eef5f1
+#   table_stripe_bg = #f6faf8
+#   table_border = #dce7e1
+#   table_grid = #e5efe9
 ";
     let _ = std::fs::write(readme, sample);
 }
@@ -697,6 +753,11 @@ mod tests {
         assert_eq!(entry.spec.swatch_accent, Color::hex(0x2f9e6f));
         // Inherited heading color from Vue base
         assert_eq!(entry.spec.heading, vue_spec().heading);
+        // Built-in Paper stripe must differ from canvas background cleanly
+        assert_ne!(
+            BuiltinTheme::Paper.spec().table.stripe_bg,
+            BuiltinTheme::Paper.spec().ui.background
+        );
     }
 
     #[test]

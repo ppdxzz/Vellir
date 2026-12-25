@@ -2,23 +2,28 @@ mod inline;
 mod input;
 mod layout;
 mod paint;
+mod table;
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cpui::{CursorIcon, Font, Key, Rect, Response, Sizing, Ui};
+use cpui::{CursorIcon, Font, Key, Response, Sizing, Ui};
 
 use crate::buffer::DocumentBuffer;
 use crate::i18n::Locale;
 use crate::images::ImageStore;
 use crate::markdown::{
-    InlineStyle, LineKind, OutlineItem, TableAlign, TableBlock, TableRowKind, extract_outline,
+    InlineStyle, LineKind, OutlineItem, TableBlock, TableRowKind, extract_outline,
     line_prefix_bytes,
 };
 use crate::theme::{BuiltinTheme, ColumnWidth, LineSpacing, ThemeSpec, TypographyConfig};
+
+use self::table::{
+    TableAction, TableCellCoord, TableDragMode, TableHandle, TableMetrics, TableRangeSelection,
+    TableRowRenderCache,
+};
 
 pub const EDITOR_AREA_TAG: u32 = 1;
 
@@ -29,10 +34,6 @@ const HORIZONTAL_MARGIN: f32 = 52.0;
 const BODY_FONT_SIZE: f32 = 15.0;
 const SOURCE_FONT_SIZE: f32 = 13.5;
 const CODE_FONT_SIZE: f32 = 13.0;
-const TABLE_FONT_SIZE: f32 = 13.0;
-const TABLE_ROW_HEIGHT: f32 = 32.0;
-const TABLE_TOP_GAP: f32 = 28.0;
-const TABLE_TOOLBAR_H: f32 = 24.0;
 const IMAGE_MAX_HEIGHT: f32 = 640.0;
 const IMAGE_SOURCE_BAR_H: f32 = 26.0;
 const IMAGE_PLACEHOLDER_H: f32 = 44.0;
@@ -107,10 +108,8 @@ struct VisualRow {
     is_first_of_line: bool,
     /// Leading prefix byte count drawn in the hanging left gutter when active in Live Preview.
     hanging_prefix_bytes: usize,
-    /// For rendered table body rows: 0-based body row index for subtle zebra striping.
-    table_body_index: usize,
-    /// Multi-line wrapped plain cell lines for wide table rows (allocated only when any cell wraps).
-    table_wrapped_cells: Option<Vec<Vec<String>>>,
+    /// Pre-parsed and pre-measured table row cache (`None` for non-table rows).
+    table_row: Option<Box<TableRowRenderCache>>,
     /// For standalone image lines in Live Preview.
     image: Option<ImageDisplay>,
     /// For `$$ ... $$` display math cards in Live Preview.
@@ -120,30 +119,12 @@ struct VisualRow {
 }
 
 #[derive(Debug, Clone)]
-struct ActiveTableCell {
-    table_id: usize,
-    line_idx: usize,
-    col_idx: usize,
-    role: TableRowKind,
-    content_range: Range<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TableAction {
-    Align(TableAlign),
-    AddRow,
-    DeleteRow,
-    AddCol,
-    DeleteCol,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TableToolbarButton {
-    rect: Rect,
-    label: &'static str,
-    action: TableAction,
-    active: bool,
-    enabled: bool,
+pub(super) struct ActiveTableCell {
+    pub table_id: usize,
+    pub line_idx: usize,
+    pub col_idx: usize,
+    pub role: TableRowKind,
+    pub content_range: Range<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,7 +160,7 @@ struct LayoutCache {
     line_kinds: Vec<LineKind>,
     line_texts: Vec<String>,
     tables: Vec<TableBlock>,
-    table_col_widths: HashMap<usize, Vec<f32>>,
+    table_metrics: Vec<TableMetrics>,
     rows: Vec<VisualRow>,
     line_first_row: Vec<usize>,
 }
@@ -204,7 +185,7 @@ impl Default for LayoutCache {
             line_kinds: Vec::new(),
             line_texts: Vec::new(),
             tables: Vec::new(),
-            table_col_widths: HashMap::new(),
+            table_metrics: Vec::new(),
             rows: Vec::new(),
             line_first_row: Vec::new(),
         }
@@ -214,7 +195,16 @@ impl Default for LayoutCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PointerDrag {
     None,
-    Selecting,
+    /// Standard text selection; tracks starting table cell so dragging across a cell border
+    /// seamlessly upgrades to rectangular table range selection.
+    Selecting {
+        table_anchor: Option<TableCellCoord>,
+    },
+    /// Dragging a rectangular range of cells, rows, or columns inside a visual table.
+    TableRect {
+        table_id: usize,
+        mode: TableDragMode,
+    },
     /// Press was handled by an inline control (Copy button, table toolbar, checkbox, WikiLink);
     /// suppress drag-selection until pointer release.
     ConsumedByControl,
@@ -238,7 +228,10 @@ pub struct EditorView {
     preedit_cursor: Option<Range<usize>>,
     focused: bool,
     pointer_drag: PointerDrag,
+    table_selection: Option<TableRangeSelection>,
     hovered_table_action: Option<TableAction>,
+    hovered_table_handle: Option<TableHandle>,
+    hovered_table_row: Option<(usize, usize)>,
     hovered_link: Option<LinkTarget>,
     hovered_copy_fence: Option<usize>,
     copied_fence: Option<(usize, Instant)>,
@@ -277,7 +270,10 @@ impl EditorView {
             preedit_cursor: None,
             focused: false,
             pointer_drag: PointerDrag::None,
+            table_selection: None,
             hovered_table_action: None,
+            hovered_table_handle: None,
+            hovered_table_row: None,
             hovered_link: None,
             hovered_copy_fence: None,
             copied_fence: None,
@@ -384,6 +380,7 @@ impl EditorView {
     }
 
     pub fn reveal_byte_range(&mut self, range: Range<usize>) {
+        self.table_selection = None;
         self.buffer.set_selection(range.start, range.end);
         self.need_scroll_to_caret = true;
         self.bump_paint();
@@ -417,6 +414,7 @@ impl EditorView {
         self.buffer.set_caret(prev_caret.min(self.buffer.len_bytes()), false);
         self.buffer.mark_saved();
         self.scroll_y = prev_scroll;
+        self.table_selection = None;
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
@@ -427,6 +425,7 @@ impl EditorView {
     pub fn load_text(&mut self, text: &str) {
         self.buffer = DocumentBuffer::new(text);
         self.scroll_y = 0.0;
+        self.table_selection = None;
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
@@ -437,6 +436,7 @@ impl EditorView {
     pub fn set_mode(&mut self, mode: EditorMode) {
         if self.mode != mode {
             self.mode = mode;
+            self.table_selection = None;
             self.need_scroll_to_caret = true;
             self.bump_paint();
         }
@@ -451,18 +451,24 @@ impl EditorView {
     }
 
     pub fn toggle_inline_wrap(&mut self, marker: &str) {
+        self.table_selection = None;
         self.buffer.toggle_inline_wrap(marker);
         self.need_scroll_to_caret = true;
         self.bump_paint();
     }
 
     pub fn insert_link(&mut self) {
+        self.table_selection = None;
         self.buffer.insert_link();
         self.need_scroll_to_caret = true;
         self.bump_paint();
     }
 
     pub fn set_heading_level(&mut self, level: u8) {
+        if self.mode == EditorMode::LivePreview && self.active_table_cell().is_some() {
+            return;
+        }
+        self.table_selection = None;
         self.buffer.set_heading_level(level);
         self.need_scroll_to_caret = true;
         self.bump_paint();
@@ -530,6 +536,7 @@ impl EditorView {
     }
 
     pub fn jump_to_line(&mut self, line_idx: usize) {
+        self.table_selection = None;
         let clamped = line_idx.min(self.buffer.line_count().saturating_sub(1));
         let range = self.buffer.line_content_byte_range(clamped);
         let prefix = if self.mode == EditorMode::LivePreview {
@@ -627,6 +634,26 @@ impl EditorView {
             self.bump_paint();
         }
 
+        let prev_handle = self.hovered_table_handle;
+        self.hovered_table_handle = if is_hovered && self.hovered_table_action.is_none() {
+            self.table_handle_at_pointer(ui, &response)
+        } else {
+            None
+        };
+        if prev_handle != self.hovered_table_handle {
+            self.bump_paint();
+        }
+
+        let prev_tbl_row = self.hovered_table_row;
+        self.hovered_table_row = if is_hovered {
+            self.hovered_table_row_at_pointer(ui, &response)
+        } else {
+            None
+        };
+        if prev_tbl_row != self.hovered_table_row {
+            self.bump_paint();
+        }
+
         let prev_copy_hover = self.hovered_copy_fence;
         self.hovered_copy_fence = if is_hovered {
             self.copy_fence_at_pointer(ui, &response)
@@ -645,6 +672,7 @@ impl EditorView {
 
         if is_hovered {
             let cursor = if self.hovered_table_action.is_some()
+                || self.hovered_table_handle.is_some()
                 || self.hovered_copy_fence.is_some()
                 || self.hovered_link.is_some()
                 || self.is_pointer_on_task_checkbox(ui, &response)

@@ -765,7 +765,7 @@ fn parse_callout_header(line: &str) -> Option<(CalloutKind, String, usize)> {
     Some((kind, title, prefix_bytes))
 }
 
-fn looks_like_table_row(line: &str) -> bool {
+pub(crate) fn looks_like_table_row(line: &str) -> bool {
     let trimmed = line.trim();
     !trimmed.is_empty() && trimmed.contains('|')
 }
@@ -906,7 +906,7 @@ fn looks_like_yaml_frontmatter(lines: &[&str]) -> bool {
     has_key_value
 }
 
-fn pad_table_cells(cells: &mut Vec<TableCell>, col_count: usize, line_end: usize) {
+pub(crate) fn pad_table_cells(cells: &mut Vec<TableCell>, col_count: usize, line_end: usize) {
     while cells.len() < col_count {
         cells.push(TableCell {
             text: String::new(),
