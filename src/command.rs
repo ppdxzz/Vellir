@@ -1,8 +1,8 @@
 //! Unified application command bus.
 //!
 //! Every user action — whether triggered by keyboard shortcuts, minimalist toolbar buttons,
-//! welcome screen cards, in-app menus, a future `Cmd+K` command palette, or a future
-//! macOS native top `NSMenu` — dispatches through `Command`.
+//! tab bar controls, sidebar context menus, welcome screen cards, or macOS native top
+//! `NSMenu` — dispatches through `Command`.
 
 use std::path::PathBuf;
 
@@ -17,6 +17,12 @@ pub enum Command {
     OpenFileDialog,
     OpenFolderDialog,
     OpenFile(PathBuf),
+    OpenFileAtLine {
+        path: PathBuf,
+        line_idx: usize,
+        byte_start: usize,
+        byte_len: usize,
+    },
     OpenFolder(PathBuf),
     Save,
     SaveAs,
@@ -26,11 +32,35 @@ pub enum Command {
     RemoveRecentFile(PathBuf),
     ClearRecentFiles,
 
+    // Multi-Tab Management
+    SwitchTab(u64),
+    CloseTab(u64),
+    CloseActiveTab,
+    CloseOtherTabs(u64),
+    CloseTabsToRight(u64),
+    NextTab,
+    PrevTab,
+    OpenAllTabs,
+    RenameTab(u64),
+
     // Search & Quick Open
     OpenFind { replace: bool },
     ToggleFind,
     CloseFind,
     OpenQuickOpen,
+    OpenWorkspaceSearch,
+
+    // Workspace File Tree CRUD & Helpers
+    PromptNewFile(PathBuf),
+    PromptNewFolder(PathBuf),
+    PromptRenamePath(PathBuf),
+    DuplicateFile(PathBuf),
+    PromptDeletePath(PathBuf),
+    RevealInFinder(PathBuf),
+    CopyPath(PathBuf),
+    LocateActiveFileInTree,
+    ExpandAllFolders,
+    CollapseAllFolders,
 
     // Format & Paragraph (editor-scoped)
     FormatWrap(&'static str),

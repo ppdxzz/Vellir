@@ -433,6 +433,44 @@ impl EditorView {
         self.bump_paint();
     }
 
+    /// Mounts an existing `DocumentBuffer` (with its undo history, caret, mode, and scroll offset)
+    /// into the editor and returns the previously mounted tab's state in O(1).
+    pub fn swap_document(
+        &mut self,
+        buffer: DocumentBuffer,
+        mode: EditorMode,
+        scroll_y: f32,
+    ) -> (DocumentBuffer, EditorMode, f32) {
+        let prev_buffer = std::mem::replace(&mut self.buffer, buffer);
+        let prev_mode = std::mem::replace(&mut self.mode, mode);
+        let prev_scroll = std::mem::replace(&mut self.scroll_y, scroll_y);
+        self.table_selection = None;
+        self.preedit.clear();
+        self.preedit_cursor = None;
+        self.outline_version = 0;
+        self.layout.doc_version = 0;
+        self.pending_scroll_anchor_line = None;
+        self.need_scroll_to_caret = false;
+        self.search_matches.clear();
+        self.active_search_match = None;
+        self.bump_paint();
+        (prev_buffer, prev_mode, prev_scroll)
+    }
+
+    /// Ensures the active document's outline is fresh without requiring a layout pass.
+    pub fn jump_to_line_and_select(&mut self, line_idx: usize, byte_start_in_line: usize, byte_len: usize) {
+        self.jump_to_line(line_idx);
+        let clamped = line_idx.min(self.buffer.line_count().saturating_sub(1));
+        let range = self.buffer.line_content_byte_range(clamped);
+        if byte_len > 0 && byte_start_in_line + byte_len <= range.len() {
+            let s = range.start + byte_start_in_line;
+            let e = s + byte_len;
+            self.buffer.set_selection(s, e);
+            self.need_scroll_to_caret = true;
+            self.bump_paint();
+        }
+    }
+
     pub fn set_mode(&mut self, mode: EditorMode) {
         if self.mode != mode {
             self.mode = mode;

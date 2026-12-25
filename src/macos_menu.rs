@@ -272,6 +272,13 @@ mod imp {
             // 2. File Menu
             let file_menu = new_submenu(mtm, if zh { "文件" } else { "File" });
             file_menu.addItem(&make_cmd(
+                if zh { "新建标签页" } else { "New Tab" },
+                "t",
+                None,
+                Command::NewDocument,
+                false,
+            ));
+            file_menu.addItem(&make_cmd(
                 if zh { "新建文档" } else { "New Document" },
                 "n",
                 None,
@@ -314,6 +321,13 @@ mod imp {
                 Command::SaveAs,
                 true,
             ));
+            file_menu.addItem(&make_cmd(
+                if zh { "关闭标签页" } else { "Close Tab" },
+                "w",
+                None,
+                Command::CloseActiveTab,
+                true,
+            ));
             file_menu.addItem(&NSMenuItem::separatorItem(mtm));
             file_menu.addItem(&make_cmd(
                 if zh { "导出独立 HTML…" } else { "Export Standalone HTML…" },
@@ -354,6 +368,14 @@ mod imp {
                 cmd_opt,
                 Command::OpenFind { replace: true },
                 true,
+            ));
+            edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            edit_menu.addItem(&make_cmd(
+                if zh { "工作区全文搜索…" } else { "Search in Workspace…" },
+                "g",
+                cmd_shift,
+                Command::OpenWorkspaceSearch,
+                false,
             ));
             attach_submenu(mtm, &menubar, &edit_menu);
 
@@ -442,6 +464,14 @@ mod imp {
                 false,
             );
             view_menu.addItem(&sidebar_item);
+
+            view_menu.addItem(&make_cmd(
+                if zh { "显示所有标签页…" } else { "Show All Tabs…" },
+                "\\",
+                cmd_shift,
+                Command::OpenAllTabs,
+                true,
+            ));
 
             let source_mode_item = make_cmd(
                 if zh { "源码模式" } else { "Source Code Mode" },
@@ -637,8 +667,23 @@ mod imp {
             ));
             attach_submenu(mtm, &menubar, &theme_menu);
 
-            // 8. Window Menu (native macOS Minimize / Zoom / Full Screen)
+            // 8. Window Menu (native macOS Minimize / Zoom / Full Screen + Tab switching)
             let win_menu = new_submenu(mtm, if zh { "窗口" } else { "Window" });
+            win_menu.addItem(&make_cmd(
+                if zh { "上一个标签页" } else { "Show Previous Tab" },
+                "[",
+                cmd_shift,
+                Command::PrevTab,
+                true,
+            ));
+            win_menu.addItem(&make_cmd(
+                if zh { "下一个标签页" } else { "Show Next Tab" },
+                "]",
+                cmd_shift,
+                Command::NextTab,
+                true,
+            ));
+            win_menu.addItem(&NSMenuItem::separatorItem(mtm));
             win_menu.addItem(&raw_item(
                 mtm,
                 if zh { "最小化" } else { "Minimize" },

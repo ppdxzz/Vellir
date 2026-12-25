@@ -3,16 +3,17 @@
 
 use std::path::PathBuf;
 
-use cpui::{Frame, IconName, Key, Rect, Sizing, StrokeStyle, Ui};
+use cpui::{CursorIcon, Frame, IconName, Key, Rect, Sizing, StrokeStyle, Ui};
 
 use crate::command::Command;
-use crate::i18n::Locale;
+use crate::i18n::{Locale, format_tab_words};
+use crate::session::TabItemView;
 use crate::theme::{
     AppearanceMode, ColumnWidth, LineSpacing, ThemeEntry, ThemeKey, ThemeRegistry,
     TypographyConfig,
 };
 use crate::ui::THEME_SWATCH_BASE_TAG;
-use crate::workspace::{FlatFile, fuzzy_filter_files};
+use crate::workspace::{FlatFile, fuzzy_filter_files, fuzzy_score};
 
 pub struct AppearanceDialogProps<'a> {
     pub locale: Locale,
@@ -462,6 +463,11 @@ pub fn show_unsaved_dialog(
     locale: Locale,
 ) -> UnsavedDecision {
     if std::mem::take(trigger) {
+        ui.close_dialog("all_tabs");
+        ui.close_dialog("quick_open");
+        ui.close_dialog("appearance");
+        ui.close_dialog("path_prompt");
+        ui.close_dialog("delete_confirm");
         ui.open_dialog("unsaved_changes");
     }
     let s = locale.strings();
@@ -555,4 +561,383 @@ pub fn show_conflict_dialog(
         return ConflictDecision::Cancel;
     }
     ConflictDecision::None
+}
+
+#[derive(Debug, Default)]
+pub struct AllTabsState {
+    pub trigger: bool,
+    pub query: String,
+    pub selected: usize,
+}
+
+impl AllTabsState {
+    pub fn open_with_active(&mut self, active_idx: usize) {
+        self.trigger = true;
+        self.query.clear();
+        self.selected = active_idx;
+    }
+}
+
+/// Visual overview & fuzzy switcher for all currently open tabs (`Cmd+Shift+\`).
+pub fn show_all_tabs_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut AllTabsState,
+    tabs: &[TabItemView],
+    locale: Locale,
+    out: &mut Vec<Command>,
+) {
+    if std::mem::take(&mut state.trigger) {
+        ui.close_dialog("appearance");
+        ui.close_dialog("quick_open");
+        ui.open_dialog("all_tabs");
+    }
+    if tabs.is_empty() && ui.is_dialog_open("all_tabs") {
+        ui.close_dialog("all_tabs");
+        return;
+    }
+
+    let s = locale.strings();
+    let theme = ui.theme();
+    let mut picked_id: Option<u64> = None;
+    let mut close_id: Option<u64> = None;
+    let mut close_dialog = false;
+
+    ui.dialog("all_tabs")
+        .title(s.all_tabs_title)
+        .children(|ui| {
+            let mut move_down = ui.take_key(Key::Down);
+            let mut move_up = ui.take_key(Key::Up);
+            let enter_pressed = ui.take_key(Key::Enter);
+
+            let search = ui
+                .text_input(&mut state.query)
+                .placeholder(s.all_tabs_placeholder)
+                .autofocus()
+                .response();
+            if search.changed() {
+                state.selected = 0;
+                move_down = false;
+                move_up = false;
+            }
+
+            let q = state.query.trim();
+            let filtered: Vec<&TabItemView> = if q.is_empty() {
+                tabs.iter().collect()
+            } else {
+                let mut scored: Vec<(i32, &TabItemView)> = tabs
+                    .iter()
+                    .filter_map(|t| {
+                        let s_title = fuzzy_score(q, &t.title).map(|v| v + 20);
+                        let s_sub = t.subtitle.as_deref().and_then(|sub| fuzzy_score(q, sub));
+                        let best = match (s_title, s_sub) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        }?;
+                        Some((best, t))
+                    })
+                    .collect();
+                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+                scored.into_iter().map(|(_, t)| t).collect()
+            };
+
+            let count = filtered.len();
+            let nav_moved = move_down || move_up;
+            if count > 0 {
+                if move_down {
+                    state.selected = (state.selected + 1) % count;
+                }
+                if move_up {
+                    state.selected = (state.selected + count - 1) % count;
+                }
+                state.selected = state.selected.min(count - 1);
+                if enter_pressed {
+                    picked_id = Some(filtered[state.selected].id);
+                    close_dialog = true;
+                }
+            }
+
+            ui.separator();
+
+            let compact = ui.theme().compact();
+            ui.with_theme(compact, |ui| {
+                ui.scroll().w(480).h(300).gap(4).children(|ui| {
+                    if filtered.is_empty() {
+                        ui.text(s.all_tabs_empty).text_sm().muted().m(8);
+                    } else {
+                        for (i, tab) in filtered.iter().enumerate() {
+                            let is_sel = i == state.selected;
+                            let row_bg = if is_sel {
+                                theme.accent.alpha(0.12)
+                            } else if tab.is_active {
+                                theme.muted.alpha(0.55)
+                            } else {
+                                theme.surface
+                            };
+                            let border = if is_sel {
+                                theme.accent.alpha(0.45)
+                            } else {
+                                theme.border.alpha(0.6)
+                            };
+                            ui.key(tab.id, |ui| {
+                                let (_, resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(7)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(row_bg)
+                                    .border(1, border)
+                                    .rounded(6)
+                                    .hover(|st| st.bg(theme.muted.alpha(0.75)))
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::FileMarkdown);
+                                        ui.column().w_fill().gap(1).children(|ui| {
+                                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                                ui.text(&tab.title)
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .truncate();
+                                                if tab.is_dirty {
+                                                    ui.text("•")
+                                                        .text_sm()
+                                                        .font_bold()
+                                                        .text_color(theme.accent);
+                                                }
+                                                if tab.external_conflict {
+                                                    ui.text("!")
+                                                        .text_sm()
+                                                        .font_bold()
+                                                        .text_color(theme.warning);
+                                                }
+                                            });
+                                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                                if let Some(ref sub) = tab.subtitle {
+                                                    ui.text(sub).text_sm().muted().truncate();
+                                                }
+                                                ui.spacer();
+                                                ui.text(format_tab_words(locale, tab.word_count))
+                                                    .text_sm()
+                                                    .muted();
+                                            });
+                                        });
+                                        if ui
+                                            .button("")
+                                            .icon(IconName::Close)
+                                            .ghost()
+                                            .small()
+                                            .tooltip(s.close_tab_tip)
+                                            .clicked()
+                                        {
+                                            close_id = Some(tab.id);
+                                        }
+                                    });
+                                if nav_moved && is_sel {
+                                    ui.scroll_into_view(&resp);
+                                }
+                                if resp.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if resp.clicked() {
+                                    picked_id = Some(tab.id);
+                                    close_dialog = true;
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+        });
+
+    if close_dialog {
+        ui.close_dialog("all_tabs");
+    }
+    if let Some(id) = close_id {
+        out.push(Command::CloseTab(id));
+    }
+    if let Some(id) = picked_id {
+        out.push(Command::SwitchTab(id));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PathPromptKind {
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+}
+
+#[derive(Debug, Default)]
+pub struct PathPromptState {
+    pub trigger: bool,
+    pub select_stem_on_open: bool,
+    pub kind: Option<PathPromptKind>,
+    pub value: String,
+    pub error: Option<String>,
+}
+
+impl PathPromptState {
+    pub fn open(&mut self, kind: PathPromptKind, initial_value: String) {
+        self.select_stem_on_open = matches!(kind, PathPromptKind::Rename(ref p) if p.is_file());
+        self.kind = Some(kind);
+        self.value = initial_value;
+        self.error = None;
+        self.trigger = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.kind = None;
+        self.value.clear();
+        self.error = None;
+        self.select_stem_on_open = false;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PathPromptSubmit {
+    pub kind: PathPromptKind,
+    pub value: String,
+}
+
+pub fn show_path_prompt_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut PathPromptState,
+    locale: Locale,
+) -> Option<PathPromptSubmit> {
+    if std::mem::take(&mut state.trigger) {
+        ui.close_dialog("all_tabs");
+        ui.close_dialog("quick_open");
+        ui.close_dialog("appearance");
+        ui.open_dialog("path_prompt");
+    }
+    let kind = state.kind.clone()?;
+    let s = locale.strings();
+    let (title, placeholder, ok_label) = match &kind {
+        PathPromptKind::NewFile(_) => (s.dlg_new_file_title, s.dlg_new_file_placeholder, s.btn_create),
+        PathPromptKind::NewFolder(_) => {
+            (s.dlg_new_folder_title, s.dlg_new_folder_placeholder, s.btn_create)
+        }
+        PathPromptKind::Rename(_) => {
+            (s.dlg_rename_title, s.dlg_rename_placeholder, s.btn_confirm_rename)
+        }
+    };
+
+    let mut submit = false;
+    let mut cancel = false;
+
+    ui.dialog("path_prompt")
+        .title(title)
+        .children(|ui| {
+            ui.column().w(380).gap(12).children(|ui| {
+                let input = ui
+                    .text_input(&mut state.value)
+                    .placeholder(placeholder)
+                    .autofocus()
+                    .response();
+                if std::mem::take(&mut state.select_stem_on_open) && !state.value.is_empty() {
+                    let stem_end = state
+                        .value
+                        .rfind('.')
+                        .filter(|&dot| dot > 0)
+                        .unwrap_or(state.value.len());
+                    ui.focus(&input);
+                    ui.select_text(&input, 0..stem_end);
+                }
+                if input.changed() {
+                    state.error = None;
+                }
+                if input.submitted() {
+                    submit = true;
+                }
+                if let Some(ref err) = state.error {
+                    let danger = ui.theme().danger;
+                    ui.text(err).text_sm().text_color(danger);
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if ui.button(s.btn_cancel).ghost().small().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button(ok_label).primary().small().clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        });
+
+    if cancel || ui.dialog_dismissed("path_prompt") {
+        ui.close_dialog("path_prompt");
+        state.clear();
+        return None;
+    }
+    if submit {
+        return Some(PathPromptSubmit {
+            kind,
+            value: state.value.clone(),
+        });
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+pub struct DeleteConfirmState {
+    pub trigger: bool,
+    pub target: Option<PathBuf>,
+}
+
+impl DeleteConfirmState {
+    pub fn open(&mut self, target: PathBuf) {
+        self.target = Some(target);
+        self.trigger = true;
+    }
+}
+
+pub fn show_delete_confirm_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut DeleteConfirmState,
+    locale: Locale,
+) -> Option<PathBuf> {
+    if std::mem::take(&mut state.trigger) {
+        ui.open_dialog("delete_confirm");
+    }
+    let target = state.target.clone()?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.display().to_string());
+    let s = locale.strings();
+    let mut confirmed = false;
+    let mut cancelled = false;
+
+    ui.dialog("delete_confirm")
+        .title(s.dlg_delete_title)
+        .children(|ui| {
+            ui.column().w(380).gap(14).children(|ui| {
+                ui.text(format_args!(
+                    "{}{name}{}",
+                    s.dlg_delete_prompt_prefix, s.dlg_delete_prompt_suffix
+                ))
+                .text_sm();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if ui.button(s.btn_cancel).ghost().small().clicked() {
+                        cancelled = true;
+                    }
+                    if ui.button(s.btn_delete).danger().small().clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        });
+
+    if confirmed {
+        ui.close_dialog("delete_confirm");
+        state.target = None;
+        return Some(target);
+    }
+    if cancelled || ui.dialog_dismissed("delete_confirm") {
+        ui.close_dialog("delete_confirm");
+        state.target = None;
+    }
+    None
 }

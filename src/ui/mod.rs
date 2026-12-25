@@ -29,4 +29,5 @@ pub struct StatusNotice {
 pub enum SidebarTab {
     Outline,
     Files,
+    Search,
 }

@@ -111,6 +111,19 @@ impl AppConfig {
         self.recent_files.retain(|r| r.path != path);
     }
 
+    pub fn remove_recent_under(&mut self, path: &Path) {
+        self.recent_files
+            .retain(|r| r.path != path && !r.path.starts_with(path));
+    }
+
+    pub fn rename_recent_prefix(&mut self, old_dir: &Path, new_dir: &Path) {
+        for r in &mut self.recent_files {
+            if let Ok(rel) = r.path.strip_prefix(old_dir) {
+                r.path = new_dir.join(rel);
+            }
+        }
+    }
+
     pub fn clear_recent_files(&mut self) {
         self.recent_files.clear();
     }

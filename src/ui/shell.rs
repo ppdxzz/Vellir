@@ -1,11 +1,11 @@
 //! Unified macOS integrated titlebar and quiet status bar.
 
-use cpui::{Align, IconName, Ui};
+use cpui::{Align, CursorIcon, IconName, Scrollbar, Ui};
 
 use crate::command::Command;
 use crate::editor::EditorMode;
 use crate::i18n::{Locale, format_ln_col, format_word_stats};
-use crate::session::AppView;
+use crate::session::{AppView, TabItemView};
 use crate::theme::{ThemeSpec, TypographyConfig};
 use crate::ui::overlays::{AppearanceDialogProps, render_appearance_panel_content};
 use crate::ui::{NoticeKind, StatusNotice};
@@ -149,6 +149,211 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
     if in_editor && props.scrolled {
         ui.separator();
     }
+}
+
+pub fn show_tab_bar(
+    ui: &mut Ui<'_>,
+    tabs: &[TabItemView],
+    last_active_tab_id: &mut Option<u64>,
+    locale: Locale,
+    spec: ThemeSpec,
+    out: &mut Vec<Command>,
+) {
+    if tabs.is_empty() {
+        *last_active_tab_id = None;
+        return;
+    }
+    let s = locale.strings();
+    let theme = spec.ui;
+    let total = tabs.len();
+    let current_active_id = tabs.iter().find(|t| t.is_active).map(|t| t.id);
+    let active_changed = current_active_id != *last_active_tab_id;
+    *last_active_tab_id = current_active_id;
+
+    ui.row()
+        .w_fill()
+        .h(34)
+        .bg(theme.surface)
+        .items_center()
+        .children(|ui| {
+            ui.scroll()
+                .both_axes()
+                .scrollbar(Scrollbar::Scroll)
+                .flex_row()
+                .fill()
+                .items_center()
+                .px(8)
+                .gap(4)
+                .children(|ui| {
+                    for (idx, tab) in tabs.iter().enumerate() {
+                        ui.key(tab.id, |ui| {
+                            let bg = if tab.is_active {
+                                theme.background
+                            } else {
+                                theme.surface
+                            };
+                            let border_color = if tab.is_active {
+                                theme.accent.alpha(0.38)
+                            } else {
+                                theme.surface
+                            };
+                            let hover_bg = if tab.is_active {
+                                theme.background
+                            } else {
+                                theme.muted.alpha(0.65)
+                            };
+                            let text_color = if tab.is_active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            };
+
+                            let (_, resp) = ui
+                                .row()
+                                .h(26)
+                                .min_w(84)
+                                .max_w(200)
+                                .pl(10)
+                                .pr(4)
+                                .gap(5)
+                                .items_center()
+                                .bg(bg)
+                                .border(1, border_color)
+                                .rounded(6)
+                                .hover(|st| st.bg(hover_bg))
+                                .children_with_response(|ui| {
+                                    if tab.external_conflict {
+                                        ui.text("•")
+                                            .text_sm()
+                                            .font_bold()
+                                            .text_color(theme.warning);
+                                    } else if tab.is_dirty {
+                                        ui.text("•")
+                                            .text_sm()
+                                            .font_bold()
+                                            .text_color(theme.accent);
+                                    }
+
+                                    if tab.is_active {
+                                        ui.text(&tab.title)
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(text_color)
+                                            .truncate();
+                                    } else {
+                                        ui.text(&tab.title)
+                                            .text_sm()
+                                            .text_color(text_color)
+                                            .truncate();
+                                    }
+
+                                    ui.spacer();
+
+                                    if ui
+                                        .button("")
+                                        .icon(IconName::Close)
+                                        .ghost()
+                                        .small()
+                                        .tooltip(s.close_tab_tip)
+                                        .clicked()
+                                    {
+                                        out.push(Command::CloseTab(tab.id));
+                                    }
+                                });
+
+                            if active_changed && tab.is_active {
+                                ui.scroll_into_view(&resp);
+                            }
+                            if resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if resp.middle_clicked() {
+                                out.push(Command::CloseTab(tab.id));
+                            } else if resp.double_clicked() {
+                                out.push(Command::RenameTab(tab.id));
+                            } else if resp.clicked() && !tab.is_active {
+                                out.push(Command::SwitchTab(tab.id));
+                            }
+
+                            ui.context_menu(&resp).children(|ui| {
+                                if ui
+                                    .menu_item(s.ctx_close_tab)
+                                    .icon(IconName::Close)
+                                    .clicked()
+                                {
+                                    out.push(Command::CloseTab(tab.id));
+                                }
+                                if total > 1
+                                    && ui.menu_item(s.ctx_close_other_tabs).clicked()
+                                {
+                                    out.push(Command::CloseOtherTabs(tab.id));
+                                }
+                                if idx + 1 < total
+                                    && ui.menu_item(s.ctx_close_tabs_right).clicked()
+                                {
+                                    out.push(Command::CloseTabsToRight(tab.id));
+                                }
+                                ui.menu_separator();
+                                if let Some(ref path) = tab.file_path {
+                                    if ui
+                                        .menu_item(s.ctx_rename)
+                                        .icon(IconName::Edit)
+                                        .clicked()
+                                    {
+                                        out.push(Command::RenameTab(tab.id));
+                                    }
+                                    if ui
+                                        .menu_item(s.ctx_reveal_finder)
+                                        .icon(IconName::ExternalLink)
+                                        .clicked()
+                                    {
+                                        out.push(Command::RevealInFinder(path.clone()));
+                                    }
+                                    if ui
+                                        .menu_item(s.ctx_copy_path)
+                                        .icon(IconName::Copy)
+                                        .clicked()
+                                    {
+                                        out.push(Command::CopyPath(path.clone()));
+                                    }
+                                } else if ui
+                                    .menu_item(s.ctx_save_as)
+                                    .icon(IconName::Save)
+                                    .clicked()
+                                {
+                                    out.push(Command::RenameTab(tab.id));
+                                }
+                            });
+                        });
+                    }
+                });
+
+            ui.row().px(6).gap(2).items_center().children(|ui| {
+                if ui
+                    .button("")
+                    .icon(IconName::Plus)
+                    .ghost()
+                    .small()
+                    .tooltip(s.new_tab_tip)
+                    .clicked()
+                {
+                    out.push(Command::NewDocument);
+                }
+                if total > 1
+                    && ui
+                        .button(format_args!("{total}"))
+                        .icon(IconName::Layers)
+                        .ghost()
+                        .small()
+                        .tooltip(s.all_tabs_tip)
+                        .clicked()
+                {
+                    out.push(Command::OpenAllTabs);
+                }
+            });
+        });
+
+    ui.separator();
 }
 
 pub struct StatusBarProps<'a> {
