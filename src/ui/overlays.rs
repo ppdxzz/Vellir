@@ -350,6 +350,8 @@ pub struct QuickOpenState {
     pub trigger: bool,
     pub query: String,
     pub selected: usize,
+    results: Vec<usize>,
+    results_key: Option<(u64, String)>,
 }
 
 impl QuickOpenState {
@@ -365,6 +367,7 @@ pub fn show_quick_open_dialog(
     state: &mut QuickOpenState,
     has_workspace: bool,
     flat_files: &[FlatFile],
+    workspace_revision: u64,
     locale: Locale,
     out: &mut Vec<Command>,
 ) {
@@ -395,8 +398,12 @@ pub fn show_quick_open_dialog(
                 move_up = false;
             }
 
-            let matches = fuzzy_filter_files(flat_files, &state.query);
-            let visible_count = matches.len().min(40);
+            if state.results_key.as_ref().is_none_or(|(rev, q)| *rev != workspace_revision || *q != state.query) {
+                state.results = fuzzy_filter_files(flat_files, &state.query, 40);
+                state.results_key = Some((workspace_revision, state.query.clone()));
+            }
+            let matches = &state.results;
+            let visible_count = matches.len();
 
             if visible_count > 0 {
                 if move_down {
@@ -407,7 +414,7 @@ pub fn show_quick_open_dialog(
                 }
                 state.selected = state.selected.min(visible_count - 1);
                 if enter_pressed {
-                    picked_path = Some(matches[state.selected].path.clone());
+                    picked_path = Some(flat_files[matches[state.selected]].path.clone());
                     close_dialog = true;
                 }
             }
@@ -423,12 +430,16 @@ pub fn show_quick_open_dialog(
                         ui.text(s.quick_open_empty).text_sm().muted().m(8);
                     } else {
                         let mut cur = Some(state.selected);
-                        for (i, file) in matches.iter().take(visible_count).enumerate() {
+                        for (i, &index) in matches.iter().enumerate() {
+                            let file = &flat_files[index];
                             ui.key(&file.path, |ui| {
                                 let resp = ui
                                     .sidebar_item(&mut cur, Some(i), &file.rel_path)
                                     .icon(IconName::FileMarkdown)
                                     .response();
+                                if (move_down || move_up || search.changed()) && i == state.selected {
+                                    ui.scroll_into_view(&resp);
+                                }
                                 if resp.clicked() || resp.changed() {
                                     picked_path = Some(file.path.clone());
                                     close_dialog = true;

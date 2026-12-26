@@ -290,8 +290,11 @@ impl TabManager {
         tab.is_dirty(mounted)
     }
 
-    pub fn first_dirty_index(&self, active_buffer: &DocumentBuffer) -> Option<usize> {
-        (0..self.tabs.len()).find(|&i| self.is_dirty(i, active_buffer))
+    pub fn first_dirty_index(&self, active_buffer: &DocumentBuffer, discarded: &[(u64, u64)]) -> Option<usize> {
+        self.tabs.iter().enumerate().position(|(i, tab)| {
+            let buffer = if self.active == Some(i) { Some(active_buffer) } else { tab.stashed_buffer.as_ref() };
+            buffer.is_some_and(|b| b.is_dirty() && !discarded.contains(&(tab.id, b.version())))
+        })
     }
 
     pub fn active_is_pristine_untitled(&self, active_buffer: &DocumentBuffer) -> bool {
@@ -395,9 +398,6 @@ impl TabManager {
 
     /// Updates all open tab paths affected by a file or folder rename on disk.
     pub fn apply_rename(&mut self, old_path: &Path, new_path: &Path, is_dir: bool) {
-        let new_mtime = std::fs::metadata(new_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
         for tab in &mut self.tabs {
             let Some(ref p) = tab.session.file_path else {
                 continue;
@@ -407,7 +407,7 @@ impl TabManager {
                     tab.session.rebind_path_only(new_path.join(rel));
                 }
             } else if p == old_path {
-                tab.session.bind_file(new_path.to_path_buf(), new_mtime);
+                tab.session.rebind_path_only(new_path.to_path_buf());
             }
         }
         self.bump_revision();
@@ -438,7 +438,7 @@ impl TabManager {
         out
     }
 
-    pub fn collect_dirty_tab_texts(&self, active_buffer: &DocumentBuffer) -> HashMap<PathBuf, String> {
+    pub fn collect_dirty_tab_texts(&self, active_buffer: &DocumentBuffer) -> HashMap<PathBuf, ropey::Rope> {
         let mut out = HashMap::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(ref path) = tab.session.file_path else {
@@ -446,12 +446,12 @@ impl TabManager {
             };
             if self.active == Some(i) {
                 if active_buffer.is_dirty() {
-                    out.insert(path.clone(), active_buffer.text());
+                    out.insert(path.clone(), active_buffer.search_snapshot());
                 }
             } else if let Some(ref buf) = tab.stashed_buffer
                 && buf.is_dirty()
             {
-                out.insert(path.clone(), buf.text());
+                out.insert(path.clone(), buf.search_snapshot());
             }
         }
         out

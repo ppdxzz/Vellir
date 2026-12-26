@@ -965,74 +965,48 @@ impl DocumentBuffer {
         self.mark_edited();
     }
 
-    /// Clears all cells inside the editable-row rectangle `row_start..=row_end` × `col_start..=col_end`
-    /// in a single atomic undo step without ever breaking `|` column structure.
-    #[allow(clippy::too_many_arguments)]
-    pub fn table_clear_rect(
-        &mut self,
-        header_line: usize,
-        last_line: usize,
-        editable_lines: &[usize],
-        row_start: usize,
-        row_end: usize,
-        col_start: usize,
-        col_end: usize,
-    ) {
-        if editable_lines.is_empty() || row_start > row_end || col_start > col_end {
+    /// 一次替换矩形选区，左上格写入提交文本，其余格清空，保留表格分隔行。
+    pub fn table_replace_rect(&mut self, editable_lines: &[usize], col_start: usize, col_end: usize, text: &str) {
+        let Some(&first) = editable_lines.first() else {
             return;
-        }
-        let max_row = row_end.min(editable_lines.len() - 1);
-        let target_lines = &editable_lines[row_start..=max_row];
-        let range = self.line_content_byte_range(header_line).start
-            ..self.line_content_byte_range(last_line).end;
-
-        let mut rebuilt = Vec::with_capacity(last_line - header_line + 1);
+        };
+        let last = editable_lines[editable_lines.len() - 1];
+        let value = escape_table_cell(&normalize_newlines(text).replace('\n', " "));
+        let mut rebuilt = Vec::with_capacity(last - first + 1);
         let mut changed = false;
-        for line_i in header_line..=last_line {
-            let line = self.line_text(line_i);
-            if target_lines.contains(&line_i) {
-                let mut cells: Vec<String> = split_table_cells_with_ranges(&line)
-                    .into_iter()
-                    .map(|c| escape_table_cell(&c.text))
-                    .collect();
-                for ci in col_start..=col_end.min(cells.len().saturating_sub(1)) {
-                    if !cells[ci].is_empty() {
-                        cells[ci].clear();
-                        changed = true;
+        let mut target = editable_lines.iter().copied().peekable();
+        for line_i in first..=last {
+            let mut line = self.line_text(line_i);
+            if target.next_if_eq(&line_i).is_some() {
+                let mut cells: Vec<_> = split_table_cells_with_ranges(&line).into_iter().map(|c| escape_table_cell(&c.text)).collect();
+                if line_i == first && col_start >= cells.len() && !value.is_empty() {
+                    // 预览可能补出了原文中缺失的列，首次输入时再补齐。
+                    cells.resize(col_start + 1, String::new());
+                }
+                let mut row_changed = false;
+                for (col, cell) in cells.iter_mut().enumerate().take(col_end + 1).skip(col_start) {
+                    let replacement = if line_i == first && col == col_start { value.as_str() } else { "" };
+                    if cell != replacement {
+                        cell.clear();
+                        cell.push_str(replacement);
+                        row_changed = true;
                     }
                 }
-                rebuilt.push(format_table_row(&cells));
-            } else {
-                rebuilt.push(line);
+                if row_changed {
+                    line = format_table_row(&cells);
+                    changed = true;
+                }
             }
+            rebuilt.push(line);
         }
-        if !changed {
-            let anchor_line = editable_lines[row_start].min(self.line_count().saturating_sub(1));
-            let anchor_text = self.line_text(anchor_line);
-            let anchor_start = self.line_content_byte_range(anchor_line).start;
-            let caret = split_table_cells_with_ranges(&anchor_text)
-                .get(col_start)
-                .map_or(anchor_start, |c| anchor_start + c.content_range.start);
-            self.caret = self.clamp_to_char_boundary(caret);
-            self.anchor = self.caret;
-            return;
-        }
-        let replacement = rebuilt.join("\n");
-        self.push_undo();
-        let s_char = self.rope.byte_to_char(range.start);
-        let e_char = self.rope.byte_to_char(range.end);
-        self.rope.remove(s_char..e_char);
-        self.rope.insert(s_char, &replacement);
 
-        let anchor_line = editable_lines[row_start].min(self.line_count().saturating_sub(1));
-        let anchor_text = self.line_text(anchor_line);
-        let anchor_start = self.line_content_byte_range(anchor_line).start;
-        let caret = split_table_cells_with_ranges(&anchor_text)
-            .get(col_start)
-            .map_or(anchor_start, |c| anchor_start + c.content_range.start);
-        self.caret = self.clamp_to_char_boundary(caret);
-        self.anchor = self.caret;
-        self.mark_edited();
+        let start = self.line_content_byte_range(first).start;
+        if changed {
+            let end = self.line_content_byte_range(last).end;
+            self.replace_range(start..end, &rebuilt.join("\n"));
+        }
+        let caret = split_table_cells_with_ranges(&rebuilt[0]).get(col_start).map_or(start, |c| start + c.content_range.end);
+        self.set_caret(caret, false);
     }
 
     /// Deletes one or more body rows in a single atomic undo step.
@@ -1095,73 +1069,41 @@ impl DocumentBuffer {
         }
 
         let new_col_count = col_count.max(1).max(start_col + max_paste_cols);
-        let mut editable_rows: Vec<Vec<String>> = Vec::new();
-        let mut sep_cells: Vec<String> = Vec::new();
-
-        for line_i in header_line..=last_line {
-            let line = self.line_text(line_i);
-            let mut cells: Vec<String> = split_table_cells_with_ranges(&line)
-                .into_iter()
-                .map(|c| {
-                    if line_i == sep_line {
-                        c.text
-                    } else {
-                        escape_table_cell(&c.text)
-                    }
-                })
-                .collect();
-            if line_i == sep_line {
-                cells.resize(new_col_count, "---".to_owned());
-                sep_cells = cells;
-            } else {
-                cells.resize(new_col_count, String::new());
-                editable_rows.push(cells);
-            }
-        }
-        if editable_rows.is_empty() {
-            editable_rows.push(vec![String::new(); new_col_count]);
-        }
-        if sep_cells.is_empty() {
-            sep_cells = vec!["---".to_owned(); new_col_count];
-        }
-
-        let needed_rows = start_editable_row + grid.len();
-        while editable_rows.len() < needed_rows {
-            editable_rows.push(vec![String::new(); new_col_count]);
-        }
-
-        for (r_off, paste_row) in grid.iter().enumerate() {
-            let dst_row = &mut editable_rows[start_editable_row + r_off];
-            for (c_off, raw_val) in paste_row.iter().enumerate() {
-                let sanitized = raw_val.replace(['\r', '\n'], " ");
-                dst_row[start_col + c_off] = escape_table_cell(sanitized.trim());
-            }
-        }
-
-        let mut rebuilt = Vec::with_capacity(editable_rows.len() + 1);
-        rebuilt.push(format_table_row(&editable_rows[0]));
-        rebuilt.push(format_table_row(&sep_cells));
-        for row in &editable_rows[1..] {
-            rebuilt.push(format_table_row(row));
-        }
-
-        let range = self.line_content_byte_range(header_line).start
-            ..self.line_content_byte_range(last_line).end;
-        let replacement = rebuilt.join("\n");
-        self.push_undo();
-        let s_char = self.rope.byte_to_char(range.start);
-        let e_char = self.rope.byte_to_char(range.end);
-        self.rope.remove(s_char..e_char);
-        self.rope.insert(s_char, &replacement);
-
         let end_editable_row = start_editable_row + grid.len() - 1;
         let end_col = start_col + max_paste_cols - 1;
-        let end_line = if end_editable_row == 0 {
-            header_line
-        } else {
-            sep_line + end_editable_row
+        let end_line = if end_editable_row == 0 { header_line } else { sep_line + end_editable_row };
+        let start_line = if start_editable_row == 0 { header_line } else { sep_line + start_editable_row };
+
+        // 未扩列时只重建粘贴涉及的行，整表扩列也不能截断不规则行的额外单元格。
+        let expand = new_col_count > col_count;
+        let first = if expand { header_line } else { start_line };
+        let last = if expand { last_line.max(end_line) } else { end_line };
+        let mut rebuilt = Vec::with_capacity(last - first + 1);
+        for line_i in first..=last {
+            let line = if line_i <= last_line { self.line_text(line_i) } else { String::new() };
+            if line_i == sep_line && !expand {
+                rebuilt.push(line);
+                continue;
+            }
+            let mut cells: Vec<_> = split_table_cells_with_ranges(&line).into_iter().map(|c| escape_table_cell(&c.text)).collect();
+            if cells.len() < new_col_count {
+                let filler = if line_i == sep_line { "---".to_owned() } else { String::new() };
+                cells.resize(new_col_count, filler);
+            }
+            if line_i != sep_line && (start_line..=end_line).contains(&line_i) {
+                let row = if line_i == header_line { 0 } else { line_i - sep_line };
+                for (c_off, raw_val) in grid[row - start_editable_row].iter().enumerate() {
+                    let sanitized = raw_val.replace(['\r', '\n'], " ");
+                    cells[start_col + c_off] = escape_table_cell(sanitized.trim());
+                }
+            }
+            rebuilt.push(format_table_row(&cells));
         }
-        .min(self.line_count().saturating_sub(1));
+
+        let start = self.line_content_byte_range(first).start;
+        let end = self.line_content_byte_range(last.min(last_line)).end;
+        self.replace_range(start..end, &rebuilt.join("\n"));
+
         let end_text = self.line_text(end_line);
         let end_line_start = self.line_content_byte_range(end_line).start;
         let caret = split_table_cells_with_ranges(&end_text)
@@ -1169,7 +1111,6 @@ impl DocumentBuffer {
             .map_or(end_line_start, |c| end_line_start + c.content_range.end);
         self.caret = self.clamp_to_char_boundary(caret);
         self.anchor = self.caret;
-        self.mark_edited();
 
         (end_editable_row, end_col)
     }
@@ -1234,6 +1175,11 @@ impl DocumentBuffer {
 
     fn bump_version(&mut self) {
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// 共享文本节点，供工作区搜索在后台读取本次编辑快照。
+    pub fn search_snapshot(&self) -> Rope {
+        self.rope.clone()
     }
 }
 
@@ -1525,7 +1471,7 @@ mod tests {
         let mut buf = DocumentBuffer::new(initial);
 
         // 1. Clear 2x2 sub-rectangle (rows 1..=2, cols 0..=1) while keeping col 2 and pipes intact.
-        buf.table_clear_rect(0, 4, &[0, 2, 3, 4], 1, 2, 0, 1);
+        buf.table_replace_rect(&[2, 3], 0, 1, "");
         assert_eq!(buf.line_text(2), "|  |  | ok |");
         assert_eq!(buf.line_text(3), "|  |  | good |");
         assert_eq!(buf.line_text(4), "| Carol | 91 | fine |");
@@ -1612,5 +1558,27 @@ mod tests {
         let v4 = buf.version();
         assert!(buf.undo());
         assert_eq!(buf.single_line_edit_since(v4), None);
+    }
+
+    // 粘贴时保留未涉及的原文，覆盖同一行的额外列、跨表头粘贴及自动增行。
+    #[test]
+    fn paste_preserves_extra_cells_and_surrounding_text() {
+        let initial = "| A | B |\n| :--- | ---: |\n|甲|乙|未选中|\n| 丙 | 丁 | a\\|b |\n正文";
+        let mut buf = DocumentBuffer::new(initial);
+        let grid = vec![vec!["戊".into(), "己".into()]];
+        buf.table_paste_tsv(0, 1, 3, 2, 2, 0, &grid);
+        assert_eq!(buf.line_text(2), "|甲|乙|未选中|");
+        assert_eq!(buf.line_text(3), "| 戊 | 己 | a\\|b |");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
+        let grid = vec![vec!["一".into()]; 4];
+        buf.table_paste_tsv(0, 1, 3, 2, 0, 1, &grid);
+        assert_eq!(buf.line_text(0), "| A | 一 |");
+        assert_eq!(buf.line_text(1), "| :--- | ---: |");
+        assert_eq!(buf.line_text(2), "| 甲 | 一 | 未选中 |");
+        assert_eq!(buf.line_text(4), "|  | 一 |");
+        assert_eq!(buf.line_text(5), "正文");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), initial);
     }
 }

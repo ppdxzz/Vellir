@@ -1000,13 +1000,10 @@ impl EditorView {
         let line_text = &self.layout.line_texts[row.line_idx];
         let kind = &self.layout.line_kinds[row.line_idx];
 
-        // Active visual table cell multi-line IME caret positioning!
-        if self.mode == EditorMode::LivePreview
-            && let Some(cell) = self.active_editing_table_cell()
-            && cell.line_idx == row.line_idx
-            && let Some(rect) = self.table_ime_caret_rect(fonts, row, &cell, caret_col)
-        {
-            return Some(rect);
+        // 矩形选区的预编辑位置取左上格，实际光标可能落在另一行。
+        if let Some(cell) = self.active_editing_table_cell() {
+            let cell_row = &self.layout.rows[self.layout.line_first_row[cell.line_idx]];
+            return self.table_ime_caret_rect(fonts, cell_row, &cell, caret_col);
         }
 
         if self.mode == EditorMode::LivePreview && row.image.is_some() {

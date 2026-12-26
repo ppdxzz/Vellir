@@ -84,6 +84,10 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
+        // 测试会模拟打开、重命名和保存文档，不能覆盖用户的本地偏好。
+        if cfg!(test) {
+            return;
+        }
         let Some(path) = Self::config_file_path() else {
             return;
         };

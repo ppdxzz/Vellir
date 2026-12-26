@@ -108,9 +108,10 @@ fn main() {
 
 #[derive(Debug, Clone)]
 enum PendingAction {
-    Quit,
+    Quit(Vec<(u64, u64)>),
     CloseTabs(Vec<u64>),
     ReloadFromDisk,
+    SaveConflict,
 }
 
 pub struct VellirApp {
@@ -138,6 +139,7 @@ pub struct VellirApp {
     open_unsaved_dialog: bool,
     open_conflict_dialog: bool,
     open_appearance_dialog: bool,
+    save_dialog_tab: Option<u64>,
     all_tabs: AllTabsState,
     path_prompt: PathPromptState,
     delete_confirm: DeleteConfirmState,
@@ -188,6 +190,7 @@ impl VellirApp {
             open_unsaved_dialog: false,
             open_conflict_dialog: false,
             open_appearance_dialog: false,
+            save_dialog_tab: None,
             all_tabs: AllTabsState::default(),
             path_prompt: PathPromptState::default(),
             delete_confirm: DeleteConfirmState::default(),
@@ -302,6 +305,9 @@ impl VellirApp {
             return;
         }
         let Ok(disk_text) = std::fs::read_to_string(&path) else {
+            if let Some(sess) = self.active_session_mut() {
+                sess.external_conflict = true;
+            }
             return;
         };
         if disk_text == self.editor.buffer.text_for_save() {
@@ -314,6 +320,7 @@ impl VellirApp {
         if !self.editor.buffer.is_dirty() {
             self.editor.reload_preserving_view(&disk_text);
             self.last_edit_version = self.editor.buffer.version();
+            self.sidebar.invalidate_search_cache();
             if let Some(sess) = self.active_session_mut() {
                 sess.external_conflict = false;
             }
@@ -734,6 +741,7 @@ impl VellirApp {
                 }
             }
             self.workspace.expanded_dirs = next_expanded;
+            self.workspace.expansion_revision = self.workspace.expansion_revision.wrapping_add(1);
             self.config.rename_recent_prefix(old_path, new_path);
             self.config.save();
         } else {
@@ -742,7 +750,7 @@ impl VellirApp {
             self.config.save();
         }
         self.sync_editor_paths();
-        self.update_watch_target();
+        self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
         self.workspace.rescan();
         self.workspace.reveal_path(new_path);
         self.search_live_rev = self.search_live_rev.wrapping_add(1);
@@ -778,7 +786,7 @@ impl VellirApp {
         self.config.remove_recent_under(target);
         self.config.save();
         self.sync_editor_paths();
-        self.update_watch_target();
+        self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
         self.workspace.rescan();
         self.search_live_rev = self.search_live_rev.wrapping_add(1);
         self.sidebar.invalidate_search_cache();
@@ -786,13 +794,13 @@ impl VellirApp {
 
     fn execute_pending_action(&mut self, action: PendingAction, ui: &mut Ui<'_>, discard_active: bool) {
         match action {
-            PendingAction::Quit => {
-                if discard_active {
-                    self.editor.buffer.mark_saved();
+            PendingAction::Quit(mut discarded) => {
+                if discard_active && let Some(tab) = self.tabs.active_tab() {
+                    discarded.push((tab.id, self.editor.buffer.version()));
                 }
-                if let Some(next_dirty) = self.tabs.first_dirty_index(&self.editor.buffer) {
+                if let Some(next_dirty) = self.tabs.first_dirty_index(&self.editor.buffer, &discarded) {
                     self.mount_tab(next_dirty);
-                    self.pending_action = Some(PendingAction::Quit);
+                    self.pending_action = Some(PendingAction::Quit(discarded));
                     self.open_unsaved_dialog = true;
                 } else {
                     self.config.save();
@@ -801,6 +809,10 @@ impl VellirApp {
             }
             PendingAction::CloseTabs(mut ids) => {
                 if let Some(first_id) = ids.first().copied() {
+                    if self.tabs.active_tab().is_none_or(|tab| tab.id != first_id) {
+                        self.request_close_tabs(ids);
+                        return;
+                    }
                     ids.remove(0);
                     self.close_tab_now(first_id);
                 }
@@ -809,6 +821,7 @@ impl VellirApp {
                 }
             }
             PendingAction::ReloadFromDisk => self.reload_current_from_disk_now(),
+            PendingAction::SaveConflict => {}
         }
     }
 
@@ -1166,7 +1179,7 @@ impl VellirApp {
                 if self.workspace.rescan() {
                     self.sidebar.invalidate_search_cache();
                     self.set_notice(
-                        self.config.locale.strings().notice_refreshed_folder,
+                        self.config.locale.strings().notice_refreshing_folder,
                         NoticeKind::Info,
                     );
                 }
@@ -1446,6 +1459,7 @@ impl VellirApp {
                 if let Some(sess) = self.active_session_mut() {
                     sess.external_conflict = true;
                 }
+                self.pending_action.get_or_insert(PendingAction::SaveConflict);
                 self.open_conflict_dialog = true;
                 self.set_notice(
                     self.config.locale.strings().notice_changed_on_disk,
@@ -1464,7 +1478,8 @@ impl VellirApp {
         }
     }
 
-    fn trigger_save_as(&self, ui: &mut Ui<'_>) {
+    fn trigger_save_as(&mut self, ui: &mut Ui<'_>) {
+        self.save_dialog_tab = self.tabs.active_tab().map(|t| t.id);
         let mut dialog = FileDialog::save_file()
             .title(self.config.locale.strings().dlg_save_file)
             .file_name(self.active_doc_label())
@@ -1541,9 +1556,7 @@ impl VellirApp {
 
     fn handle_file_dialogs_and_drops(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
         if let Some(paths) = ui.file_dialog_result("open_file") {
-            for path in paths.iter().cloned() {
-                self.open_file_path(path);
-            }
+            out.extend(paths.iter().cloned().map(Command::OpenFile));
         }
         if let Some(paths) = ui.file_dialog_result("open_folder")
             && let Some(dir) = paths.first().cloned()
@@ -1551,8 +1564,9 @@ impl VellirApp {
             out.push(Command::OpenFolder(dir));
         }
         if let Some(outcome) = ui.file_dialog_outcome("save_file") {
+            let target = self.save_dialog_tab.take();
             match outcome {
-                FileDialogOutcome::Chosen(paths) => {
+                FileDialogOutcome::Chosen(paths) if target.is_some() && target == self.tabs.active_tab().map(|t| t.id) => {
                     if let Some(path) = paths.first().cloned() {
                         if self.save_to_path(path) {
                             if let Some(action) = self.pending_action.take() {
@@ -1565,7 +1579,7 @@ impl VellirApp {
                         self.pending_action = None;
                     }
                 }
-                FileDialogOutcome::Cancelled | FileDialogOutcome::Unavailable | _ => {
+                _ => {
                     self.pending_action = None;
                 }
             }
@@ -1591,6 +1605,25 @@ impl App for VellirApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.sync_theme(ui);
 
+        self.watcher.ensure_started(ui.waker());
+        self.native_menu.ensure_waker(ui.waker());
+        self.poll_external_file_change();
+        match self.workspace.poll_scan(ui.waker()) {
+            Ok(true) if self.status_notice.as_ref().is_some_and(|n| n.text == self.config.locale.strings().notice_refreshing_folder) => {
+                self.status_notice = None;
+            }
+            Err(err) => self.set_notice(format!("{}{err}", self.config.locale.strings().err_open_failed), NoticeKind::Error),
+            _ => {}
+        }
+
+        let mut commands = Vec::new();
+        self.native_menu.drain_commands(&mut commands);
+        let confirming = self.open_unsaved_dialog || self.open_conflict_dialog || ui.is_dialog_open("unsaved_changes") || ui.is_dialog_open("external_conflict");
+        if !confirming {
+            self.handle_file_dialogs_and_drops(ui, &mut commands);
+            self.collect_global_shortcuts(ui, &mut commands);
+        }
+
         let doc_label = self.active_doc_label();
         let active_dirty = self.view == AppView::Editor && self.editor.buffer.is_dirty();
         let active_conflict = self
@@ -1603,15 +1636,6 @@ impl App for VellirApp {
         } else {
             ui.set_title("Vellir");
         }
-
-        self.watcher.ensure_started(ui.waker());
-        self.native_menu.ensure_waker(ui.waker());
-        self.poll_external_file_change();
-
-        let mut commands = Vec::new();
-        self.native_menu.drain_commands(&mut commands);
-        self.handle_file_dialogs_and_drops(ui, &mut commands);
-        self.collect_global_shortcuts(ui, &mut commands);
 
         let current_ver = self.editor.buffer.version();
         if current_ver != self.last_edit_version {
@@ -1645,21 +1669,11 @@ impl App for VellirApp {
         } else {
             (None, None)
         };
-        let outline_slice = outline_items.as_deref().unwrap_or(&[]);
 
         let dirty_files = if show_sidebar_now && self.sidebar.tab == SidebarTab::Files {
             self.tabs.collect_dirty_files(&self.editor.buffer)
         } else {
             HashSet::new()
-        };
-        let mut live_overrides = if show_sidebar_now
-            && self
-                .sidebar
-                .needs_search_refresh(self.workspace.revision, self.search_live_rev)
-        {
-            Some(self.tabs.collect_dirty_tab_texts(&self.editor.buffer))
-        } else {
-            None
         };
         let active_file_cloned = self.active_file_path().cloned();
         let tab_views = self.tabs.views(
@@ -1714,14 +1728,13 @@ impl App for VellirApp {
                             locale,
                             spec: active_spec,
                             doc_id: self.editor.buffer.doc_id(),
-                            outline: outline_slice,
+                            outline: outline_items.as_ref(),
                             active_outline,
                             workspace: &self.workspace,
                             current_file: active_file_cloned.as_ref(),
                             dirty_files: &dirty_files,
                             live_content_rev: live_rev,
                         };
-                        let pending_overrides = live_overrides.take();
                         ui.resizable(&mut width)
                             .min(190)
                             .max(420)
@@ -1731,7 +1744,6 @@ impl App for VellirApp {
                                     ui,
                                     &mut self.sidebar,
                                     &sidebar_props,
-                                    move || pending_overrides.unwrap_or_default(),
                                     &mut commands,
                                     &mut jump_line,
                                     &mut toggle_dir,
@@ -1811,6 +1823,7 @@ impl App for VellirApp {
                 &mut self.quick_open,
                 self.workspace.root.is_some(),
                 &self.workspace.flat_files,
+                self.workspace.revision,
                 locale,
                 &mut commands,
             );
@@ -1845,6 +1858,7 @@ impl App for VellirApp {
                         self.workspace.rescan();
                         self.workspace.expanded_dirs.insert(dir);
                         self.workspace.expanded_dirs.insert(p);
+                        self.workspace.expansion_revision = self.workspace.expansion_revision.wrapping_add(1);
                         self.sidebar.files_filter.clear();
                         self.sidebar.invalidate_search_cache();
                         s.notice_created_folder
@@ -1924,8 +1938,11 @@ impl App for VellirApp {
             self.set_notice(notice, NoticeKind::Success);
         }
 
-        // Dispatch collected Commands
+        // 保存与冲突确认期间固定目标文稿，避免同帧快捷键或系统菜单切走标签。
         for cmd in commands {
+            if confirming || self.pending_action.is_some() || self.save_dialog_tab.is_some() {
+                break;
+            }
             self.dispatch(cmd, ui);
         }
 
@@ -1968,6 +1985,11 @@ impl App for VellirApp {
                 }
             }
             ConflictDecision::None => {}
+        }
+
+        // 输入、标签和文件操作都完成后，用最终查询条件与同一时刻的未保存内容发起搜索。
+        if self.config.sidebar_visible && self.sidebar.tab == SidebarTab::Search && self.workspace.root.is_some() {
+            self.sidebar.sync_async_search(ui, &self.workspace, self.search_live_rev, || self.tabs.collect_dirty_tab_texts(&self.editor.buffer));
         }
 
         // Ensure any modal freshly triggered after layout opens immediately on the next frame.
@@ -2021,9 +2043,12 @@ impl App for VellirApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        if let Some(dirty_idx) = self.tabs.first_dirty_index(&self.editor.buffer) {
+        if self.pending_action.is_some() || self.save_dialog_tab.is_some() {
+            return false;
+        }
+        if let Some(dirty_idx) = self.tabs.first_dirty_index(&self.editor.buffer, &[]) {
             self.mount_tab(dirty_idx);
-            self.pending_action = Some(PendingAction::Quit);
+            self.pending_action = Some(PendingAction::Quit(Vec::new()));
             self.open_unsaved_dialog = true;
             false
         } else {
@@ -2209,7 +2234,7 @@ mod tests {
 
         // Delete parent folder while tab is dirty -> tab detaches to untitled (no data loss) & recents pruned.
         app.editor.buffer.insert_text(" unsaved");
-        delete_entry(&sub_renamed).unwrap();
+        std::fs::remove_dir_all(&sub_renamed).unwrap();
         app.handle_path_deleted(&sub_renamed);
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.active_file_path(), None);
@@ -2217,5 +2242,96 @@ mod tests {
         assert!(app.config.recent_files.iter().all(|r| !r.path.starts_with(&sub_renamed)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 退出途中放弃首个文稿再取消，所有尚未保存的内容仍须获得关闭保护。
+    #[test]
+    fn cancelled_quit_keeps_discarded_tab_dirty() {
+        struct QuitStep(VellirApp);
+
+        impl App for QuitStep {
+            // 模拟确认框的放弃动作。
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.0.tabs.active_index() == Some(0) && let Some(action) = self.0.pending_action.take() {
+                    self.0.execute_pending_action(action, ui, true);
+                }
+            }
+        }
+
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.buffer.insert_text("甲");
+        app.new_document_now();
+        app.editor.buffer.insert_text("乙");
+        assert!(!app.close_requested(Window::MAIN));
+        let mut step = QuitStep(app);
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut step);
+        let app = &mut step.0;
+        assert_eq!(app.tabs.active_index(), Some(1));
+        assert!(!app.close_requested(Window::MAIN));
+        assert_eq!(app.tabs.active_index(), Some(1));
+        app.pending_action = None;
+        assert!(!app.close_requested(Window::MAIN));
+        assert_eq!(app.tabs.active_index(), Some(0));
+        assert!(app.editor.buffer.is_dirty());
+        assert_eq!(app.editor.buffer.text(), "甲");
+    }
+
+    /// 文件改名及目录改名都不应接受未确认的磁盘版本。
+    #[test]
+    fn rename_preserves_disk_conflict_and_base_time() {
+        let dir = std::env::temp_dir().join(format!("vellir-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        std::fs::write(&file, "original").unwrap();
+        let mut app = test_app();
+        assert!(app.open_file_path(file.clone()));
+        app.editor.buffer.insert_text("私有草稿");
+        let session = app.active_session_mut().unwrap();
+        session.last_known_mtime = Some(std::time::UNIX_EPOCH);
+        session.external_conflict = true;
+        let renamed = rename_entry(&file, "updated").unwrap();
+        app.update_paths_after_rename(&file, &renamed, false);
+        assert!(app.active_session().unwrap().external_conflict);
+        assert_eq!(app.active_session().unwrap().last_known_mtime, Some(std::time::UNIX_EPOCH));
+        app.active_session_mut().unwrap().external_conflict = false;
+        assert!(app.active_session().unwrap().has_disk_conflict(&renamed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 让真实搜索框接收首次输入，验证命中后台标签尚未保存的词。
+    #[test]
+    fn first_workspace_query_sees_unsaved_text() {
+        let dir = std::env::temp_dir().join(format!("vellir-live-query-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        std::fs::write(&file, "original").unwrap();
+        let mut app = test_app();
+        assert!(app.open_file_path(file));
+        app.editor.buffer.insert_text("UniqueDraft ");
+        app.new_document_now();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(960.0, 600.0, 1.0).unwrap();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        app.sidebar.open_workspace_search();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        ctx.input.text.push_str("UniqueDraft");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            ctx.frame(&mut target, &mut app);
+            if app.sidebar.search_results.total_matches == 1 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "未命中后台标签未保存的内容");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.sidebar.search_query, "UniqueDraft");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

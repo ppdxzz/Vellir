@@ -663,30 +663,31 @@ impl EditorView {
         if let Some(ime) = ui.ime_on(response) {
             let preedit = ime.preedit();
             let preedit_cursor = ime.preedit_cursor();
+            let composing_selection = table_sel.is_some() && (!self.preedit.is_empty() || !preedit.is_empty());
             if self.preedit != preedit || self.preedit_cursor != preedit_cursor {
                 self.preedit.clear();
                 self.preedit.push_str(preedit);
                 self.preedit_cursor = preedit_cursor;
-                if !self.preedit.is_empty() && self.table_selection.is_some() {
-                    self.clear_table_selection_cells();
-                    self.table_selection = None;
-                }
                 self.bump_paint();
             }
 
             let committed = ime.text();
+            // 退格、取消等按键可能与输入法更新同帧到达，不能再作用于原选区。
+            if composing_selection && committed.is_empty() {
+                return;
+            }
             let pasted_flag = ime.pasted();
             if !committed.is_empty() {
                 if (table_sel.is_some() || in_live_table.is_some())
                     && self.try_paste_tsv_into_table(committed)
                 {
                     edited = true;
+                } else if table_sel.is_some() {
+                    // 预编辑仅绘制候选文字，真正提交时才原子替换整个矩形选区。
+                    edited = self.replace_table_selection_cells(committed);
+                    self.table_selection = None;
                 } else {
-                    if table_sel.is_some() {
-                        self.clear_table_selection_cells();
-                        self.table_selection = None;
-                    }
-                    if (table_sel.is_some() || in_live_table.is_some()) && committed.contains('|') {
+                    if in_live_table.is_some() && committed.contains('|') {
                         // Escape raw pipe inside visual table cell so columns never break.
                         let safe = committed.replace('|', "\\|");
                         self.buffer.insert_text(&safe);
@@ -735,7 +736,7 @@ impl EditorView {
 
         if ui.key_pressed_on(response, Key::Backspace) {
             if table_sel.is_some() {
-                if self.clear_table_selection_cells() {
+                if self.replace_table_selection_cells("") {
                     edited = true;
                 }
             } else if let Some(cell) = &in_live_table
@@ -772,7 +773,7 @@ impl EditorView {
         }
         if ui.key_pressed_on(response, Key::Delete) {
             if table_sel.is_some() {
-                if self.clear_table_selection_cells() {
+                if self.replace_table_selection_cells("") {
                     edited = true;
                 }
             } else if let Some(cell) = &in_live_table
@@ -1036,7 +1037,7 @@ impl EditorView {
                 ui.copy_text(self.serialize_table_range_tsv(sel));
                 self.pending_notice =
                     Some(self.locale.strings().notice_copied_table.to_owned());
-                if self.clear_table_selection_cells() {
+                if self.replace_table_selection_cells("") {
                     edited = true;
                 }
             } else if self.buffer.has_selection() {

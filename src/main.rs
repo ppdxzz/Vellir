@@ -22,11 +22,12 @@ use crate::app::VellirApp;
 use crate::config::AppConfig;
 use crate::theme::{BuiltinTheme, ThemeRegistry};
 
-fn main() -> Result<(), cpui::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_path = std::env::args_os()
         .skip(1)
         .find(|arg| !arg.to_string_lossy().starts_with("-psn_"))
-        .map(std::path::PathBuf::from);
+        .map(std::path::absolute)
+        .transpose()?;
 
     let config = AppConfig::load();
     let mut themes = ThemeRegistry::new();
@@ -48,5 +49,6 @@ fn main() -> Result<(), cpui::Error> {
     cpui::run(
         options,
         VellirApp::with_config_and_path(config, themes, initial_path),
-    )
+    )?;
+    Ok(())
 }

@@ -621,11 +621,28 @@ impl EditorView {
         })
     }
 
-    /// Returns the active table cell ONLY when editing a single cell (never during multi-cell
-    /// `TableRangeSelection` or multi-cell stream selection).
+    /// 多选时仅在预编辑期间显示左上格的临时输入，避免修改真实光标和选区。
     pub(super) fn active_editing_table_cell(&self) -> Option<ActiveTableCell> {
-        if self.mode != EditorMode::LivePreview || self.table_selection.is_some() {
+        if self.mode != EditorMode::LivePreview {
             return None;
+        }
+        if self.table_selection.is_some() {
+            if self.preedit.is_empty() {
+                return None;
+            }
+            let sel = self.valid_table_selection()?;
+            let line_idx = self.layout.table_metrics[sel.table_id].editable_lines[sel.row_bounds().0];
+            let col_idx = sel.col_bounds().0;
+            let LineKind::TableRow { role, cells, .. } = &self.layout.line_kinds[line_idx] else {
+                return None;
+            };
+            return Some(ActiveTableCell {
+                table_id: sel.table_id,
+                line_idx,
+                col_idx,
+                role: role.clone(),
+                content_range: cells[col_idx].content_range.clone(),
+            });
         }
         let cell = self.active_table_cell()?;
         let sel = self.buffer.selection_range();
@@ -865,7 +882,7 @@ impl EditorView {
             .get(cell.col_idx)
             .copied()
             .unwrap_or(TableAlign::Left);
-        let raw_cell = &line_text[cell.content_range.clone()];
+        let raw_cell = if self.table_selection.is_some() { "" } else { &line_text[cell.content_range.clone()] };
         let local_caret = caret_col
             .saturating_sub(cell.content_range.start)
             .min(raw_cell.len());
@@ -1118,31 +1135,15 @@ impl EditorView {
         }
     }
 
-    /// Clears cells inside the current `TableRangeSelection` safely (preserving `|` structure).
-    pub(super) fn clear_table_selection_cells(&mut self) -> bool {
+    /// 在一次撤销操作内替换多选单元格，传入空文本时清空选区。
+    pub(super) fn replace_table_selection_cells(&mut self, text: &str) -> bool {
         let Some(sel) = self.valid_table_selection() else {
-            return false;
-        };
-        let Some(table) = self.layout.tables.get(sel.table_id).cloned() else {
-            return false;
-        };
-        let Some(editable_lines) = self
-            .table_metrics(sel.table_id)
-            .map(|m| m.editable_lines.clone())
-        else {
             return false;
         };
         let (r0, r1) = sel.row_bounds();
         let (c0, c1) = sel.col_bounds();
-        self.buffer.table_clear_rect(
-            table.header_line,
-            table.last_line,
-            &editable_lines,
-            r0,
-            r1,
-            c0,
-            c1,
-        );
+        let lines = &self.layout.table_metrics[sel.table_id].editable_lines[r0..=r1];
+        self.buffer.table_replace_rect(lines, c0, c1, text);
         true
     }
 
@@ -1495,7 +1496,7 @@ impl EditorView {
 
             let is_rect_selected = table_sel
                 .is_some_and(|s| s.table_id == table_id && s.contains(cache.editable_row_idx, col_idx));
-            let is_active_cell = self.focused && active_col == Some(col_idx) && !is_rect_selected;
+            let is_active_cell = self.focused && active_col == Some(col_idx);
             let cell = cells.get(col_idx);
             let align = alignments.get(col_idx).copied().unwrap_or(TableAlign::Left);
 
@@ -1676,7 +1677,7 @@ impl EditorView {
         sel_range: &Range<usize>,
         theme: Theme,
     ) {
-        let raw_cell = &line_text[cell.content_range.clone()];
+        let raw_cell = if self.table_selection.is_some() { "" } else { &line_text[cell.content_range.clone()] };
         let local_caret = caret_col
             .saturating_sub(cell.content_range.start)
             .min(raw_cell.len());
@@ -2476,5 +2477,83 @@ mod tests {
         editor.ensure_layout(&fonts, 2.0);
         let scaled_h = editor.layout.rows[editor.layout.line_first_row[2]].height;
         assert!(scaled_h > base_h + 6.0);
+    }
+
+    // 离屏注入真实预编辑、取消、失焦与提交事件，验证仅提交时可撤销一次。
+    #[test]
+    fn table_composition_is_temporary_until_commit() {
+        struct TestApp {
+            editor: EditorView,
+            blur: bool,
+        }
+
+        impl cpui::App for TestApp {
+            // 用另一个控件接管焦点，覆盖预编辑时切换焦点的路径。
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let other = ui.button("切换焦点").response();
+                if self.blur {
+                    ui.focus(&other);
+                }
+                self.editor.show(ui);
+            }
+
+            // 触发实际的表格预编辑绘制。
+            fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+                self.editor.paint(frame, rect);
+            }
+        }
+
+        let initial = "| A | B |\n| --- | --- |\n| 甲 | 乙 |\n| 丙 | 丁 |";
+        let mut app = TestApp { editor: EditorView::new(initial, Locale::ZhCn), blur: false };
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut target = cpui::Offscreen::new(800.0, 600.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        app.editor.move_caret_into_cell(3, 1, false);
+        let selection = TableRangeSelection { table_id: 0, anchor_row: 1, anchor_col: 0, focus_row: 2, focus_col: 1 };
+        app.editor.table_selection = Some(selection);
+        let caret = app.editor.buffer.caret();
+
+        ctx.input.preedit = "pin".into();
+        ctx.frame(&mut target, &mut app);
+        let preview = app.editor.active_editing_table_cell().unwrap();
+        assert_eq!((preview.line_idx, preview.col_idx), (2, 0));
+        assert_eq!(app.editor.buffer.caret(), caret);
+        ctx.input.preedit = "pi".into();
+        ctx.input.push_key(cpui::Key::Backspace);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.preedit.clear();
+        ctx.input.push_key(cpui::Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.editor.table_selection, Some(selection));
+        assert_eq!(app.editor.buffer.text(), initial);
+        assert!(!app.editor.buffer.is_dirty());
+
+        ctx.input.preedit = "pin".into();
+        ctx.frame(&mut target, &mut app);
+        app.blur = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.editor.is_focused());
+        assert!(app.editor.preedit.is_empty());
+        assert!(!app.editor.buffer.undo());
+
+        app.blur = false;
+        ctx.input.preedit.clear();
+        app.editor.request_focus();
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.preedit = "pin".into();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.preedit.clear();
+        ctx.input.text = "拼|音".into();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.editor.buffer.line_text(2), "| 拼\\|音 |  |");
+        assert_eq!(app.editor.buffer.line_text(3), "|  |  |");
+        assert!(app.editor.buffer.undo());
+        assert_eq!(app.editor.buffer.text(), initial);
+        assert_eq!(app.editor.buffer.caret(), caret);
+        assert!(!app.editor.buffer.is_dirty());
+        assert!(!app.editor.buffer.undo());
     }
 }

@@ -406,8 +406,9 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
             };
             for row_i in (i + 1)..end {
                 let row_line = raw_lines[row_i];
-                let indent = row_line.len() - row_line.trim_start_matches([' ', '\t']).len();
-                let after = row_line[indent..].strip_prefix('>').unwrap_or("");
+                let trimmed = row_line.trim_start();
+                let indent = row_line.len() - trimmed.len();
+                let after = &trimmed[1..];
                 let extra = if after.starts_with(' ') { 1 } else { 0 };
                 result[row_i] = LineKind::CalloutBody {
                     kind,
@@ -1410,5 +1411,16 @@ mod tests {
         let items = extract_outline(doc);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "第一章");
+    }
+
+    // 提示块正文前的缩进可能含有多字节空白，折行起点必须落在字符边界。
+    #[test]
+    fn callout_body_indent_preserves_utf8_boundary() {
+        for indent in [" ", "\t", "\u{3000}", "\u{00a0}", " \u{3000}\t"] {
+            let body = format!("{indent}> 正文");
+            let (kinds, _) = classify_lines(&["> [!NOTE] 提示", &body]);
+            assert!(matches!(kinds[1], LineKind::CalloutBody { .. }));
+            assert_eq!(&body[line_prefix_bytes(&kinds[1])..], "正文");
+        }
     }
 }

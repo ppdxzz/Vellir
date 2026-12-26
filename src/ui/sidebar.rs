@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use cpui::{CursorIcon, IconName, Ui};
+use cpui::{CursorIcon, IconName, Style, Ui};
 
 use crate::command::Command;
 use crate::i18n::{Locale, format_search_summary};
@@ -14,7 +15,7 @@ use crate::theme::ThemeSpec;
 use crate::ui::SidebarTab;
 use crate::workspace::{
     FileTreeNode, Workspace, WorkspaceSearchEngine, WorkspaceSearchResults, fuzzy_filter_files,
-    fuzzy_score,
+    fuzzy_score_lowered,
 };
 
 #[derive(Debug)]
@@ -25,16 +26,18 @@ pub struct SidebarState {
     pub collapsed_outline_lines: HashSet<usize>,
     last_active_outline: Option<usize>,
     last_outline_doc_id: u64,
+    outline_rows: OutlineRows,
     // Files
     pub files_filter: String,
     pub scroll_to_active_file: bool,
+    file_rows: FileRows,
     // Workspace Search
     pub search_query: String,
     pub search_case_sensitive: bool,
     pub focus_search_input: bool,
     search_cache_key: (u64, u64, String, bool),
     search_engine: WorkspaceSearchEngine,
-    search_results: WorkspaceSearchResults,
+    pub(crate) search_results: WorkspaceSearchResults,
     collapsed_search_files: HashSet<PathBuf>,
 }
 
@@ -46,8 +49,10 @@ impl Default for SidebarState {
             collapsed_outline_lines: HashSet::new(),
             last_active_outline: None,
             last_outline_doc_id: 0,
+            outline_rows: OutlineRows::default(),
             files_filter: String::new(),
             scroll_to_active_file: false,
+            file_rows: FileRows::default(),
             search_query: String::new(),
             search_case_sensitive: false,
             focus_search_input: false,
@@ -84,20 +89,18 @@ impl SidebarState {
             self.last_outline_doc_id = doc_id;
             self.collapsed_outline_lines.clear();
             self.last_active_outline = None;
+            self.outline_rows = OutlineRows::default();
         }
     }
 
-    fn sync_async_search(
+    /// 输入更新后才为新查询收集快照，旧任务结果不参与下一轮搜索。
+    pub fn sync_async_search(
         &mut self,
         ui: &Ui<'_>,
         workspace: &Workspace,
         live_content_rev: u64,
-        build_live_overrides: impl FnOnce() -> HashMap<PathBuf, String>,
+        build_live_overrides: impl FnOnce() -> HashMap<PathBuf, ropey::Rope>,
     ) {
-        if let Some(done) = self.search_engine.poll_results() {
-            self.search_results = done;
-        }
-
         let trimmed_empty = self.search_query.trim().is_empty();
         if trimmed_empty {
             if self.search_engine.is_searching() || !self.search_results.files.is_empty() {
@@ -113,13 +116,14 @@ impl SidebarState {
             return;
         }
 
-        if self.needs_search_refresh(workspace.revision, live_content_rev) {
+        if !workspace.is_scanning() && self.needs_search_refresh(workspace.revision, live_content_rev) {
             self.search_cache_key = (
                 workspace.revision,
                 live_content_rev,
                 self.search_query.clone(),
                 self.search_case_sensitive,
             );
+            self.search_results = WorkspaceSearchResults::default();
             self.search_engine.submit(
                 ui.waker(),
                 workspace.flat_files.clone(),
@@ -136,7 +140,7 @@ pub struct SidebarProps<'a> {
     pub locale: Locale,
     pub spec: ThemeSpec,
     pub doc_id: u64,
-    pub outline: &'a [OutlineItem],
+    pub outline: Option<&'a Arc<[OutlineItem]>>,
     pub active_outline: Option<usize>,
     pub workspace: &'a Workspace,
     pub current_file: Option<&'a PathBuf>,
@@ -148,7 +152,6 @@ pub fn show_sidebar(
     ui: &mut Ui<'_>,
     state: &mut SidebarState,
     props: &SidebarProps<'_>,
-    build_live_overrides: impl FnOnce() -> HashMap<PathBuf, String>,
     out_commands: &mut Vec<Command>,
     out_jump_line: &mut Option<usize>,
     out_toggle_dir: &mut Option<PathBuf>,
@@ -204,7 +207,6 @@ pub fn show_sidebar(
                         props.locale,
                         props.workspace,
                         props.live_content_rev,
-                        build_live_overrides,
                         out_commands,
                     );
                 }
@@ -216,157 +218,118 @@ fn show_outline_panel(
     ui: &mut Ui<'_>,
     state: &mut SidebarState,
     locale: Locale,
-    items: &[OutlineItem],
+    source: Option<&Arc<[OutlineItem]>>,
     active_idx: Option<usize>,
     out_jump_line: &mut Option<usize>,
 ) {
     let s = locale.strings();
+    let Some(items) = source.filter(|items| !items.is_empty()) else {
+        state.last_active_outline = None;
+        state.outline_rows = OutlineRows::default();
+        ui.text(s.no_headings).text_sm().muted().m(8);
+        return;
+    };
     let active_changed = active_idx != state.last_active_outline;
     state.last_active_outline = active_idx;
+    let rows = &mut state.outline_rows;
+    if !rows.source.as_ref().is_some_and(|old| Arc::ptr_eq(items, old)) {
+        rows.source = Some(Arc::clone(items));
+        rows.any_collapsible = items.windows(2).any(|pair| pair[0].level < pair[1].level);
+        rows.dirty = true;
+    }
 
-    // Identify which headings have nested child headings for folding controls.
-    let has_children: Vec<bool> = (0..items.len())
-        .map(|i| items.get(i + 1).is_some_and(|next| next.level > items[i].level))
-        .collect();
-    let any_collapsible = has_children.iter().any(|&b| b);
-
-    if !items.is_empty() {
-        ui.row()
-            .w_fill()
-            .px(8)
-            .pb(4)
-            .gap(4)
-            .items_center()
-            .children(|ui| {
-                ui.text_input(&mut state.outline_filter)
+    ui.row()
+        .w_fill()
+        .px(8)
+        .pb(4)
+        .gap(4)
+        .items_center()
+        .children(|ui| {
+            ui.text_input(&mut state.outline_filter)
+                .small()
+                .w_fill()
+                .placeholder(s.outline_filter_placeholder);
+            if !state.outline_filter.is_empty()
+                && ui
+                    .button("")
+                    .icon(IconName::Close)
+                    .ghost()
                     .small()
-                    .w_fill()
-                    .placeholder(s.outline_filter_placeholder);
-                if !state.outline_filter.is_empty()
-                    && ui
-                        .button("")
-                        .icon(IconName::Close)
-                        .ghost()
-                        .small()
-                        .clicked()
+                    .clicked()
+            {
+                state.outline_filter.clear();
+            }
+            if rows.any_collapsible {
+                let any_collapsed = !state.collapsed_outline_lines.is_empty();
+                let (icon, tip) = if any_collapsed {
+                    (IconName::ExpandAll, s.outline_expand_all_tip)
+                } else {
+                    (IconName::CollapseAll, s.outline_collapse_all_tip)
+                };
+                if ui
+                    .button("")
+                    .icon(icon)
+                    .ghost()
+                    .small()
+                    .tooltip(tip)
+                    .clicked()
                 {
-                    state.outline_filter.clear();
-                }
-                if any_collapsible {
-                    let any_collapsed = !state.collapsed_outline_lines.is_empty();
-                    let (icon, tip) = if any_collapsed {
-                        (IconName::ExpandAll, s.outline_expand_all_tip)
+                    rows.dirty = true;
+                    if any_collapsed {
+                        state.collapsed_outline_lines.clear();
                     } else {
-                        (IconName::CollapseAll, s.outline_collapse_all_tip)
-                    };
-                    if ui
-                        .button("")
-                        .icon(icon)
-                        .ghost()
-                        .small()
-                        .tooltip(tip)
-                        .clicked()
-                    {
-                        if any_collapsed {
-                            state.collapsed_outline_lines.clear();
-                        } else {
-                            for (i, &has_ch) in has_children.iter().enumerate() {
-                                if has_ch {
-                                    state.collapsed_outline_lines.insert(items[i].line);
-                                }
+                        for pair in items.windows(2) {
+                            if pair[0].level < pair[1].level {
+                                state.collapsed_outline_lines.insert(pair[0].line);
                             }
                         }
                     }
                 }
-            });
-    }
-
-    let filter = state.outline_filter.trim().to_owned();
-
-    // Precompute visible indices and fall back active highlight to the enclosing collapsed parent
-    // when the active heading is hidden inside a collapsed section.
-    let mut visible_indices = Vec::with_capacity(items.len());
-    let mut effective_active = active_idx;
-    if !filter.is_empty() {
-        for (idx, item) in items.iter().enumerate() {
-            if fuzzy_score(&filter, &item.title).is_some() {
-                visible_indices.push(idx);
             }
-        }
-    } else {
-        let mut hidden_by: Option<(usize, u8)> = None;
-        for (idx, item) in items.iter().enumerate() {
-            if let Some((parent_idx, col_lvl)) = hidden_by {
-                if item.level > col_lvl {
-                    if active_idx == Some(idx) {
-                        effective_active = Some(parent_idx);
-                    }
-                    continue;
-                }
-                hidden_by = None;
-            }
-            visible_indices.push(idx);
-            if has_children[idx] && state.collapsed_outline_lines.contains(&item.line) {
-                hidden_by = Some((idx, item.level));
-            }
-        }
-    }
+        });
 
-    let mut selected = effective_active;
+    let filter = state.outline_filter.trim();
+    let filter_changed = filter != rows.filter;
+    rows.sync(items, filter, &state.collapsed_outline_lines);
+    let active_row = active_idx.and_then(|idx| rows.active_row(idx));
+    let mut selected = active_row;
     let compact = ui.theme().compact();
-
     ui.with_theme(compact, |ui| {
-        ui.scroll().fill().px(8).py(4).gap(1).children(|ui| {
-            if items.is_empty() {
-                ui.text(s.no_headings).text_sm().muted().m(8);
-                return;
-            }
-            if visible_indices.is_empty() {
-                ui.text(s.no_matching_headings).text_sm().muted().m(8);
-                return;
-            }
-
-            for idx in visible_indices {
-                let item = &items[idx];
-                let indent = (item.level.saturating_sub(1) as f32) * 11.0;
-                let collapsible = filter.is_empty() && has_children[idx];
-                let is_collapsed = state.collapsed_outline_lines.contains(&item.line);
-
-                ui.key(idx, |ui| {
-                    ui.row()
-                        .w_fill()
-                        .pl(indent)
-                        .gap(1)
-                        .items_center()
-                        .children(|ui| {
-                            if collapsible {
-                                let icon = if is_collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                };
-                                if ui.button("").icon(icon).ghost().small().clicked() {
-                                    if is_collapsed {
-                                        state.collapsed_outline_lines.remove(&item.line);
-                                    } else {
-                                        state.collapsed_outline_lines.insert(item.line);
-                                    }
+        if rows.visible.is_empty() {
+            ui.text(s.no_matching_headings).text_sm().muted().m(8);
+            return;
+        }
+        ui.key(("outline", state.last_outline_doc_id, filter.is_empty()), |ui| {
+            let list = ui.list(rows.visible.len()).row_height(25).style(Style::column().fill().px(8).py(4))
+                .row_key(|row| items[rows.visible[row]].line)
+                .show(|ui, row| {
+                    let idx = rows.visible[row];
+                    let item = &items[idx];
+                    let indent = item.level.saturating_sub(1) as f32 * 11.0;
+                    ui.row().w_fill().pl(indent).gap(1).items_center().children(|ui| {
+                        if filter.is_empty() && items.get(idx + 1).is_some_and(|next| next.level > item.level) {
+                            let is_collapsed = state.collapsed_outline_lines.contains(&item.line);
+                            let icon = if is_collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
+                            if ui.button("").icon(icon).ghost().small().clicked() {
+                                if !state.collapsed_outline_lines.remove(&item.line) {
+                                    state.collapsed_outline_lines.insert(item.line);
                                 }
-                            } else if any_collapsible && filter.is_empty() {
-                                ui.column().w(20).children(|_| {});
+                                rows.dirty = true;
                             }
+                        } else if rows.any_collapsible && filter.is_empty() {
+                            ui.column().w(20).children(|_| {});
+                        }
 
-                            let resp = ui
-                                .sidebar_item(&mut selected, Some(idx), &item.title)
-                                .response();
-                            if active_changed && effective_active == Some(idx) {
-                                ui.scroll_into_view(&resp);
-                            }
-                            if resp.clicked() || resp.changed() {
-                                *out_jump_line = Some(item.line);
-                            }
-                        });
+                        let resp = ui.sidebar_item(&mut selected, Some(row), &item.title).response();
+                        if resp.clicked() || resp.changed() {
+                            *out_jump_line = Some(item.line);
+                        }
+                    });
                 });
+            if (active_changed || (filter_changed && filter.is_empty())) && let Some(row) = active_row {
+                ui.scroll_to_row(&list, row);
+            } else if filter_changed {
+                ui.set_top_row(&list, 0, 0);
             }
         });
     });
@@ -509,143 +472,69 @@ fn show_files_panel(
             }
         });
 
-    let mut selected_file = current_file.cloned();
-    let mut open_path: Option<PathBuf> = None;
-    let filter = state.files_filter.trim().to_owned();
+    let filter = state.files_filter.trim();
+    let rows = &mut state.file_rows;
+    let filter_changed = filter != rows.filter;
+    let previous_count = rows.tree.len();
+    rows.sync(workspace, filter);
     let compact = ui.theme().compact();
-
     ui.with_theme(compact, |ui| {
-        ui.scroll().fill().px(8).py(4).gap(1).children(|ui| {
-            if workspace.tree.is_empty() {
-                ui.text(s.no_md_files).text_sm().muted().m(8);
-            } else if !filter.is_empty() {
-                let matches = fuzzy_filter_files(&workspace.flat_files, &filter);
-                if matches.is_empty() {
-                    ui.text(s.no_matching_files).text_sm().muted().m(8);
-                } else {
-                    for file in matches.into_iter().take(100) {
-                        ui.key(&file.path, |ui| {
-                            let is_dirty = dirty_files.contains(&file.path);
-                            let mut item = ui
-                                .sidebar_item(&mut selected_file, Some(file.path.clone()), &file.rel_path)
-                                .icon(IconName::FileMarkdown);
-                            if is_dirty {
+        if workspace.tree.is_empty() {
+            let notice = if workspace.is_scanning() { s.workspace_searching } else { s.no_md_files };
+            ui.text(notice).text_sm().muted().m(8);
+            return;
+        }
+        if !filter.is_empty() && rows.matches.is_empty() {
+            ui.text(s.no_matching_files).text_sm().muted().m(8);
+            return;
+        }
+
+        ui.key(("files", &workspace.root, filter.is_empty()), |ui| {
+            let count = if filter.is_empty() { rows.tree.len() } else { rows.matches.len() };
+            let list = ui.list(count).row_height(25).style(Style::column().fill().px(8).py(4))
+                .row_key(|row| rows.entry(workspace, row).path)
+                .show(|ui, row| {
+                    let entry = rows.entry(workspace, row);
+                    let path = entry.path;
+                    let indent = entry.depth as f32 * 14.0;
+                    ui.row().w_fill().pl(indent).children(|ui| {
+                        if let Some(child_count) = entry.child_count {
+                            let icon = if workspace.expanded_dirs.contains(path) { IconName::FolderOpen } else { IconName::Folder };
+                            let mut dummy = false;
+                            let resp = ui.sidebar_item(&mut dummy, true, entry.label).icon(icon).badge(child_count).response();
+                            if resp.clicked() || resp.changed() {
+                                *out_toggle_dir = Some(path.clone());
+                            }
+                            attach_folder_context_menu(ui, &resp, path, locale, out_commands);
+                        } else {
+                            let mut selected = current_file == Some(path);
+                            let mut item = ui.sidebar_item(&mut selected, true, entry.label).icon(IconName::FileMarkdown);
+                            if dirty_files.contains(path) {
                                 item = item.badge("•");
                             }
                             let resp = item.response();
                             if resp.clicked() || resp.changed() {
-                                open_path = Some(file.path.clone());
+                                out_commands.push(Command::OpenFile(path.clone()));
                             }
-                            attach_file_context_menu(ui, &resp, &file.path, locale, out_commands);
-                        });
+                            attach_file_context_menu(ui, &resp, path, locale, out_commands);
+                        }
+                    });
+                });
+            if state.scroll_to_active_file && filter.is_empty() && !workspace.is_scanning() {
+                // CPUI 依据上次排版的滚动范围判断行是否可见，展开目录后等新范围生效。
+                if count != previous_count {
+                    ui.request_repaint();
+                } else {
+                    state.scroll_to_active_file = false;
+                    if let Some(path) = current_file && let Some(row) = (0..count).find(|&row| rows.entry(workspace, row).path == path) {
+                        ui.scroll_to_row(&list, row);
                     }
                 }
-            } else {
-                render_file_tree_nodes(
-                    ui,
-                    &workspace.tree,
-                    0,
-                    &workspace.expanded_dirs,
-                    dirty_files,
-                    locale,
-                    &mut state.scroll_to_active_file,
-                    &mut selected_file,
-                    &mut open_path,
-                    out_toggle_dir,
-                    out_commands,
-                );
+            } else if filter_changed {
+                ui.set_top_row(&list, 0, 0);
             }
         });
     });
-
-    if let Some(path) = open_path {
-        out_commands.push(Command::OpenFile(path));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_file_tree_nodes(
-    ui: &mut Ui<'_>,
-    nodes: &[FileTreeNode],
-    depth: usize,
-    expanded: &HashSet<PathBuf>,
-    dirty_files: &HashSet<PathBuf>,
-    locale: Locale,
-    scroll_to_active: &mut bool,
-    selected_file: &mut Option<PathBuf>,
-    open_path: &mut Option<PathBuf>,
-    toggle_dir: &mut Option<PathBuf>,
-    out_commands: &mut Vec<Command>,
-) {
-    let indent = (depth as f32) * 14.0;
-    for node in nodes {
-        match node {
-            FileTreeNode::Dir {
-                name,
-                path,
-                children,
-            } => {
-                let is_open = expanded.contains(path);
-                let icon = if is_open {
-                    IconName::FolderOpen
-                } else {
-                    IconName::Folder
-                };
-                ui.key(path, |ui| {
-                    ui.row().w_fill().pl(indent).children(|ui| {
-                        let mut dummy = false;
-                        let resp = ui
-                            .sidebar_item(&mut dummy, true, name)
-                            .icon(icon)
-                            .badge(children.len())
-                            .response();
-                        if resp.clicked() || resp.changed() {
-                            *toggle_dir = Some(path.clone());
-                        }
-                        attach_folder_context_menu(ui, &resp, path, locale, out_commands);
-                    });
-                });
-                if is_open {
-                    render_file_tree_nodes(
-                        ui,
-                        children,
-                        depth + 1,
-                        expanded,
-                        dirty_files,
-                        locale,
-                        scroll_to_active,
-                        selected_file,
-                        open_path,
-                        toggle_dir,
-                        out_commands,
-                    );
-                }
-            }
-            FileTreeNode::File { name, path } => {
-                ui.key(path, |ui| {
-                    ui.row().w_fill().pl(indent).children(|ui| {
-                        let is_dirty = dirty_files.contains(path);
-                        let is_selected = selected_file.as_ref() == Some(path);
-                        let mut item = ui
-                            .sidebar_item(selected_file, Some(path.clone()), name)
-                            .icon(IconName::FileMarkdown);
-                        if is_dirty {
-                            item = item.badge("•");
-                        }
-                        let resp = item.response();
-                        if *scroll_to_active && is_selected {
-                            *scroll_to_active = false;
-                            ui.scroll_into_view(&resp);
-                        }
-                        if resp.clicked() || resp.changed() {
-                            *open_path = Some(path.clone());
-                        }
-                        attach_file_context_menu(ui, &resp, path, locale, out_commands);
-                    });
-                });
-            }
-        }
-    }
 }
 
 fn attach_file_context_menu(
@@ -745,7 +634,6 @@ fn show_search_panel(
     locale: Locale,
     workspace: &Workspace,
     live_content_rev: u64,
-    build_live_overrides: impl FnOnce() -> HashMap<PathBuf, String>,
     out_commands: &mut Vec<Command>,
 ) {
     let s = locale.strings();
@@ -800,7 +688,13 @@ fn show_search_panel(
             }
         });
 
-    state.sync_async_search(ui, workspace, live_content_rev, build_live_overrides);
+    if state.needs_search_refresh(workspace.revision, live_content_rev) || workspace.is_scanning() {
+        ui.text(s.workspace_searching).text_sm().muted().m(10);
+        return;
+    }
+    if let Some(done) = state.search_engine.poll_results() {
+        state.search_results = done;
+    }
 
     if state.search_query.trim().is_empty() {
         ui.text(s.workspace_search_prompt).text_sm().muted().m(10);
@@ -900,5 +794,245 @@ fn show_search_panel(
         && !state.collapsed_search_files.remove(&path)
     {
         state.collapsed_search_files.insert(path);
+    }
+}
+
+#[derive(Debug, Default)]
+struct OutlineRows {
+    source: Option<Arc<[OutlineItem]>>,
+    any_collapsible: bool,
+    filter: String,
+    visible: Vec<usize>,
+    dirty: bool,
+}
+
+impl OutlineRows {
+    // 仅在大纲、折叠状态或筛选词变化时重建标题索引。
+    fn sync(&mut self, items: &[OutlineItem], filter: &str, collapsed: &HashSet<usize>) {
+        if !self.dirty && self.filter == filter {
+            return;
+        }
+        self.dirty = false;
+        filter.clone_into(&mut self.filter);
+        self.visible.clear();
+        let query: Vec<char> = filter.chars().flat_map(char::to_lowercase).collect();
+        let mut hidden_below = None;
+        for (idx, item) in items.iter().enumerate() {
+            if !filter.is_empty() {
+                if fuzzy_score_lowered(&query, &item.title).is_some() {
+                    self.visible.push(idx);
+                }
+            } else if !hidden_below.is_some_and(|level| item.level > level) {
+                self.visible.push(idx);
+                hidden_below = collapsed.contains(&item.line).then_some(item.level);
+            }
+        }
+    }
+
+    // 折叠时定位到可见父标题，筛选时只高亮实际匹配的标题。
+    fn active_row(&self, idx: usize) -> Option<usize> {
+        match self.visible.binary_search(&idx) {
+            Ok(row) => Some(row),
+            Err(row) if self.filter.is_empty() => row.checked_sub(1),
+            Err(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FileRows {
+    tree_version: Option<(u64, u64)>,
+    tree: Vec<TreeRow>,
+    filter: String,
+    filter_version: u64,
+    matches: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct TreeRow {
+    parent: Option<usize>,
+    child: usize,
+}
+
+struct FileEntry<'a> {
+    path: &'a PathBuf,
+    label: &'a str,
+    depth: usize,
+    child_count: Option<usize>,
+}
+
+impl FileRows {
+    // 分别缓存树的展开顺序和筛选结果，避免每次绘制都遍历目录或进行模糊排序。
+    fn sync(&mut self, workspace: &Workspace, filter: &str) {
+        if filter.is_empty() {
+            self.filter.clear();
+            let version = (workspace.revision, workspace.expansion_revision);
+            if self.tree_version != Some(version) {
+                self.tree.clear();
+                self.collect(&workspace.tree, None, &workspace.expanded_dirs);
+                self.tree_version = Some(version);
+            }
+        } else if self.filter_version != workspace.revision || self.filter != filter {
+            self.matches = fuzzy_filter_files(&workspace.flat_files, filter, 100);
+            self.filter_version = workspace.revision;
+            filter.clone_into(&mut self.filter);
+        }
+    }
+
+    // 只记录父行和目录内下标，不复制文件名、路径或折叠的子树。
+    fn collect(&mut self, nodes: &[FileTreeNode], parent: Option<usize>, expanded: &HashSet<PathBuf>) {
+        for (child, node) in nodes.iter().enumerate() {
+            let row = self.tree.len();
+            self.tree.push(TreeRow { parent, child });
+            if let FileTreeNode::Dir { path, children, .. } = node && expanded.contains(path) {
+                self.collect(children, Some(row), expanded);
+            }
+        }
+    }
+
+    // 沿父行下标取回原树节点和缩进深度，只访问当前行的祖先。
+    fn node<'a>(&self, root: &'a [FileTreeNode], row: usize) -> (&'a FileTreeNode, usize) {
+        let pos = &self.tree[row];
+        if let Some(parent) = pos.parent {
+            let (dir, depth) = self.node(root, parent);
+            let FileTreeNode::Dir { children, .. } = dir else {
+                unreachable!("文件树父行必须是目录");
+            };
+            (&children[pos.child], depth + 1)
+        } else {
+            (&root[pos.child], 0)
+        }
+    }
+
+    // 从当前目录快照借用可见行数据，筛选结果直接展示相对路径。
+    fn entry<'a>(&self, workspace: &'a Workspace, row: usize) -> FileEntry<'a> {
+        if !self.filter.is_empty() {
+            let file = &workspace.flat_files[self.matches[row]];
+            return FileEntry { path: &file.path, label: &file.rel_path, depth: 0, child_count: None };
+        }
+        let (node, depth) = self.node(&workspace.tree, row);
+        match node {
+            FileTreeNode::Dir { path, name, children } => FileEntry { path, label: name, depth, child_count: Some(children.len()) },
+            FileTreeNode::File { path, name } => FileEntry { path, label: name, depth, child_count: None },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::FlatFile;
+
+    // 验证嵌套目录的折叠、筛选和目录替换不会复用失效的下标。
+    #[test]
+    fn file_rows_follow_expansion_and_scan_revisions() {
+        let mut workspace = Workspace::default();
+        let path = PathBuf::from("notes/chapter/a.md");
+        workspace.flat_files = vec![FlatFile { name: "a.md".into(), rel_path: "chapter/a.md".into(), path: path.clone() }].into();
+        workspace.tree.push(FileTreeNode::Dir {
+            name: "chapter".into(),
+            path: "notes/chapter".into(),
+            children: vec![FileTreeNode::File { name: "a.md".into(), path: path.clone() }],
+        });
+        let mut rows = FileRows::default();
+        rows.sync(&workspace, "");
+        assert_eq!(rows.tree.len(), 1);
+        assert_eq!(rows.entry(&workspace, 0).child_count, Some(1));
+        workspace.expand_all();
+        rows.sync(&workspace, "");
+        assert_eq!(rows.tree.len(), 2);
+        assert_eq!(rows.entry(&workspace, 1).path, &path);
+        assert_eq!(rows.entry(&workspace, 1).depth, 1);
+        rows.sync(&workspace, "a.md");
+        assert_eq!(rows.entry(&workspace, 0).label, "chapter/a.md");
+        workspace.collapse_all();
+        rows.sync(&workspace, "");
+        assert_eq!(rows.tree.len(), 1);
+        rows.sync(&workspace, "a.md");
+        workspace.flat_files = Arc::default();
+        workspace.tree.clear();
+        workspace.revision += 1;
+        rows.sync(&workspace, "a.md");
+        assert!(rows.matches.is_empty());
+        rows.sync(&workspace, "");
+        assert!(rows.tree.is_empty());
+    }
+
+    // 验证折叠后能从视口外定位到父标题，筛选结果只高亮原目标。
+    #[test]
+    fn outline_scrolls_to_hidden_heading_parent_and_filtered_match() {
+        struct Outline {
+            state: SidebarState,
+            items: Arc<[OutlineItem]>,
+        }
+
+        impl cpui::App for Outline {
+            // 在离屏窗口内展示长大纲，当前光标位于末尾的子标题。
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                show_outline_panel(ui, &mut self.state, Locale::ZhCn, Some(&self.items), Some(100), &mut None);
+            }
+        }
+
+        let mut doc = "# A\n".repeat(99);
+        doc.push_str("# 父标题\n## 子标题");
+        let mut app = Outline { state: SidebarState::default(), items: crate::markdown::extract_outline(&doc).into() };
+        app.state.collapsed_outline_lines.insert(99);
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(240.0, 240.0, 1.0).unwrap();
+        for (filter, selected) in [("", "父标题"), ("子", "子标题"), ("", "父标题")] {
+            app.state.outline_filter = filter.into();
+            ctx.frame(&mut target, &mut app);
+            let tree = ctx.accessibility();
+            assert!(tree.nodes.iter().any(|(_, node)| node.label() == Some(selected) && node.aria_current().is_some()));
+            assert!(tree.nodes.iter().filter(|(_, node)| node.role() == cpui::accesskit::Role::Link).count() < 20);
+        }
+    }
+
+    // 目录从折叠变为展开后，即使文件位于之前的滚动范围外也能定位。
+    #[test]
+    fn locate_newly_expanded_file_outside_viewport() {
+        #[derive(Default)]
+        struct Files {
+            state: SidebarState,
+            workspace: Workspace,
+            commands: Vec<Command>,
+        }
+
+        impl cpui::App for Files {
+            // 使用内存目录验证实际文件列表的选中、滚动和点击。
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.workspace.root.is_none() {
+                    self.workspace.poll_scan(ui.waker()).unwrap();
+                    self.workspace.root = Some("notes".into());
+                }
+                show_files_panel(ui, &mut self.state, Locale::ZhCn, &self.workspace, Some(&"notes/f/99.md".into()), &HashSet::new(), &mut self.commands, &mut None);
+            }
+        }
+
+        let mut app = Files::default();
+        app.workspace.tree.push(FileTreeNode::Dir {
+            name: "f".into(),
+            path: "notes/f".into(),
+            children: (0..100).map(|i| FileTreeNode::File { name: format!("{i}.md"), path: format!("notes/f/{i}.md").into() }).collect(),
+        });
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(260.0, 240.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut app);
+        app.workspace.expand_all();
+        app.state.scroll_to_active_file = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let tree = ctx.accessibility();
+        let (_, node) = tree.nodes.iter().find(|(_, node)| node.label() == Some("99.md")).unwrap();
+        assert!(node.aria_current().is_some());
+        let rect = node.bounds().unwrap();
+        ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 / 2.0, (rect.y0 + rect.y1) as f32 / 2.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.commands, vec![Command::OpenFile("notes/f/99.md".into())]);
     }
 }

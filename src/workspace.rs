@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -39,36 +40,49 @@ pub struct FlatFile {
 pub struct Workspace {
     pub root: Option<PathBuf>,
     pub tree: Vec<FileTreeNode>,
-    pub flat_files: Vec<FlatFile>,
+    pub flat_files: Arc<[FlatFile]>,
     pub expanded_dirs: HashSet<PathBuf>,
     pub revision: u64,
+    pub expansion_revision: u64,
+    scan_generation: Arc<AtomicU64>,
+    scan_waker: Option<Waker>,
+    scan: Option<PendingScan>,
+    expand_top_level: bool,
+}
+
+#[derive(Debug)]
+struct PendingScan {
+    generation: u64,
+    result: Receiver<std::io::Result<DirectorySnapshot>>,
+}
+
+#[derive(Debug)]
+struct DirectorySnapshot {
+    tree: Vec<FileTreeNode>,
+    files: Arc<[FlatFile]>,
 }
 
 impl Workspace {
     pub fn set_root(&mut self, dir: PathBuf) {
-        let mut flat = Vec::new();
-        let tree = scan_markdown_tree(&dir, &dir, 0, 10, &mut flat);
-        // Auto-expand top-level folders so vault contents are immediately visible.
-        self.expanded_dirs.clear();
-        for node in &tree {
-            if let FileTreeNode::Dir { path, .. } = node {
-                self.expanded_dirs.insert(path.clone());
-            }
+        if self.root.as_ref() != Some(&dir) {
+            self.root = Some(dir);
+            self.tree.clear();
+            self.flat_files = Arc::default();
+            self.expanded_dirs.clear();
+            self.expand_top_level = true;
+            self.revision = self.revision.wrapping_add(1);
         }
-        self.tree = tree;
-        self.flat_files = flat;
-        self.root = Some(dir);
-        self.revision = self.revision.wrapping_add(1);
+        self.rescan();
     }
 
     pub fn rescan(&mut self) -> bool {
-        let Some(dir) = self.root.clone() else {
+        if self.root.is_none() {
             return false;
-        };
-        let mut flat = Vec::new();
-        self.tree = scan_markdown_tree(&dir, &dir, 0, 10, &mut flat);
-        self.flat_files = flat;
-        self.revision = self.revision.wrapping_add(1);
+        }
+        self.scan_generation.fetch_add(1, Ordering::Relaxed);
+        if self.scan.is_none() {
+            self.start_scan();
+        }
         true
     }
 
@@ -81,6 +95,7 @@ impl Workspace {
         if !self.expanded_dirs.remove(&dir) {
             self.expanded_dirs.insert(dir);
         }
+        self.expansion_revision = self.expansion_revision.wrapping_add(1);
     }
 
     pub fn expand_all(&mut self) {
@@ -92,11 +107,19 @@ impl Workspace {
                 }
             }
         }
+        let before = self.expanded_dirs.len();
         collect(&self.tree, &mut self.expanded_dirs);
+        if self.expanded_dirs.len() != before {
+            self.expansion_revision = self.expansion_revision.wrapping_add(1);
+        }
     }
 
     pub fn collapse_all(&mut self) {
-        self.expanded_dirs.clear();
+        self.expand_top_level = false;
+        if !self.expanded_dirs.is_empty() {
+            self.expanded_dirs.clear();
+            self.expansion_revision = self.expansion_revision.wrapping_add(1);
+        }
     }
 
     pub fn has_expanded_dirs(&self) -> bool {
@@ -111,6 +134,7 @@ impl Workspace {
         if !path.starts_with(root) {
             return;
         }
+        let before = self.expanded_dirs.len();
         let mut cur = path.parent();
         while let Some(dir) = cur {
             if dir == root {
@@ -118,6 +142,9 @@ impl Workspace {
             }
             self.expanded_dirs.insert(dir.to_path_buf());
             cur = dir.parent();
+        }
+        if self.expanded_dirs.len() != before {
+            self.expansion_revision = self.expansion_revision.wrapping_add(1);
         }
     }
 
@@ -143,7 +170,7 @@ impl Workspace {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(normalized);
-        for entry in &self.flat_files {
+        for entry in self.flat_files.iter() {
             if entry
                 .path
                 .file_stem()
@@ -154,6 +181,67 @@ impl Workspace {
             }
         }
         None
+    }
+
+    /// 判断是否正在等待首次绘制或后台扫描结果。
+    pub fn is_scanning(&self) -> bool {
+        self.scan.is_some() || (self.root.is_some() && self.scan_waker.is_none())
+    }
+
+    /// 首次绘制时才启动目录遍历。任务进行中收到的刷新合并为下一次扫描。
+    pub fn poll_scan(&mut self, waker: Waker) -> std::io::Result<bool> {
+        if self.scan_waker.is_none() {
+            self.scan_waker = Some(waker);
+            self.start_scan();
+        }
+        let Some(scan) = &self.scan else {
+            return Ok(false);
+        };
+        let result = match scan.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Disconnected) => Err(std::io::Error::other("目录扫描意外中止")),
+        };
+        let stale = scan.generation != self.scan_generation.load(Ordering::Relaxed);
+        self.scan = None;
+        if stale {
+            self.start_scan();
+            return Ok(false);
+        }
+
+        let snapshot = result?;
+        if self.expand_top_level {
+            self.expand_top_level = false;
+            for node in &snapshot.tree {
+                if let FileTreeNode::Dir { path, .. } = node {
+                    self.expanded_dirs.insert(path.clone());
+                }
+            }
+        }
+        self.tree = snapshot.tree;
+        self.flat_files = snapshot.files;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// 后台一次构建文件树和共享文件清单，空闲时不保留工作线程。
+    fn start_scan(&mut self) {
+        let (Some(root), Some(waker)) = (self.root.clone(), self.scan_waker.clone()) else {
+            return;
+        };
+        let latest = Arc::clone(&self.scan_generation);
+        let generation = latest.load(Ordering::Relaxed);
+        let (tx, result) = mpsc::channel();
+        self.scan = Some(PendingScan { generation, result });
+        std::thread::spawn(move || {
+            let mut files = Vec::new();
+            let cancelled = || latest.load(Ordering::Relaxed) != generation;
+            let snapshot = scan_markdown_tree(&root, &root, 0, 10, &mut files, &cancelled)
+                .map(|tree| DirectorySnapshot { tree, files: files.into() });
+            if tx.send(snapshot).is_ok() {
+                waker.wake();
+            }
+        });
     }
 }
 
@@ -273,47 +361,58 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn scan_markdown_tree(
+// 按目录优先顺序递归收集笔记，局部目录不可读时保留其他可读部分。
+fn scan_markdown_tree(
     root: &Path,
     dir: &Path,
     depth: usize,
     max_depth: usize,
     flat: &mut Vec<FlatFile>,
-) -> Vec<FileTreeNode> {
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return Vec::new();
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Vec<FileTreeNode>> {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) if depth > 0 => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
 
-    let mut children: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    children.sort_by(|a, b| {
-        let a_dir = a.is_dir();
-        let b_dir = b.is_dir();
-        b_dir
-            .cmp(&a_dir)
-            .then_with(|| a.file_name().cmp(&b.file_name()))
-    });
+    // 排序前过滤无关项并取一次类型。保留文件链接，不递归目录链接。
+    let mut children = Vec::new();
+    for entry in read_dir.flatten() {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if name.as_encoded_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() && (!is_markdown_file(&path) || (kind.is_symlink() && path.is_dir())) {
+            continue;
+        }
+        children.push((path, kind.is_dir()));
+    }
+    children.sort_unstable_by(|(a, a_dir), (b, b_dir)| b_dir.cmp(a_dir).then_with(|| a.file_name().cmp(&b.file_name())));
 
     let mut nodes = Vec::new();
-    for path in children {
+    for (path, is_dir) in children {
         if flat.len() >= MAX_WORKSPACE_FILES {
             break;
+        }
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
         }
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if name.starts_with('.') || name == "target" || name == "node_modules" {
-            continue;
-        }
-        if path.is_dir() {
-            // Skip symlinks to prevent directory traversal cycles.
-            if std::fs::symlink_metadata(&path)
-                .ok()
-                .is_some_and(|m| m.file_type().is_symlink())
-            {
-                continue;
-            }
+        if is_dir {
             if depth < max_depth {
-                let sub_nodes = scan_markdown_tree(root, &path, depth + 1, max_depth, flat);
+                let sub_nodes = scan_markdown_tree(root, &path, depth + 1, max_depth, flat, cancelled)?;
                 let show_empty_dir = sub_nodes.is_empty()
                     && name != "assets"
                     && is_truly_empty_dir(&path);
@@ -325,7 +424,7 @@ pub fn scan_markdown_tree(
                     });
                 }
             }
-        } else if is_markdown_file(&path) {
+        } else {
             let rel_path = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -339,60 +438,40 @@ pub fn scan_markdown_tree(
             nodes.push(FileTreeNode::File { name, path });
         }
     }
-    nodes
+    Ok(nodes)
 }
 
-pub fn fuzzy_filter_files<'a>(files: &'a [FlatFile], query: &str) -> Vec<&'a FlatFile> {
-    let q = query.trim();
+// 只对要显示的匹配项排序，分数相同时依次按相对路径和原始顺序排。
+pub fn fuzzy_filter_files(files: &[FlatFile], query: &str, limit: usize) -> Vec<usize> {
+    let q: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
     if q.is_empty() {
-        return files.iter().collect();
+        return (0..files.len().min(limit)).collect();
     }
-    let mut scored: Vec<(i32, &FlatFile)> = files
+    let mut scored: Vec<_> = files
         .iter()
-        .filter_map(|f| {
-            let s_name = fuzzy_score(q, &f.name).map(|s| s + 20);
-            let s_rel = fuzzy_score(q, &f.rel_path);
-            let best = match (s_name, s_rel) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
+        .enumerate()
+        .filter_map(|(idx, f)| {
+            let s_name = fuzzy_score_lowered(&q, &f.name).map(|s| s + 20);
+            let best = if f.name == f.rel_path {
+                s_name
+            } else {
+                s_name.max(fuzzy_score_lowered(&q, &f.rel_path))
             }?;
-            Some((best, f))
+            Some((std::cmp::Reverse(best), f.rel_path.as_str(), idx))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel_path.cmp(&b.1.rel_path)));
-    scored.into_iter().map(|(_, f)| f).collect()
+    if scored.len() > limit {
+        scored.select_nth_unstable(limit);
+        scored.truncate(limit);
+    }
+    scored.sort_unstable();
+    scored.iter().map(|&(_, _, idx)| idx).collect()
 }
 
 /// Simple, fast subsequence fuzzy scorer (favors consecutive & word-boundary matches).
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    if q_chars.is_empty() {
-        return Some(0);
-    }
-    let c_chars: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
-    let mut qi = 0usize;
-    let mut score = 0i32;
-    let mut prev_match: Option<usize> = None;
-
-    for (ci, &ch) in c_chars.iter().enumerate() {
-        if qi < q_chars.len() && ch == q_chars[qi] {
-            score += 10;
-            if prev_match == Some(ci.saturating_sub(1)) && ci > 0 {
-                score += 8;
-            }
-            if ci == 0 || matches!(c_chars[ci - 1], '/' | '_' | '-' | ' ' | '.') {
-                score += 6;
-            }
-            prev_match = Some(ci);
-            qi += 1;
-        }
-    }
-
-    if qi == q_chars.len() {
-        Some(score - (c_chars.len() as i32 / 4))
-    } else {
-        None
-    }
+    fuzzy_score_lowered(&q_chars, candidate)
 }
 
 pub fn is_markdown_file(path: &Path) -> bool {
@@ -465,10 +544,11 @@ pub fn create_note_in_dir(dir: &Path, raw_name: &str) -> Result<PathBuf, FsOpErr
         format!("{name}.md")
     };
     let target = dir.join(final_name);
-    if target.exists() {
-        return Err(FsOpError::AlreadyExists);
+    match std::fs::File::create_new(&target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(FsOpError::AlreadyExists),
+        Err(e) => return Err(FsOpError::Io(e.to_string())),
     }
-    atomic_write_file(&target, b"").map_err(|e| FsOpError::Io(e.to_string()))?;
     Ok(target)
 }
 
@@ -511,8 +591,19 @@ pub fn rename_entry(old_path: &Path, raw_new_name: &str) -> Result<PathBuf, FsOp
         .and_then(|a| a.to_str())
         .zip(new_path.file_name().and_then(|b| b.to_str()))
         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b) && a != b);
-    if new_path.exists() && !case_only_rename {
-        return Err(FsOpError::AlreadyExists);
+    if let Ok(target) = std::fs::symlink_metadata(&new_path) {
+        if !case_only_rename {
+            return Err(FsOpError::AlreadyExists);
+        }
+        // 在区分大小写的卷上，同名异大小写的目标可能是另一篇文稿。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source = std::fs::symlink_metadata(old_path).map_err(|e| FsOpError::Io(e.to_string()))?;
+            if source.dev() != target.dev() || source.ino() != target.ino() {
+                return Err(FsOpError::AlreadyExists);
+            }
+        }
     }
     std::fs::rename(old_path, &new_path).map_err(|e| FsOpError::Io(e.to_string()))?;
     Ok(new_path)
@@ -528,24 +619,44 @@ pub fn duplicate_file(path: &Path) -> Result<PathBuf, FsOpError> {
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled");
     let ext = path.extension().and_then(|e| e.to_str());
-    let mut candidate = match ext {
-        Some(e) => parent.join(format!("{stem} copy.{e}")),
-        None => parent.join(format!("{stem} copy")),
-    };
-    let mut idx = 2u32;
-    while candidate.exists() && idx < 1000 {
-        candidate = match ext {
-            Some(e) => parent.join(format!("{stem} copy {idx}.{e}")),
-            None => parent.join(format!("{stem} copy {idx}")),
+    let mut source = std::fs::File::open(path).map_err(|e| FsOpError::Io(e.to_string()))?;
+    for idx in 1..1000 {
+        let suffix = if idx == 1 { String::new() } else { format!(" {idx}") };
+        let candidate = match ext {
+            Some(e) => parent.join(format!("{stem} copy{suffix}.{e}")),
+            None => parent.join(format!("{stem} copy{suffix}")),
         };
-        idx += 1;
+        let mut dest = match std::fs::File::create_new(&candidate) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(FsOpError::Io(e.to_string())),
+        };
+        if let Err(e) = std::io::copy(&mut source, &mut dest) {
+            drop(dest);
+            let _ = std::fs::remove_file(&candidate);
+            return Err(FsOpError::Io(e.to_string()));
+        }
+        return Ok(candidate);
     }
-    let bytes = std::fs::read(path).map_err(|e| FsOpError::Io(e.to_string()))?;
-    atomic_write_file(&candidate, &bytes).map_err(|e| FsOpError::Io(e.to_string()))?;
-    Ok(candidate)
+    Err(FsOpError::AlreadyExists)
 }
 
-/// Deletes a file or directory from disk.
+/// 将工作区条目交给系统废纸篓，失败时保留原文件。
+#[cfg(target_os = "macos")]
+pub fn delete_entry(path: &Path) -> Result<(), FsOpError> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| FsOpError::InvalidChars)?;
+    // 文件系统路径以 NUL 结尾，在创建 NSURL 期间保持有效，避免非 UTF-8 文件名被替换。
+    unsafe {
+        let url = NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(std::ptr::NonNull::from(name.as_c_str()).cast(), path.is_dir(), None);
+        NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(|e| FsOpError::Io(e.localizedDescription().to_string()))
+    }
+}
+
+/// 其他平台保持原有的文件和目录删除方式。
+#[cfg(not(target_os = "macos"))]
 pub fn delete_entry(path: &Path) -> Result<(), FsOpError> {
     if path.is_dir() {
         std::fs::remove_dir_all(path).map_err(|e| FsOpError::Io(e.to_string()))
@@ -578,8 +689,8 @@ pub struct WorkspaceSearchResults {
 
 struct SearchJob {
     generation: u64,
-    files: Vec<FlatFile>,
-    live_overrides: HashMap<PathBuf, String>,
+    files: Arc<[FlatFile]>,
+    live_overrides: HashMap<PathBuf, ropey::Rope>,
     query: String,
     case_sensitive: bool,
     max_total_matches: usize,
@@ -663,8 +774,8 @@ impl WorkspaceSearchEngine {
     pub fn submit(
         &mut self,
         waker: Waker,
-        files: Vec<FlatFile>,
-        live_overrides: HashMap<PathBuf, String>,
+        files: Arc<[FlatFile]>,
+        live_overrides: HashMap<PathBuf, ropey::Rope>,
         query: String,
         case_sensitive: bool,
         max_total_matches: usize,
@@ -749,7 +860,7 @@ impl WorkspaceSearchEngine {
 #[cfg(test)]
 pub fn search_workspace_files(
     files: &[FlatFile],
-    live_overrides: &HashMap<PathBuf, String>,
+    live_overrides: &HashMap<PathBuf, ropey::Rope>,
     query: &str,
     case_sensitive: bool,
     max_total_matches: usize,
@@ -767,7 +878,7 @@ pub fn search_workspace_files(
 
 fn search_workspace_files_cancellable(
     files: &[FlatFile],
-    live_overrides: &HashMap<PathBuf, String>,
+    live_overrides: &HashMap<PathBuf, ropey::Rope>,
     query: &str,
     case_sensitive: bool,
     max_total_matches: usize,
@@ -797,9 +908,9 @@ fn search_workspace_files_cancellable(
             out.truncated = true;
             break;
         }
-        let disk_content;
-        let content: &str = if let Some(live) = live_overrides.get(&file.path) {
-            live.as_str()
+        let content;
+        if let Some(live) = live_overrides.get(&file.path) {
+            content = live.to_string();
         } else {
             if std::fs::metadata(&file.path)
                 .ok()
@@ -810,9 +921,8 @@ fn search_workspace_files_cancellable(
             let Ok(text) = std::fs::read_to_string(&file.path) else {
                 continue;
             };
-            disk_content = text;
-            disk_content.as_str()
-        };
+            content = text;
+        }
         let mut file_matches = Vec::new();
         for (line_idx, raw_line) in content.split('\n').enumerate() {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -978,6 +1088,35 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
     out
 }
 
+// 复用已转小写的查询，逐字符计分，不为每个候选路径创建字符数组。
+pub(crate) fn fuzzy_score_lowered(query: &[char], candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let mut matched = 0;
+    let mut length = 0;
+    let mut score = 0;
+    let mut consecutive = false;
+    let mut boundary = true;
+    for ch in candidate.chars().flat_map(char::to_lowercase) {
+        let hit = query.get(matched) == Some(&ch);
+        if hit {
+            score += 10;
+            if consecutive {
+                score += 8;
+            }
+            if boundary {
+                score += 6;
+            }
+            matched += 1;
+        }
+        consecutive = hit;
+        boundary = matches!(ch, '/' | '_' | '-' | ' ' | '.');
+        length += 1;
+    }
+    (matched == query.len()).then_some(score - length / 4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,6 +1204,7 @@ mod tests {
 
         let mut ws = Workspace::default();
         ws.set_root(dir.clone());
+        finish_scan(&mut ws).unwrap();
         assert_eq!(ws.flat_files.len(), 2);
         // Empty newly created folder should be visible in tree.
         assert!(ws.tree.iter().any(|n| matches!(n, FileTreeNode::Dir { name, .. } if name == "Subfolder")));
@@ -1082,7 +1222,7 @@ mod tests {
         let mut live = HashMap::new();
         live.insert(
             renamed.clone(),
-            "line0\n中文 Unsaved_Live_Token 与 ÜBER\n".to_owned(),
+            ropey::Rope::from_str("line0\n中文 Unsaved_Live_Token 与 ÜBER\n"),
         );
         // Zero-alloc ASCII case-insensitive search inside CJK text
         let live_res = search_workspace_files(&ws.flat_files, &live, "unsaved_live_token", false, 50);
@@ -1107,11 +1247,79 @@ mod tests {
         assert_eq!(create_note_in_dir(&dir, "a/b"), Err(FsOpError::InvalidChars));
         assert!(!FsOpError::AlreadyExists.localize(Locale::ZhCn).is_empty());
 
-        delete_entry(&dup).unwrap();
-        delete_entry(&sub).unwrap();
+        std::fs::remove_file(&dup).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
         assert!(!dup.exists());
         assert!(!sub.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 等待异步目录结果，确保测试有明确的超时边界。
+    fn finish_scan(ws: &mut Workspace) -> std::io::Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ws.poll_scan(Waker::new(|| {}))? {
+            assert!(std::time::Instant::now() < deadline, "目录扫描超时");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    // 多次切换根目录时忽略过期快照，并保持当前文稿的祖先目录展开。
+    #[test]
+    fn scan_accepts_only_latest_root_and_preserves_expansion() {
+        let dir = std::env::temp_dir().join(format!("vellir-scan-{}", std::process::id()));
+        let notes = dir.join("notes");
+        let deep = notes.join("a/b");
+        let path = deep.join("文档.md");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(dir.join("old.md"), "").unwrap();
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(notes.join(".hidden.md"), "").unwrap();
+        std::fs::write(notes.join("z.md"), "").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&notes, notes.join("cycle.md")).unwrap();
+            std::os::unix::fs::symlink(&path, notes.join("link.md")).unwrap();
+        }
+        let mut ws = Workspace::default();
+        assert!(!ws.poll_scan(Waker::new(|| {})).unwrap());
+        ws.set_root(dir.clone());
+        ws.set_root(notes.clone());
+        ws.reveal_path(&path);
+        let revision = ws.revision;
+        assert!(ws.is_scanning());
+        finish_scan(&mut ws).unwrap();
+        assert_eq!(ws.revision, revision + 1);
+        assert!(!ws.is_scanning());
+        assert!(ws.expanded_dirs.contains(&deep));
+        let names: Vec<_> = ws.flat_files.iter().map(|f| f.name.as_str()).collect();
+        #[cfg(unix)]
+        assert_eq!(names, ["文档.md", "link.md", "z.md"]);
+        #[cfg(not(unix))]
+        assert_eq!(names, ["文档.md", "z.md"]);
+        ws.collapse_all();
+        ws.rescan();
+        finish_scan(&mut ws).unwrap();
+        assert!(ws.expanded_dirs.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        ws.rescan();
+        assert_eq!(finish_scan(&mut ws).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(!ws.is_scanning());
+    }
+
+    // 验证模糊排序截断时的路径顺序、大小写与空查询限制。
+    #[test]
+    fn fuzzy_filter_preserves_ties_and_limits() {
+        let files = ["b/Öne.md", "a/Öne.md", "a/Öne.md", "a/NONE.md"].map(|s| FlatFile {
+            name: s.split_once('/').unwrap().1.to_owned(),
+            rel_path: s.to_owned(),
+            path: PathBuf::from(s),
+        });
+        assert_eq!(fuzzy_filter_files(&files, " ön ", 2), [1, 2]);
+        assert_eq!(fuzzy_filter_files(&files, "ÖN", 9), [1, 2, 0]);
+        assert_eq!(fuzzy_filter_files(&files, " ", 2), [0, 1]);
+        assert!(fuzzy_filter_files(&files, "n", 0).is_empty());
     }
 }
