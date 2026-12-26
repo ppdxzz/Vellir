@@ -128,35 +128,34 @@ pub(super) struct TableMetrics {
     /// Document line indices of editable rows in visual order (0 = header, 1.. = body).
     pub editable_lines: Vec<usize>,
     pub font_scale: f32,
+    natural_widths: Vec<f32>,
 }
 
 impl TableMetrics {
     pub(super) fn new(
         table_id: usize,
         origin_x: f32,
-        col_widths: Vec<f32>,
+        widths: TableWidths,
         editable_lines: Vec<usize>,
         font_scale: f32,
     ) -> Self {
+        let col_widths = widths.fitted;
         let pad_x = table_cell_pad_x(col_widths.len());
-        let mut col_xs = Vec::with_capacity(col_widths.len());
-        let mut x = origin_x;
-        for &w in &col_widths {
-            col_xs.push(x);
-            x += w;
-        }
-        Self {
+        let mut metrics = Self {
             table_id,
             origin_x,
-            total_w: x - origin_x,
+            total_w: 0.0,
+            col_xs: Vec::with_capacity(col_widths.len()),
             col_widths,
-            col_xs,
             pad_x,
             top_y: 0.0,
             bottom_y: 0.0,
             editable_lines,
             font_scale,
-        }
+            natural_widths: widths.natural,
+        };
+        metrics.update_column_positions();
+        metrics
     }
 
     pub(super) fn col_count(&self) -> usize {
@@ -193,9 +192,21 @@ impl TableMetrics {
     pub(super) fn font_for_role(&self, role: &TableRowKind) -> Font {
         table_font_for_role(role, self.font_scale)
     }
+
+    // 首次排版和列宽变化时，按相同的累加顺序更新列起点和表格总宽。
+    fn update_column_positions(&mut self) {
+        self.col_xs.clear();
+        let mut x = self.origin_x;
+        for &width in &self.col_widths {
+            self.col_xs.push(x);
+            x += width;
+        }
+        self.total_w = x - self.origin_x;
+    }
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct WrappedCellLine {
     pub text: String,
     pub width: f32,
@@ -203,6 +214,7 @@ pub(super) struct WrappedCellLine {
 
 /// Pre-parsed and pre-measured visual data for a single inactive table cell.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct CachedTableCell {
     pub spans: Vec<InlineSpan>,
     pub single_line_w: f32,
@@ -212,6 +224,7 @@ pub(super) struct CachedTableCell {
 /// Attached to `VisualRow.table_row` so hot-path `paint` performs zero heap allocations
 /// and zero redundant Markdown parsing or text width measurement.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct TableRowRenderCache {
     pub table_id: usize,
     pub editable_row_idx: usize,
@@ -290,8 +303,7 @@ fn measure_spans_with_fonts(fonts: &FontSystem, base_font: Font, spans: &[Inline
     total
 }
 
-/// Computes balanced column widths for a single table block by scanning only that table's lines.
-/// Shared by both full layout and incremental single-table layout for guaranteed equivalence.
+/// 全量布局保留每列自然宽度，供后续编辑判断是否需要重新分配列宽。
 pub(super) fn compute_single_table_widths(
     fonts: &FontSystem,
     kinds: &[LineKind],
@@ -299,7 +311,7 @@ pub(super) fn compute_single_table_widths(
     content_w: f32,
     max_table_w: f32,
     font_scale: f32,
-) -> Vec<f32> {
+) -> TableWidths {
     let col_count = table.col_count.max(1);
     let mut widths = vec![58.0 * font_scale; col_count];
     let header_font = table_font_for_role(&TableRowKind::Header, font_scale);
@@ -334,45 +346,8 @@ pub(super) fn compute_single_table_widths(
         }
     }
 
-    let min_target = content_w.max(200.0);
-    let max_target = max_table_w.max(min_target);
-    let sum: f32 = widths.iter().sum();
-    if sum <= 0.0 {
-        return widths;
-    }
-
-    if sum <= min_target {
-        let extra_per_col = (min_target - sum) / widths.len() as f32;
-        for w in &mut widths {
-            *w += extra_per_col;
-        }
-    } else if sum > max_target {
-        let floor_cap = (116.0 * font_scale).min(150.0);
-        let floor_min = 44.0 * font_scale;
-        let floors: Vec<f32> = widths.iter().map(|&w| w.clamp(floor_min, floor_cap)).collect();
-        let floor_sum: f32 = floors.iter().sum();
-        if floor_sum >= max_target {
-            let scale = max_target / sum;
-            for w in &mut widths {
-                *w = (*w * scale).max(floor_min);
-            }
-        } else {
-            let surplus_avail = max_target - floor_sum;
-            let surplus_total: f32 = widths
-                .iter()
-                .zip(&floors)
-                .map(|(&w, &f)| (w - f).max(0.0))
-                .sum();
-            if surplus_total > 0.0 {
-                for (w, &f) in widths.iter_mut().zip(&floors) {
-                    let extra = (*w - f).max(0.0) / surplus_total * surplus_avail;
-                    *w = f + extra;
-                }
-            }
-        }
-    }
-
-    widths
+    let fitted = fit_table_widths(widths.clone(), content_w, max_table_w, font_scale);
+    TableWidths { natural: widths, fitted }
 }
 
 /// Builds a single pre-cached `VisualRow` for a table header or body row.
@@ -388,67 +363,19 @@ pub(super) fn build_table_visual_row(
     body_index: usize,
     y: f32,
 ) -> VisualRow {
-    let is_header = *role == TableRowKind::Header;
     let font = metrics.font_for_role(role);
-    let fm = fonts.metrics(font);
-    let raw_h = (fm.ascent + fm.descent).max(font.size);
-    let line_h = (raw_h * 1.38).ceil();
-    let pad_x = metrics.pad_x;
-
-    let mut max_lines = 1usize;
     let mut cached_cells = Vec::with_capacity(metrics.col_count());
-
+    let mut max_lines = 1;
     for (ci, &col_w) in metrics.col_widths.iter().enumerate() {
-        let avail_w = (col_w - pad_x * 2.0).max(24.0);
         let cell_text = cells.get(ci).map(|c| c.text.as_str()).unwrap_or("");
-        let spans = parse_inline_spans(cell_text);
-        let single_line_w = measure_spans_with_fonts(fonts, font, &spans);
-
-        let wrapped_lines = if single_line_w > avail_w + 1.0 && !cell_text.is_empty() {
-            let plain: String = spans.iter().map(|s| s.text.as_str()).collect();
-            let ranges = wrap_line(fonts, font, &plain, 0, avail_w);
-            if ranges.len() > 1 {
-                max_lines = max_lines.max(ranges.len());
-                let lines = ranges
-                    .into_iter()
-                    .map(|r| {
-                        let txt = plain[r].trim().to_owned();
-                        let w = fonts.measure(font, &txt);
-                        WrappedCellLine { text: txt, width: w }
-                    })
-                    .collect();
-                Some(lines)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        cached_cells.push(CachedTableCell {
-            spans,
-            single_line_w,
-            wrapped_lines,
-        });
+        let mut cell = CachedTableCell::measure(fonts, font, cell_text);
+        cell.rewrap(fonts, font, col_w, metrics.pad_x);
+        if let Some(lines) = &cell.wrapped_lines {
+            max_lines = max_lines.max(lines.len());
+        }
+        cached_cells.push(cell);
     }
-
-    let z = metrics.font_scale;
-    let min_h = if is_header {
-        (37.0 * z).round()
-    } else {
-        (35.0 * z).round()
-    };
-    let pad_v = (16.0 * z).round();
-    let row_h = if max_lines > 1 {
-        (max_lines as f32 * line_h + pad_v).max(min_h)
-    } else {
-        min_h
-    };
-    let baseline = if max_lines > 1 {
-        (pad_v * 0.5 + (line_h - raw_h) * 0.5 + fm.ascent).round()
-    } else {
-        ((row_h - raw_h) * 0.5 + fm.ascent).round()
-    };
+    let (row_h, baseline, line_h) = table_row_geometry(fonts, font, *role == TableRowKind::Header, metrics.font_scale, max_lines);
 
     VisualRow {
         line_idx,
@@ -1191,194 +1118,127 @@ impl EditorView {
         true
     }
 
-    /// Incremental single-table layout fast path:
-    /// edits inside a table cell NEVER re-layout the whole document!
-    /// - If column widths AND row height stay unchanged: O(1) in-place update of 1 row.
-    /// - If row height changes: updates 1 row + shifts downstream `y` offsets.
-    /// - If column widths change: rebuilds ONLY this table's rows + shifts downstream `y`.
-    pub(super) fn try_incremental_table_line_layout(
-        &mut self,
-        fonts: &FontSystem,
-        edit_line: usize,
-    ) -> bool {
+    /// 只测量修改过的单元格。列宽变化时复用其余行的文本和测量值，仅更新受影响的折行。
+    pub(super) fn try_incremental_table_line_layout(&mut self, fonts: &FontSystem, edit_line: usize) -> bool {
         if self.mode != EditorMode::LivePreview {
             return false;
         }
-        let Some(LineKind::TableRow {
-            table_id,
-            role,
-            is_last_row,
-            alignments,
-            ..
-        }) = self.layout.line_kinds.get(edit_line).cloned()
-        else {
+        let Some(LineKind::TableRow { table_id, role, cells, .. }) = self.layout.line_kinds.get_mut(edit_line) else {
             return false;
         };
-        if role == TableRowKind::Separator {
+        if *role == TableRowKind::Separator {
             return false;
         }
-        let Some(table) = self.layout.tables.get(table_id).cloned() else {
+        let table_id = *table_id;
+        let Some(table) = self.layout.tables.get(table_id) else {
             return false;
         };
-
         let new_str = self.buffer.line_text(edit_line);
         if !looks_like_table_row(&new_str) {
             return false;
         }
         let mut new_cells = split_table_cells_with_ranges(&new_str);
-        if new_cells.is_empty()
-            || new_cells.len() > table.col_count
-            || (edit_line == table.header_line && new_cells.len() != table.col_count)
-        {
+        if new_cells.is_empty() || new_cells.len() > table.col_count || (edit_line == table.header_line && new_cells.len() != table.col_count) {
             return false;
         }
         pad_table_cells(&mut new_cells, table.col_count, new_str.len());
 
-        // Apply updated row text & cells first so width calculation sees the new content.
-        self.layout.line_texts[edit_line] = new_str;
-        self.layout.line_kinds[edit_line] = LineKind::TableRow {
-            table_id,
-            role: role.clone(),
-            is_last_row,
-            cells: new_cells,
-            alignments,
-        };
-
-        let max_table_w = (self.layout.viewport_w - 56.0).max(self.layout.content_w);
-        let new_widths = compute_single_table_widths(
-            fonts,
-            &self.layout.line_kinds,
-            &table,
-            self.layout.content_w,
-            max_table_w,
-            self.font_scale,
-        );
-
-        let Some(old_metrics) = self.layout.table_metrics.get(table_id).cloned() else {
+        let Some(&row_idx) = self.layout.line_first_row.get(edit_line) else {
             return false;
         };
-        let widths_same = old_metrics.col_widths.len() == new_widths.len()
-            && old_metrics
-                .col_widths
-                .iter()
-                .zip(&new_widths)
-                .all(|(a, b)| (a - b).abs() < 0.05);
-
-        if widths_same {
-            // O(1) fast path: rebuild ONLY the edited row!
-            let Some(&row_idx) = self.layout.line_first_row.get(edit_line) else {
-                return false;
-            };
-            let old_row = &self.layout.rows[row_idx];
-            let Some(old_cache) = old_row.table_row.as_deref() else {
-                return false;
-            };
-            let old_y = old_row.y;
-            let old_h = old_row.height;
-            let editable_row_idx = old_cache.editable_row_idx;
-            let body_index = old_cache.body_index;
-
-            let LineKind::TableRow { cells, .. } = &self.layout.line_kinds[edit_line] else {
-                return false;
-            };
-            let updated_row = build_table_visual_row(
-                fonts,
-                edit_line,
-                &self.layout.line_texts[edit_line],
-                &role,
-                cells,
-                &old_metrics,
-                editable_row_idx,
-                body_index,
-                old_y,
-            );
-            let dy = updated_row.height - old_h;
-            self.layout.rows[row_idx] = updated_row;
-
-            if dy.abs() > 0.0001 {
-                for row in &mut self.layout.rows[row_idx + 1..] {
-                    row.y += dy;
-                }
-                self.layout.table_metrics[table_id].bottom_y += dy;
-                for m in &mut self.layout.table_metrics[table_id + 1..] {
-                    m.top_y += dy;
-                    m.bottom_y += dy;
-                }
-                self.layout.total_height += dy;
+        let Some(metrics) = self.layout.table_metrics.get_mut(table_id) else {
+            return false;
+        };
+        let font = metrics.font_for_role(role);
+        let mut widths_changed = false;
+        for (col, (old, new)) in cells.iter().zip(&new_cells).enumerate() {
+            if old.text == new.text {
+                continue;
             }
+            let Some(cache) = &mut self.layout.rows[row_idx].table_row else {
+                return false;
+            };
+            let old_w = cache.cells[col].single_line_w + metrics.pad_x * 2.0 + 4.0;
+            cache.cells[col] = CachedTableCell::measure(fonts, font, &new.text);
+            let new_w = cache.cells[col].single_line_w + metrics.pad_x * 2.0 + 4.0;
+            let widest = &mut metrics.natural_widths[col];
+            if new_w > *widest {
+                *widest = new_w;
+                widths_changed = true;
+            } else if old_w == *widest && new_w < old_w && old_w > 58.0 * self.font_scale {
+                // 原最宽格缩短时只扫描本列缓存，保留其他同宽单元格的影响。
+                let mut next = 58.0 * self.font_scale;
+                for &line in &metrics.editable_lines {
+                    let row = &self.layout.rows[self.layout.line_first_row[line]];
+                    let Some(cached) = &row.table_row else {
+                        return false;
+                    };
+                    next = next.max(cached.cells[col].single_line_w + metrics.pad_x * 2.0 + 4.0);
+                    if next == *widest {
+                        break;
+                    }
+                }
+                widths_changed |= next != *widest;
+                *widest = next;
+            }
+        }
+
+        let mut old_widths = None;
+        if widths_changed {
+            let max_table_w = (self.layout.viewport_w - 56.0).max(self.layout.content_w);
+            let fitted = fit_table_widths(metrics.natural_widths.clone(), self.layout.content_w, max_table_w, self.font_scale);
+            if fitted != metrics.col_widths {
+                old_widths = Some(std::mem::replace(&mut metrics.col_widths, fitted));
+                metrics.origin_x = table_origin_x_for(metrics.col_widths.iter().sum(), self.layout.content_x, self.layout.content_w, self.layout.viewport_w);
+                metrics.update_column_positions();
+            }
+        }
+
+        let (first, last) = if old_widths.is_some() {
+            (self.layout.line_first_row[table.header_line], self.layout.line_first_row[table.last_line])
         } else {
-            // Single-table relayout: rebuild ONLY rows of `table_id`!
-            let new_total_w: f32 = new_widths.iter().sum();
-            let new_origin_x = table_origin_x_for(
-                new_total_w,
-                self.layout.content_x,
-                self.layout.content_w,
-                self.layout.viewport_w,
-            );
-            let mut new_metrics = TableMetrics::new(
-                table_id,
-                new_origin_x,
-                new_widths,
-                old_metrics.editable_lines.clone(),
-                self.font_scale,
-            );
-            new_metrics.top_y = old_metrics.top_y;
-
-            let mut y = old_metrics.top_y;
-            let mut editable_idx = 0usize;
-            let mut body_idx = 0usize;
-            let mut last_row_idx = 0usize;
-
-            for line_i in table.header_line..=table.last_line {
-                let Some(&ridx) = self.layout.line_first_row.get(line_i) else {
-                    return false;
-                };
-                last_row_idx = ridx;
-                let LineKind::TableRow { role, cells, .. } = &self.layout.line_kinds[line_i] else {
-                    return false;
-                };
-                if *role == TableRowKind::Separator {
-                    self.layout.rows[ridx].y = y;
-                    self.layout.rows[ridx].text_x = new_metrics.origin_x;
-                    continue;
+            (row_idx, row_idx)
+        };
+        self.layout.rows[row_idx].byte_range = 0..new_str.len();
+        let mut dy = 0.0;
+        for row in &mut self.layout.rows[first..=last] {
+            row.y += dy;
+            row.text_x = metrics.origin_x;
+            let Some(cache) = &mut row.table_row else {
+                // 分隔行只需更新位置，高度始终为零。
+                continue;
+            };
+            let mut max_lines = 1;
+            let mut reflow = false;
+            for (col, cell) in cache.cells.iter_mut().enumerate() {
+                let width = metrics.col_widths[col];
+                let edited = row.line_idx == edit_line && cells[col].text != new_cells[col].text;
+                let resized = old_widths.as_ref().is_some_and(|old| old[col] != width);
+                if edited || resized {
+                    reflow |= cell.rewrap(fonts, row.font, width, metrics.pad_x) || edited;
                 }
-                let b_idx = if *role == TableRowKind::Header {
-                    0
-                } else {
-                    let cur = body_idx;
-                    body_idx += 1;
-                    cur
-                };
-                let rebuilt = build_table_visual_row(
-                    fonts,
-                    line_i,
-                    &self.layout.line_texts[line_i],
-                    role,
-                    cells,
-                    &new_metrics,
-                    editable_idx,
-                    b_idx,
-                    y,
-                );
-                y += rebuilt.height;
-                self.layout.rows[ridx] = rebuilt;
-                editable_idx += 1;
+                if let Some(lines) = &cell.wrapped_lines {
+                    max_lines = max_lines.max(lines.len());
+                }
             }
-
-            new_metrics.bottom_y = y;
-            let dy = new_metrics.bottom_y - old_metrics.bottom_y;
-            self.layout.table_metrics[table_id] = new_metrics;
-
-            if dy.abs() > 0.0001 {
-                for row in &mut self.layout.rows[last_row_idx + 1..] {
-                    row.y += dy;
-                }
-                for m in &mut self.layout.table_metrics[table_id + 1..] {
-                    m.top_y += dy;
-                    m.bottom_y += dy;
-                }
-                self.layout.total_height += dy;
+            if reflow {
+                let old_height = row.height;
+                (row.height, row.baseline, cache.line_h) = table_row_geometry(fonts, row.font, row.line_idx == table.header_line, self.font_scale, max_lines);
+                dy += row.height - old_height;
             }
+        }
+        *cells = new_cells;
+        self.layout.line_texts[edit_line] = new_str;
+        if dy.abs() > 0.0001 {
+            for row in &mut self.layout.rows[last + 1..] {
+                row.y += dy;
+            }
+            metrics.bottom_y += dy;
+            for m in &mut self.layout.table_metrics[table_id + 1..] {
+                m.top_y += dy;
+                m.bottom_y += dy;
+            }
+            self.layout.total_height += dy;
         }
 
         self.layout.doc_version = self.buffer.version();
@@ -2268,6 +2128,109 @@ fn cell_corner_radii(
     ]
 }
 
+pub(super) struct TableWidths {
+    natural: Vec<f32>,
+    pub(super) fitted: Vec<f32>,
+}
+
+impl CachedTableCell {
+    // 保存单元格的行内格式和单行宽度，调整列宽时无需重新解析。
+    fn measure(fonts: &FontSystem, font: Font, text: &str) -> Self {
+        let spans = parse_inline_spans(text);
+        let single_line_w = measure_spans_with_fonts(fonts, font, &spans);
+        Self { spans, single_line_w, wrapped_lines: None }
+    }
+
+    // 更新折行缓存，返回列宽变化是否可能影响行高。
+    fn rewrap(&mut self, fonts: &FontSystem, font: Font, width: f32, pad_x: f32) -> bool {
+        let avail_w = (width - pad_x * 2.0).max(24.0);
+        if self.single_line_w <= avail_w + 1.0 {
+            return self.wrapped_lines.take().is_some();
+        }
+        let plain: String = self.spans.iter().map(|s| s.text.as_str()).collect();
+        let ranges = wrap_line(fonts, font, &plain, 0, avail_w);
+        if ranges.len() > 1 {
+            let lines = ranges.into_iter().map(|range| {
+                let text = plain[range].trim().to_owned();
+                let width = fonts.measure(font, &text);
+                WrappedCellLine { text, width }
+            }).collect();
+            self.wrapped_lines = Some(lines);
+        } else {
+            self.wrapped_lines = None;
+        }
+        true
+    }
+}
+
+// 根据可用宽度平衡各列，保证完整排版与局部更新分配相同。
+fn fit_table_widths(mut widths: Vec<f32>, content_w: f32, max_table_w: f32, font_scale: f32) -> Vec<f32> {
+    let min_target = content_w.max(200.0);
+    let max_target = max_table_w.max(min_target);
+    let sum: f32 = widths.iter().sum();
+    if sum <= 0.0 {
+        return widths;
+    }
+
+    if sum <= min_target {
+        let extra_per_col = (min_target - sum) / widths.len() as f32;
+        for w in &mut widths {
+            *w += extra_per_col;
+        }
+    } else if sum > max_target {
+        let floor_cap = (116.0 * font_scale).min(150.0);
+        let floor_min = 44.0 * font_scale;
+        let floors: Vec<f32> = widths.iter().map(|&w| w.clamp(floor_min, floor_cap)).collect();
+        let floor_sum: f32 = floors.iter().sum();
+        if floor_sum >= max_target {
+            let scale = max_target / sum;
+            for w in &mut widths {
+                *w = (*w * scale).max(floor_min);
+            }
+        } else {
+            let surplus_avail = max_target - floor_sum;
+            let surplus_total: f32 = widths
+                .iter()
+                .zip(&floors)
+                .map(|(&w, &f)| (w - f).max(0.0))
+                .sum();
+            if surplus_total > 0.0 {
+                for (w, &f) in widths.iter_mut().zip(&floors) {
+                    let extra = (*w - f).max(0.0) / surplus_total * surplus_avail;
+                    *w = f + extra;
+                }
+            }
+        }
+    }
+
+    widths
+}
+
+// 根据折行数量计算表格行高、基线位置和行距。
+fn table_row_geometry(fonts: &FontSystem, font: Font, is_header: bool, z: f32, max_lines: usize) -> (f32, f32, f32) {
+    let fm = fonts.metrics(font);
+    let raw_h = (fm.ascent + fm.descent).max(font.size);
+    let line_h = (raw_h * 1.38).ceil();
+    let min_h = if is_header {
+        (37.0 * z).round()
+    } else {
+        (35.0 * z).round()
+    };
+    let pad_v = (16.0 * z).round();
+    let row_h = if max_lines > 1 {
+        (max_lines as f32 * line_h + pad_v).max(min_h)
+    } else {
+        min_h
+    };
+    let baseline = if max_lines > 1 {
+        (pad_v * 0.5 + (line_h - raw_h) * 0.5 + fm.ascent).round()
+    } else {
+        ((row_h - raw_h) * 0.5 + fm.ascent).round()
+    };
+
+    (row_h, baseline, line_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2555,5 +2518,52 @@ mod tests {
         assert_eq!(app.editor.buffer.caret(), caret);
         assert!(!app.editor.buffer.is_dirty());
         assert!(!app.editor.buffer.undo());
+    }
+
+    // 交替缩短并列最宽格、扩大表头和正文，验证宽度、折行和下游位置与完整排版一致。
+    #[test]
+    fn cached_table_widths_match_fresh_layout_when_maxima_change() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let doc = "| 标题 | 说明 |\n| --- | --- |\n| 同样长的名称 | **格式** |\n| 同样长的名称 | 乙 |\n\n| 空表 | 列名 |\n| --- | --- |\n\n正文";
+        let mut ed = EditorView::new(doc, Locale::ZhCn);
+        ed.ensure_layout(&fonts, 2.0);
+        let stable_row = ed.layout.line_first_row[2];
+        let spans = ed.layout.rows[stable_row].table_row.as_ref().unwrap().cells[1].spans.as_ptr();
+        let long = "跨行的中文和 `code` ".repeat(18);
+        for (line, col, text) in [
+            (2, 0, "短"),
+            (3, 0, "短"),
+            (0, 1, long.as_str()),
+            (2, 0, long.as_str()),
+            (0, 1, "说明"),
+            (2, 0, "短"),
+            (5, 0, long.as_str()),
+            (5, 0, "空表"),
+        ] {
+            let start = ed.buffer.line_content_byte_range(line).start;
+            let cells = split_table_cells_with_ranges(&ed.buffer.line_text(line));
+            let range = &cells[col].content_range;
+            ed.buffer.set_selection(start + range.start, start + range.end);
+            ed.buffer.insert_text(text);
+            assert!(ed.try_incremental_table_line_layout(&fonts, line));
+            assert_eq!(ed.layout.rows[stable_row].table_row.as_ref().unwrap().cells[1].spans.as_ptr(), spans);
+
+            let mut fresh = EditorView::new(&ed.buffer.text(), Locale::ZhCn);
+            fresh.ensure_layout(&fonts, 2.0);
+            assert_eq!(ed.layout.line_kinds, fresh.layout.line_kinds);
+            assert_eq!(ed.layout.total_height, fresh.layout.total_height);
+            assert_eq!(ed.layout.line_first_row, fresh.layout.line_first_row);
+            for (a, b) in ed.layout.table_metrics.iter().zip(&fresh.layout.table_metrics) {
+                assert_eq!(a.natural_widths, b.natural_widths);
+                assert_eq!(a.col_widths, b.col_widths);
+                assert_eq!(a.col_xs, b.col_xs);
+                assert_eq!((a.top_y, a.bottom_y), (b.top_y, b.bottom_y));
+            }
+            for (a, b) in ed.layout.rows.iter().zip(&fresh.layout.rows) {
+                assert_eq!(a.table_row, b.table_row);
+                assert_eq!(a.byte_range, b.byte_range);
+                assert_eq!((a.text_x, a.y, a.height, a.baseline), (b.text_x, b.y, b.height, b.baseline));
+            }
+        }
     }
 }

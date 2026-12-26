@@ -18,6 +18,7 @@ struct Snapshot {
     caret: usize,
     anchor: usize,
     content_id: u64,
+    word_count: Option<usize>,
 }
 
 /// Lossless UTF-8 document buffer backed by `ropey::Rope`.
@@ -39,7 +40,8 @@ pub struct DocumentBuffer {
     /// Tracks consecutive edits confined to a single line (no `\n` added/removed) as
     /// `(since_version, line_idx)` so layout & outline can update in O(1) while typing.
     single_line_streak: Option<(u64, usize)>,
-    cached_word_count: Cell<(u64, usize)>,
+    cached_word_count: Cell<Option<usize>>,
+    last_line_edit: Option<(usize, usize, usize)>,
 }
 
 impl DocumentBuffer {
@@ -60,7 +62,8 @@ impl DocumentBuffer {
             saved_content_id: content_id,
             version: 1,
             single_line_streak: None,
-            cached_word_count: Cell::new((0, 0)),
+            cached_word_count: Cell::new(None),
+            last_line_edit: None,
         }
     }
 
@@ -169,30 +172,13 @@ impl DocumentBuffer {
         (line + 1, caret_char - line_start_char + 1)
     }
 
-    /// CJK-aware word/character count (cached per document version for O(1) status-bar frames).
+    /// 首次统计整篇文档，普通编辑只更新受影响的词首。
     pub fn word_count(&self) -> usize {
-        let (cached_ver, cached_val) = self.cached_word_count.get();
-        if cached_ver == self.version {
-            return cached_val;
+        if let Some(count) = self.cached_word_count.get() {
+            return count;
         }
-        let mut count = 0usize;
-        let mut in_latin_word = false;
-        for ch in self.rope.chars() {
-            if is_cjk(ch) {
-                if in_latin_word {
-                    in_latin_word = false;
-                }
-                count += 1;
-            } else if ch.is_alphanumeric() {
-                if !in_latin_word {
-                    count += 1;
-                    in_latin_word = true;
-                }
-            } else {
-                in_latin_word = false;
-            }
-        }
-        self.cached_word_count.set((self.version, count));
+        let count = Self::count_word_starts(&self.rope, 0..self.rope.len_chars());
+        self.cached_word_count.set(Some(count));
         count
     }
 
@@ -278,8 +264,6 @@ impl DocumentBuffer {
         let range = self.selection_range();
         let start_char = self.rope.byte_to_char(range.start);
         let end_char = self.rope.byte_to_char(range.end);
-        let start_line = self.rope.char_to_line(start_char);
-        let end_line = self.rope.char_to_line(end_char);
         if start_char != end_char {
             self.rope.remove(start_char..end_char);
         }
@@ -287,11 +271,7 @@ impl DocumentBuffer {
         let new_caret = range.start + text.len();
         self.caret = new_caret;
         self.anchor = new_caret;
-        if start_line == end_line && !text.contains('\n') {
-            self.mark_edited_single_line(start_line);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(start_char..end_char, true);
     }
 
     /// Inserts a newline with light Markdown list continuation (`- `, `* `, `- [ ] `, `1. `, `> `).
@@ -318,7 +298,7 @@ impl DocumentBuffer {
                     self.rope.remove(start_char..end_char);
                     self.caret = range.start;
                     self.anchor = range.start;
-                    self.mark_edited_single_line(line_idx);
+                    self.mark_edited_range(start_char..end_char, true);
                 }
             }
         } else {
@@ -337,17 +317,11 @@ impl DocumentBuffer {
         self.push_undo();
         let end_char = self.rope.byte_to_char(self.caret);
         let start_char = end_char - 1;
-        let removed_nl = self.rope.char(start_char) == '\n';
-        let line_idx = self.rope.char_to_line(start_char);
         let new_caret = self.rope.char_to_byte(start_char);
         self.rope.remove(start_char..end_char);
         self.caret = new_caret;
         self.anchor = new_caret;
-        if !removed_nl {
-            self.mark_edited_single_line(line_idx);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(start_char..end_char, true);
     }
 
     pub fn delete_forward(&mut self) {
@@ -361,14 +335,8 @@ impl DocumentBuffer {
         self.push_undo();
         let start_char = self.rope.byte_to_char(self.caret);
         let end_char = start_char + 1;
-        let removed_nl = self.rope.char(start_char) == '\n';
-        let line_idx = self.rope.char_to_line(start_char);
         self.rope.remove(start_char..end_char);
-        if !removed_nl {
-            self.mark_edited_single_line(line_idx);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(start_char..end_char, true);
     }
 
     pub fn delete_selection(&mut self) -> String {
@@ -380,16 +348,10 @@ impl DocumentBuffer {
         self.push_undo();
         let start_char = self.rope.byte_to_char(range.start);
         let end_char = self.rope.byte_to_char(range.end);
-        let start_line = self.rope.char_to_line(start_char);
-        let end_line = self.rope.char_to_line(end_char);
         self.rope.remove(start_char..end_char);
         self.caret = range.start;
         self.anchor = range.start;
-        if start_line == end_line {
-            self.mark_edited_single_line(start_line);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(start_char..end_char, true);
         removed
     }
 
@@ -528,9 +490,9 @@ impl DocumentBuffer {
         if query.is_empty() {
             return Vec::new();
         }
-        let text = self.rope.to_string();
         let mut matches = Vec::new();
         if case_sensitive {
+            let text = self.rope.to_string();
             let mut offset = 0usize;
             while let Some(pos) = text[offset..].find(query) {
                 let start = offset + pos;
@@ -541,44 +503,55 @@ impl DocumentBuffer {
             return matches;
         }
 
-        // Case-insensitive search preserving exact byte offsets in `text`.
+        // KMP 前缀表仅随查询长度增长，直接遍历 Rope，保留跨块和跨行匹配。
         let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        if needle.is_empty() {
-            return matches;
+        let mut prefix = vec![0; needle.len()];
+        for i in 1..needle.len() {
+            let mut len = prefix[i - 1];
+            while len > 0 && needle[i] != needle[len] {
+                len = prefix[len - 1];
+            }
+            prefix[i] = len + usize::from(needle[i] == needle[len]);
         }
-        let chars_with_idx: Vec<(usize, char)> = text.char_indices().collect();
-        let mut i = 0usize;
-        while i < chars_with_idx.len() {
-            let mut ci = i;
-            let mut ni = 0usize;
-            while ci < chars_with_idx.len() && ni < needle.len() {
-                let mut next_ni = ni;
-                let mut matched_char = true;
-                for lc in chars_with_idx[ci].1.to_lowercase() {
-                    if next_ni >= needle.len() || lc != needle[next_ni] {
-                        matched_char = false;
-                        break;
+
+        // 只记录最近一个查询长度的原文字节位置，大小写展开的中间位置不能作为匹配边界。
+        let mut starts = vec![None; needle.len()];
+        let mut slot = 0;
+        let mut matched = 0;
+        let mut byte = 0;
+        for chunk in self.rope.chunks() {
+            for (offset, ch) in chunk.char_indices() {
+                // ASCII 和中日韩字符无需展开即可排除不匹配的首字符。
+                if matched == 0 && (ch.is_ascii() || is_cjk(ch)) && ch.to_ascii_lowercase() != needle[0] {
+                    continue;
+                }
+                let start = byte + offset;
+                let end = start + ch.len_utf8();
+                let lowered = ch.to_lowercase();
+                let parts = lowered.len();
+                for (part, lc) in lowered.enumerate() {
+                    starts[slot] = (part == 0).then_some(start);
+                    slot += 1;
+                    if slot == needle.len() {
+                        slot = 0;
                     }
-                    next_ni += 1;
+                    while matched > 0 && lc != needle[matched] {
+                        matched = prefix[matched - 1];
+                    }
+                    if lc == needle[matched] {
+                        matched += 1;
+                    }
+                    if matched == needle.len() {
+                        if part + 1 == parts && let Some(start) = starts[slot] {
+                            matches.push(start..end);
+                            matched = 0;
+                        } else {
+                            matched = prefix[matched - 1];
+                        }
+                    }
                 }
-                if !matched_char {
-                    break;
-                }
-                ni = next_ni;
-                ci += 1;
             }
-            if ni == needle.len() && ci > i {
-                let start = chars_with_idx[i].0;
-                let end = if ci < chars_with_idx.len() {
-                    chars_with_idx[ci].0
-                } else {
-                    text.len()
-                };
-                matches.push(start..end);
-                i = ci;
-            } else {
-                i += 1;
-            }
+            byte += chunk.len();
         }
         matches
     }
@@ -594,8 +567,6 @@ impl DocumentBuffer {
         self.push_undo();
         let s_char = self.rope.byte_to_char(start);
         let e_char = self.rope.byte_to_char(end);
-        let start_line = self.rope.char_to_line(s_char);
-        let end_line = self.rope.char_to_line(e_char);
         if s_char != e_char {
             self.rope.remove(s_char..e_char);
         }
@@ -603,11 +574,7 @@ impl DocumentBuffer {
         let new_pos = start + norm.len();
         self.anchor = new_pos;
         self.caret = new_pos;
-        if start_line == end_line && !norm.contains('\n') {
-            self.mark_edited_single_line(start_line);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(s_char..e_char, false);
     }
 
     /// Replaces every occurrence of `query` with `replacement` in a single atomic undo step.
@@ -644,9 +611,6 @@ impl DocumentBuffer {
         let range = self.selection_range();
         let s_char = self.rope.byte_to_char(range.start);
         let e_char = self.rope.byte_to_char(range.end);
-        let start_line = self.rope.char_to_line(s_char);
-        let end_line = self.rope.char_to_line(e_char);
-        let single_line = start_line == end_line && !marker.contains('\n');
 
         // UTF-8 safe prefix/suffix check directly on Rope slices (zero full-doc String clone!).
         let has_before = s_char >= mchars && self.rope.slice(s_char - mchars..s_char) == marker;
@@ -660,11 +624,7 @@ impl DocumentBuffer {
             self.rope.insert(s_char - mchars, &inner);
             self.anchor = outer_start;
             self.caret = outer_start + inner.len();
-            if single_line {
-                self.mark_edited_single_line(start_line);
-            } else {
-                self.mark_edited();
-            }
+            self.mark_edited_range(s_char - mchars..e_char + mchars, false);
             return;
         }
 
@@ -683,11 +643,7 @@ impl DocumentBuffer {
             self.anchor = range.start + mlen;
             self.caret = range.start + mlen + inner.len();
         }
-        if single_line {
-            self.mark_edited_single_line(start_line);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(s_char..e_char, false);
     }
 
     /// Wraps the current selection in `[selection](url)` (selecting `url`), or inserts `[](url)`
@@ -698,8 +654,6 @@ impl DocumentBuffer {
         self.push_undo();
         let s_char = self.rope.byte_to_char(range.start);
         let e_char = self.rope.byte_to_char(range.end);
-        let start_line = self.rope.char_to_line(s_char);
-        let end_line = self.rope.char_to_line(e_char);
         if s_char != e_char {
             self.rope.remove(s_char..e_char);
         }
@@ -715,11 +669,7 @@ impl DocumentBuffer {
             self.anchor = url_start;
             self.caret = url_end;
         }
-        if start_line == end_line {
-            self.mark_edited_single_line(start_line);
-        } else {
-            self.mark_edited();
-        }
+        self.mark_edited_range(s_char..e_char, false);
     }
 
     /// Sets the Markdown heading level (`1..=6`) on the caret's current line, or removes any
@@ -761,7 +711,7 @@ impl DocumentBuffer {
         let new_caret = line_range.start + new_prefix.len() + body_col.min(body.len());
         self.caret = new_caret;
         self.anchor = new_caret;
-        self.mark_edited_single_line(line_idx);
+        self.mark_edited_range(s_char..e_char, false);
     }
 
     /// Inserts an empty GFM table row directly below `after_line` and moves the caret into its
@@ -1121,6 +1071,7 @@ impl DocumentBuffer {
             caret: self.caret,
             anchor: self.anchor,
             content_id: self.content_id,
+            word_count: self.cached_word_count.get(),
         }
     }
 
@@ -1137,22 +1088,14 @@ impl DocumentBuffer {
         self.caret = self.clamp_to_char_boundary(snap.caret);
         self.anchor = self.clamp_to_char_boundary(snap.anchor);
         self.content_id = snap.content_id;
+        self.cached_word_count.set(snap.word_count);
         self.single_line_streak = None;
         self.bump_version();
     }
 
     fn mark_edited(&mut self) {
+        self.cached_word_count.set(None);
         self.single_line_streak = None;
-        self.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
-        self.bump_version();
-    }
-
-    fn mark_edited_single_line(&mut self, line_idx: usize) {
-        let prev_ver = self.version;
-        self.single_line_streak = match self.single_line_streak {
-            Some((since, prev_line)) if prev_line == line_idx => Some((since, line_idx)),
-            _ => Some((prev_ver, line_idx)),
-        };
         self.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
         self.bump_version();
     }
@@ -1174,12 +1117,67 @@ impl DocumentBuffer {
     }
 
     fn bump_version(&mut self) {
+        self.last_line_edit = None;
         self.version = self.version.wrapping_add(1);
     }
 
-    /// 共享文本节点，供工作区搜索在后台读取本次编辑快照。
-    pub fn search_snapshot(&self) -> Rope {
+    /// 共享文本节点，供后台搜索和导出读取当前版本的内容。
+    pub fn text_snapshot(&self) -> Rope {
         self.rope.clone()
+    }
+
+    /// 仅对紧邻上一版的普通跨行编辑返回首行、旧行数和新行数，均包含首尾边界行。
+    pub fn line_edit_since(&self, cached_version: u64) -> Option<(usize, usize, usize)> {
+        if cached_version.wrapping_add(1) == self.version {
+            self.last_line_edit
+        } else {
+            None
+        }
+    }
+
+    /// 统计改动区间及其后一个字符的词首，确保插入或删除分隔符时正确拆分或合并单词。
+    fn count_word_starts(rope: &Rope, range: Range<usize>) -> usize {
+        let mut chars = rope.chars_at(range.start.saturating_sub(1));
+        let mut in_word = range.start > 0 && chars.next().is_some_and(|ch| !is_cjk(ch) && ch.is_alphanumeric());
+        let mut count = 0;
+        for ch in chars.take(range.len() + 1) {
+            let cjk = is_cjk(ch);
+            let word = !cjk && ch.is_alphanumeric();
+            if cjk || (word && !in_word) {
+                count += 1;
+            }
+            in_word = word;
+        }
+        count
+    }
+
+    /// 用撤销快照中的旧字符区间计算字数差和行范围，结构化命令不触发跨行增量排版。
+    fn mark_edited_range(&mut self, old_range: Range<usize>, allow_multiline: bool) {
+        let previous = self.undo_stack.last().expect("编辑前已保存撤销快照");
+        let old = &previous.rope;
+        let first = old.char_to_line(old_range.start);
+        let old_lines = old.char_to_line(old_range.end) - first + 1;
+        let new_lines = self.rope.len_lines() - (old.len_lines() - old_lines);
+        let word_count = previous.word_count.map(|total| {
+            let end = self.rope.len_chars() - (old.len_chars() - old_range.end);
+            let added = Self::count_word_starts(&self.rope, old_range.start..end);
+            total - Self::count_word_starts(old, old_range) + added
+        });
+        self.cached_word_count.set(word_count);
+        let prev_ver = self.version;
+        self.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
+        self.bump_version();
+        if old_lines == 1 && new_lines == 1 {
+            self.single_line_streak = match self.single_line_streak {
+                Some((since, prev_line)) if prev_line == first => Some((since, first)),
+                _ => Some((prev_ver, first)),
+            };
+        } else {
+            self.single_line_streak = None;
+            if allow_multiline {
+                self.last_line_edit = Some((first, old_lines, new_lines));
+            }
+        }
     }
 }
 
@@ -1580,5 +1578,131 @@ mod tests {
         assert_eq!(buf.line_text(5), "正文");
         assert!(buf.undo());
         assert_eq!(buf.text(), initial);
+    }
+
+    /// 对照整篇统计，检查词内拆合、中日韩文字、空行、格式命令和撤销重做的缓存。
+    #[test]
+    fn incremental_word_count_survives_edits_and_history() {
+        let mut buf = DocumentBuffer::new("AlphaBeta中文 123\nかな\n");
+        assert_eq!(buf.word_count(), 6);
+        let check = |buf: &DocumentBuffer| {
+            let expected = DocumentBuffer::new(&buf.text()).word_count();
+            assert_eq!(buf.cached_word_count.get(), Some(expected));
+        };
+        buf.set_caret(5, false);
+        buf.insert_newline_smart();
+        check(&buf);
+        buf.backspace();
+        check(&buf);
+        buf.insert_text(" 中文🙂\r\n\n");
+        check(&buf);
+        buf.set_selection(buf.line_content_byte_range(3).start, 3);
+        buf.delete_selection();
+        check(&buf);
+        buf.set_selection(1, 2);
+        buf.toggle_inline_wrap("**");
+        check(&buf);
+        buf.toggle_inline_wrap("**");
+        check(&buf);
+        buf.insert_link();
+        check(&buf);
+        buf.set_heading_level(2);
+        check(&buf);
+        buf.replace_range(0..buf.len_bytes(), "one\ntwo");
+        check(&buf);
+        buf.set_caret(3, false);
+        buf.delete_forward();
+        assert_eq!(buf.cached_word_count.get(), Some(1));
+        assert!(buf.undo());
+        assert_eq!(buf.cached_word_count.get(), Some(2));
+        assert!(buf.redo());
+        assert_eq!(buf.cached_word_count.get(), Some(1));
+        buf.select_all();
+        buf.delete_selection();
+        assert_eq!(buf.cached_word_count.get(), Some(0));
+        buf.insert_text("中文");
+        assert_eq!(buf.cached_word_count.get(), Some(2));
+        buf.replace_all("中文", "text", true);
+        assert_eq!(buf.word_count(), 1);
+    }
+
+    /// 跨行差量包含编辑两端的逻辑行，单行、非相邻版本和结构化编辑不应复用。
+    #[test]
+    fn line_edit_ranges_only_describe_the_previous_plain_edit() {
+        let mut buf = DocumentBuffer::new("首行\nabc\n尾行");
+        buf.set_caret(buf.line_content_byte_range(1).start + 1, false);
+        let v0 = buf.version();
+        buf.insert_text("\r\n中\u{2028}");
+        assert_eq!(buf.line_edit_since(v0), Some((1, 1, 3)));
+        assert_eq!(buf.line_edit_since(buf.version()), None);
+        let v1 = buf.version();
+        buf.backspace();
+        assert_eq!(buf.line_edit_since(v0), None);
+        assert_eq!(buf.line_edit_since(v1), Some((2, 2, 1)));
+        buf.set_caret(buf.line_content_byte_range(1).end, false);
+        let v2 = buf.version();
+        buf.delete_forward();
+        assert_eq!(buf.line_edit_since(v2), Some((1, 2, 1)));
+        buf.set_selection(buf.len_bytes(), buf.line_content_byte_range(1).start);
+        let v3 = buf.version();
+        buf.insert_text("line\n");
+        assert_eq!(buf.line_edit_since(v3), Some((1, 2, 2)));
+        buf.select_all();
+        let v4 = buf.version();
+        buf.delete_selection();
+        assert_eq!(buf.line_edit_since(v4), Some((0, 3, 1)));
+        let v5 = buf.version();
+        assert!(buf.undo());
+        assert_eq!(buf.line_edit_since(v5), None);
+        let v6 = buf.version();
+        assert!(buf.redo());
+        assert_eq!(buf.line_edit_since(v6), None);
+        let v7 = buf.version();
+        buf.insert_text("x");
+        assert_eq!(buf.line_edit_since(v7), None);
+        let v8 = buf.version();
+        buf.replace_range(0..1, "a\nb");
+        assert_eq!(buf.line_edit_since(v8), None);
+    }
+
+    /// 大小写展开只能按完整原字符匹配，跨 Rope 块和换行也要返回原文的字节边界。
+    #[test]
+    fn insensitive_find_preserves_unicode_boundaries_across_chunks() {
+        let mut buf = DocumentBuffer::new("🙂İi\u{307}İ İx\u{307}x");
+        assert_eq!(buf.find_matches("İ", false), vec![4..6, 6..9, 9..11, 12..14]);
+        assert_eq!(buf.find_matches("i", false), vec![6..7]);
+        assert_eq!(buf.find_matches("\u{307}x", false), vec![15..18]);
+        assert_eq!(buf.replace_all("i\u{307}", "A", false), 4);
+        assert_eq!(buf.text(), "🙂AAA Ax\u{307}x");
+
+        let long = "Ab".repeat(1200);
+        let text = format!("中{long}\nÉ{long}\né");
+        let query = format!("{}\né", long.to_lowercase());
+        let buf = DocumentBuffer::new(&text);
+        let mid = "中".len() + query.len();
+        assert_eq!(buf.find_matches(&query, false), vec!["中".len()..mid, mid..text.len()]);
+        assert_eq!(DocumentBuffer::new("aaaaaB").find_matches("aaab", false), vec![2..6]);
+    }
+
+    /// 验证不同来源的换行符归一化后，增量范围与 Rope 的真实行数一致。
+    #[test]
+    fn line_edit_ranges_follow_normalized_breaks() {
+        for separator in ["\r", "\r\n", "\u{000b}", "\u{000c}", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            let mut buf = DocumentBuffer::new(&format!("a{separator}b"));
+            buf.set_caret(buf.len_bytes(), false);
+            let before = buf.version();
+            buf.insert_text(separator);
+            assert_eq!(buf.text(), "a\nb\n");
+            assert_eq!(buf.line_count(), 3);
+            assert_eq!(buf.single_line_edit_since(before), None);
+            assert_eq!(buf.line_edit_since(before), Some((1, 1, 2)));
+            let split = buf.version();
+            buf.backspace();
+            assert_eq!(buf.line_edit_since(split), Some((1, 2, 1)));
+            assert_eq!(buf.line_count(), 2);
+            let merged = buf.version();
+            buf.insert_text("c");
+            assert_eq!(buf.single_line_edit_since(merged), Some(1));
+        }
     }
 }

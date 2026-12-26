@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cpui::Waker;
@@ -11,6 +12,8 @@ use image::imageops::FilterType;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum concurrent background image decode workers.
 const MAX_CONCURRENT_DECODES: usize = 4;
+// 按原图和缩放中间缓冲估算并发占用，单张大图独占处理。
+const DECODE_BUDGET: u64 = 128 * 1024 * 1024;
 
 /// A Retina-ready, pre-resampled RGBA bitmap sized to exact physical display pixels so
 /// `Frame::pixels` can blit it 1:1 with zero nearest-neighbor blur.
@@ -18,7 +21,7 @@ const MAX_CONCURRENT_DECODES: usize = 4;
 pub struct RenderedImage {
     pub phys_w: u32,
     pub phys_h: u32,
-    pub rgba: Arc<[u8]>,
+    pub rgba: Arc<Vec<u8>>,
 }
 
 impl RenderedImage {
@@ -54,6 +57,11 @@ struct DecodeResult {
     image: Option<RenderedImage>,
 }
 
+struct ImageLookup {
+    cancelled: Arc<AtomicBool>,
+    results: Receiver<HashMap<String, PathBuf>>,
+}
+
 /// Summary of background image decodes drained on the current frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImagePollStatus {
@@ -71,12 +79,14 @@ pub struct ImagePollStatus {
 pub struct ImageStore {
     dims: HashMap<PathBuf, DimEntry>,
     bitmaps: HashMap<CacheKey, CachedBitmap>,
-    in_flight: HashSet<CacheKey>,
+    in_flight: HashMap<CacheKey, u64>,
     resolved_cache: HashMap<String, Option<PathBuf>>,
     tx: Sender<DecodeResult>,
     rx: Receiver<DecodeResult>,
     total_bytes: usize,
     tick: u64,
+    pending: Vec<String>,
+    lookup: Option<ImageLookup>,
 }
 
 impl Default for ImageStore {
@@ -85,19 +95,27 @@ impl Default for ImageStore {
         Self {
             dims: HashMap::new(),
             bitmaps: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             resolved_cache: HashMap::new(),
             tx,
             rx,
             total_bytes: 0,
             tick: 0,
+            pending: Vec::new(),
+            lookup: None,
         }
     }
 }
 
 impl ImageStore {
-    pub fn clear_resolution_cache(&mut self) {
+    pub fn clear_resolution_cache(&mut self) -> bool {
+        if let Some(lookup) = &self.lookup {
+            lookup.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.pending.clear();
+        let had_entries = !self.resolved_cache.is_empty();
         self.resolved_cache.clear();
+        had_entries
     }
 
     /// Drains any background-decoded images into the LRU cache.
@@ -105,6 +123,20 @@ impl ImageStore {
     /// (e.g. externally replaced with a different aspect ratio).
     pub fn poll_ready(&mut self) -> ImagePollStatus {
         let mut status = ImagePollStatus::default();
+        if let Some(lookup) = &self.lookup {
+            match lookup.results.try_recv() {
+                Ok(found) => {
+                    if !lookup.cancelled.load(Ordering::Relaxed) && !found.is_empty() {
+                        self.resolved_cache.extend(found.into_iter().map(|(target, path)| (target, Some(path))));
+                        status.dims_changed = true;
+                        status.arrived = true;
+                    }
+                    self.lookup = None;
+                }
+                Err(TryRecvError::Disconnected) => self.lookup = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         while let Ok(res) = self.rx.try_recv() {
             self.in_flight.remove(&res.key);
 
@@ -205,8 +237,20 @@ impl ImageStore {
             return;
         }
 
-        if !self.in_flight.contains(&key) && self.in_flight.len() < MAX_CONCURRENT_DECODES {
-            self.in_flight.insert(key.clone());
+        if !self.in_flight.contains_key(&key) && self.in_flight.len() < MAX_CONCURRENT_DECODES {
+            let pixels = u64::from(key.phys_w) * u64::from(key.phys_h);
+            if pixels > (MAX_CACHE_BYTES / 4) as u64 {
+                return;
+            }
+            // image 的双三次缩放先生成原始宽度 × 目标高度的浮点 RGBA 缓冲。
+            let (width, height) = self.dims.get(path).and_then(|entry| entry.dims).unwrap_or((key.phys_w, key.phys_h));
+            let source = (u64::from(width) * u64::from(height)).saturating_mul(4);
+            let scratch = if (width, height) == (key.phys_w, key.phys_h) { 0 } else { u64::from(width) * u64::from(key.phys_h) * 16 };
+            let bytes = source.saturating_add(scratch).saturating_add(pixels * 4);
+            if !self.in_flight.is_empty() && self.in_flight.values().sum::<u64>().saturating_add(bytes) > DECODE_BUDGET {
+                return;
+            }
+            self.in_flight.insert(key.clone(), bytes);
             let tx = self.tx.clone();
             let waker = waker.clone();
             std::thread::spawn(move || {
@@ -223,7 +267,7 @@ impl ImageStore {
     }
 
     fn evict_over_budget(&mut self) {
-        while self.total_bytes > MAX_CACHE_BYTES && self.bitmaps.len() > 1 {
+        while self.total_bytes > MAX_CACHE_BYTES {
             let oldest = self
                 .bitmaps
                 .iter()
@@ -251,14 +295,55 @@ impl ImageStore {
         }
         let decoded_target = percent_decode(target);
         if let Some(cached) = self.resolved_cache.get(&decoded_target)
-            && cached.as_ref().is_some_and(|p| p.exists())
+            && cached.as_ref().is_none_or(|p| p.exists())
         {
             return cached.clone();
         }
 
         let found = find_image_path(&decoded_target, current_file, workspace_dir);
+        if found.is_none() && workspace_dir.is_some() {
+            self.pending.push(decoded_target.clone());
+        }
         self.resolved_cache.insert(decoded_target, found.clone());
         found
+    }
+
+    /// 同一批未解析图片只在后台遍历一次目录，切换文稿时丢弃旧路径。
+    pub fn resolve_pending(&mut self, workspace_dir: Option<&Path>, waker: &Waker) {
+        if self.pending.is_empty() || self.lookup.is_some() {
+            return;
+        }
+        let Some(root) = workspace_dir.map(Path::to_path_buf) else {
+            return;
+        };
+        let targets = std::mem::take(&mut self.pending);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, results) = mpsc::channel();
+        self.lookup = Some(ImageLookup { cancelled: Arc::clone(&cancelled), results });
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let mut missing = HashMap::new();
+            for target in targets {
+                if let Some(name) = Path::new(&target).file_name() {
+                    missing.entry(name.to_owned()).or_insert_with(Vec::new).push(target);
+                }
+            }
+            let mut found = HashMap::new();
+            search_by_filename(&root, 0, 4, &mut |name, entry| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if let std::collections::hash_map::Entry::Occupied(group) = missing.entry(name) && entry.path().is_file() {
+                    for target in group.remove() {
+                        found.insert(target, entry.path());
+                    }
+                }
+                missing.is_empty()
+            });
+            if tx.send(found).is_ok() {
+                waker.wake();
+            }
+        });
     }
 }
 
@@ -272,18 +357,21 @@ fn decode_and_resample(
     };
     let nat = (src.width(), src.height());
     let rgba_img = if src.width() == phys_w && src.height() == phys_h {
-        src.to_rgba8()
+        src.into_rgba8()
+    } else if u64::from(src.width()) * u64::from(phys_h) > DECODE_BUDGET / 16 {
+        // 极宽图像使用不需要大块浮点中间缓冲的缩略算法。
+        src.thumbnail_exact(phys_w, phys_h).into_rgba8()
     } else {
         // CatmullRom bicubic: crisp text on Retina 2x displays and ~2.5x faster than Lanczos3.
         src.resize_exact(phys_w, phys_h, FilterType::CatmullRom)
-            .to_rgba8()
+            .into_rgba8()
     };
     (
         Some(nat),
         Some(RenderedImage {
             phys_w,
             phys_h,
-            rgba: Arc::from(rgba_img.into_raw()),
+            rgba: Arc::new(rgba_img.into_raw()),
         }),
     )
 }
@@ -338,7 +426,18 @@ pub fn resolve_image_path(
         return None;
     }
     let decoded = percent_decode(target);
-    find_image_path(&decoded, current_file, workspace_dir)
+    if let Some(path) = find_image_path(&decoded, current_file, workspace_dir) {
+        return Some(path);
+    }
+    let name = Path::new(&decoded).file_name()?;
+    let mut found = None;
+    search_by_filename(workspace_dir?, 0, 4, &mut |filename, entry| {
+        if filename == name && entry.path().is_file() {
+            found = Some(entry.path());
+        }
+        found.is_some()
+    });
+    found
 }
 
 fn find_image_path(
@@ -367,7 +466,7 @@ fn find_image_path(
         }
     }
 
-    if let Some(ws) = workspace_dir {
+    if let Some(ws) = workspace_dir && Some(ws) != doc_dir {
         for sub in attachment_dirs {
             let cand = if sub.is_empty() {
                 ws.join(target)
@@ -378,45 +477,35 @@ fn find_image_path(
                 return Some(cand);
             }
         }
-        if let Some(file_name) = Path::new(target).file_name()
-            && let Some(found) = search_by_filename(ws, file_name, 0, 4)
-        {
-            return Some(found);
-        }
     }
 
     None
 }
 
+// 先查当前目录再查子目录，找齐目标后提前退出，不追踪目录符号链接。
 fn search_by_filename(
     dir: &Path,
-    target_name: &std::ffi::OsStr,
     depth: usize,
     max_depth: usize,
-) -> Option<PathBuf> {
-    let read_dir = std::fs::read_dir(dir).ok()?;
+    visit: &mut dyn FnMut(std::ffi::OsString, &std::fs::DirEntry) -> bool,
+) -> bool {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return false;
+    };
     let mut subdirs = Vec::new();
     for entry in read_dir.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
+        if name.as_encoded_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
             continue;
         }
-        if path.is_file() {
-            if name == target_name {
-                return Some(path);
-            }
-        } else if path.is_dir() && depth < max_depth {
-            subdirs.push(path);
+        if visit(name, &entry) {
+            return true;
+        }
+        if depth < max_depth && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            subdirs.push(entry.path());
         }
     }
-    for sub in subdirs {
-        if let Some(found) = search_by_filename(&sub, target_name, depth + 1, max_depth) {
-            return Some(found);
-        }
-    }
-    None
+    subdirs.iter().any(|sub| search_by_filename(sub, depth + 1, max_depth, visit))
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
@@ -447,5 +536,78 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 同名图片在不同工作区不得互串，缺图不应每次排版都遍历目录。
+    #[test]
+    fn lookup_batches_misses_and_rejects_stale_paths() {
+        let dir = std::env::temp_dir().join(format!("vellir-lookup-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("old");
+        let new = dir.join("new");
+        for root in [&old, &new] {
+            std::fs::create_dir_all(root.join("nested")).unwrap();
+            std::fs::write(root.join("nested/a b.png"), "").unwrap();
+        }
+        let mut store = ImageStore::default();
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::new(move || tx.send(()).unwrap());
+        assert_eq!(store.resolve_path("a%20b.png", None, Some(&old)), None);
+        store.resolve_pending(Some(&old), &waker);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(store.clear_resolution_cache());
+        assert!(!store.poll_ready().dims_changed);
+        for _ in 0..2 {
+            for target in ["a%20b.png", "sub/a b.png", "missing.png"] {
+                assert_eq!(store.resolve_path(target, None, Some(&new)), None);
+            }
+        }
+        assert_eq!(store.pending.len(), 3);
+        store.resolve_pending(Some(&new), &waker);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(store.poll_ready().dims_changed);
+        for target in ["a%20b.png", "sub/a b.png"] {
+            assert_eq!(store.resolve_path(target, None, Some(&new)), Some(new.join("nested/a b.png")));
+            assert_eq!(resolve_image_path(target, None, Some(&new)), Some(new.join("nested/a b.png")));
+        }
+        std::fs::write(new.join("missing.png"), "").unwrap();
+        assert_eq!(store.resolve_path("missing.png", None, Some(&new)), None);
+        assert!(store.pending.is_empty());
+        store.clear_resolution_cache();
+        assert_eq!(store.resolve_path("missing.png", None, Some(&new)), Some(new.join("missing.png")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 验证超大输出不会进入队列，大图释放预算后可继续加载并命中成品缓存。
+    #[test]
+    fn decode_limits_concurrency_and_reuses_bitmap() {
+        let dir = std::env::temp_dir().join(format!("vellir-images-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.png");
+        image::RgbaImage::new(8, 6).save(&path).unwrap();
+        let mut store = ImageStore::default();
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::new(move || tx.send(()).unwrap());
+        assert_eq!(store.resolve_and_natural_size("sample.png", None, Some(&dir)), Some((path.clone(), 8, 6)));
+        store.request_for_path(&path, u32::MAX, u32::MAX, &waker);
+        assert!(store.in_flight.is_empty());
+        let large = CacheKey { path: path.clone(), phys_w: 4096, phys_h: 4096 };
+        store.in_flight.insert(large.clone(), DECODE_BUDGET);
+        store.request_for_path(&path, 4, 3, &waker);
+        assert_eq!(store.in_flight.len(), 1);
+        store.in_flight.remove(&large);
+        store.request_for_path(&path, 4, 3, &waker);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(store.poll_ready().arrived);
+        assert_eq!(store.get_cached(&path, 4, 3).unwrap().rgba.len(), 48);
+        assert_eq!(store.total_bytes, 48);
+        store.request_for_path(&path, 4, 3, &waker);
+        assert!(store.in_flight.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

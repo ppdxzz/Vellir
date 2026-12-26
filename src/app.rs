@@ -12,7 +12,7 @@ use crate::buffer::DocumentBuffer;
 use crate::command::Command;
 use crate::config::AppConfig;
 use crate::editor::{EDITOR_AREA_TAG, EditorView, LinkTarget};
-use crate::export::render_standalone_html;
+use crate::export::{ExportJob, PrintPreview};
 use crate::i18n::{format_replaced_count, format_zoom_notice};
 use crate::images::percent_decode;
 use crate::macos_menu::{NativeMenu, NativeMenuState};
@@ -114,6 +114,13 @@ enum PendingAction {
     SaveConflict,
 }
 
+struct ExportSnapshot {
+    title: String,
+    text: ropey::Rope,
+    file: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+}
+
 pub struct VellirApp {
     config: AppConfig,
     themes: ThemeRegistry,
@@ -149,6 +156,9 @@ pub struct VellirApp {
 
     // Quick Open fuzzy switcher (`Cmd+P`)
     quick_open: QuickOpenState,
+    pending_export: Option<ExportSnapshot>,
+    export_job: Option<ExportJob>,
+    print_preview: Option<PrintPreview>,
 }
 
 impl VellirApp {
@@ -196,6 +206,9 @@ impl VellirApp {
             delete_confirm: DeleteConfirmState::default(),
             find: FindState::default(),
             quick_open: QuickOpenState::default(),
+            pending_export: None,
+            export_job: None,
+            print_preview: None,
         };
 
         if let Some(p) = initial_path {
@@ -874,14 +887,24 @@ impl VellirApp {
                     }
                 }
             }
-            Command::ExportHtml => {
+            Command::ExportHtml | Command::PrintPdf => {
                 if self.view == AppView::Editor {
-                    self.trigger_export_html(ui);
-                }
-            }
-            Command::PrintPdf => {
-                if self.view == AppView::Editor {
-                    self.trigger_print_pdf();
+                    if self.export_job.is_some() || self.pending_export.is_some() {
+                        self.set_notice(self.config.locale.strings().notice_exporting, NoticeKind::Info);
+                        return;
+                    }
+                    let snapshot = ExportSnapshot {
+                        title: self.active_doc_label(),
+                        text: self.editor.buffer.text_snapshot(),
+                        file: self.active_file_path().cloned(),
+                        workspace: self.workspace.root.clone(),
+                    };
+                    if matches!(cmd, Command::ExportHtml) {
+                        self.pending_export = Some(snapshot);
+                        self.trigger_export_html(ui);
+                    } else {
+                        self.start_export(snapshot, None, ui.waker());
+                    }
                 }
             }
             Command::RemoveRecentFile(path) => {
@@ -1327,7 +1350,7 @@ impl VellirApp {
 
     fn close_find_bar(&mut self) {
         self.find.close();
-        self.editor.set_search_highlights(Vec::new(), None);
+        self.editor.set_search_highlights(Default::default(), None);
         if self.view == AppView::Editor {
             self.editor.request_focus();
         }
@@ -1335,36 +1358,26 @@ impl VellirApp {
 
     fn refresh_find_matches(&mut self, jump_to_nearest: bool) {
         if !self.find.open || self.find.query.is_empty() {
-            self.find.matches.clear();
+            self.find.matches = Default::default();
             self.find.active = None;
             self.find.invalidate_cache();
-            self.editor.set_search_highlights(Vec::new(), None);
+            self.editor.set_search_highlights(Default::default(), None);
             return;
         }
 
-        let key = (
-            self.editor.buffer.doc_id(),
-            self.editor.buffer.version(),
-            self.find.query.clone(),
-            self.find.case_sensitive,
-        );
-        if self.find.cache_key != key {
-            self.find.matches = self
-                .editor
-                .buffer
-                .find_matches(&self.find.query, self.find.case_sensitive);
-            self.find.cache_key = key;
+        let doc_id = self.editor.buffer.doc_id();
+        let version = self.editor.buffer.version();
+        let (previous_id, previous_version, query, sensitive) = &self.find.cache_key;
+        if *previous_id != doc_id || *previous_version != version || *query != self.find.query || *sensitive != self.find.case_sensitive {
+            self.find.matches = self.editor.buffer.find_matches(&self.find.query, self.find.case_sensitive).into();
+            self.find.cache_key = (doc_id, version, self.find.query.clone(), self.find.case_sensitive);
 
             if self.find.matches.is_empty() {
                 self.find.active = None;
             } else {
                 let caret = self.editor.buffer.caret();
-                let idx = self
-                    .find
-                    .matches
-                    .iter()
-                    .position(|r| r.start >= caret)
-                    .unwrap_or(0);
+                let next = self.find.matches.partition_point(|r| r.start < caret);
+                let idx = if next == self.find.matches.len() { 0 } else { next };
                 self.find.active = Some(idx);
                 if jump_to_nearest {
                     let r = self.find.matches[idx].clone();
@@ -1512,48 +1525,6 @@ impl VellirApp {
         ui.show_file_dialog("export_html", dialog);
     }
 
-    fn export_html_to_path(&mut self, path: PathBuf) {
-        let s = self.config.locale.strings();
-        let title = self.active_doc_label();
-        let md = self.editor.buffer.text();
-        let active_file = self.active_file_path().cloned();
-        let html = render_standalone_html(
-            &title,
-            &md,
-            active_file.as_deref(),
-            self.workspace.root.as_deref(),
-            false,
-        );
-        match std::fs::write(&path, html) {
-            Ok(()) => self.set_notice(s.notice_exported_html, NoticeKind::Success),
-            Err(err) => self.set_notice(format!("{}{err}", s.err_export_failed), NoticeKind::Error),
-        }
-    }
-
-    fn trigger_print_pdf(&mut self) {
-        let s = self.config.locale.strings();
-        let title = self.active_doc_label();
-        let md = self.editor.buffer.text();
-        let active_file = self.active_file_path().cloned();
-        let html = render_standalone_html(
-            &title,
-            &md,
-            active_file.as_deref(),
-            self.workspace.root.as_deref(),
-            true,
-        );
-        let tmp_path = std::env::temp_dir().join("vellir-print-preview.html");
-        match std::fs::write(&tmp_path, html) {
-            Ok(()) => match std::process::Command::new("open").arg(&tmp_path).spawn() {
-                Ok(_) => self.set_notice(s.notice_print_preview, NoticeKind::Success),
-                Err(err) => {
-                    self.set_notice(format!("{}{err}", s.err_print_failed), NoticeKind::Error);
-                }
-            },
-            Err(err) => self.set_notice(format!("{}{err}", s.err_print_failed), NoticeKind::Error),
-        }
-    }
-
     fn handle_file_dialogs_and_drops(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
         if let Some(paths) = ui.file_dialog_result("open_file") {
             out.extend(paths.iter().cloned().map(Command::OpenFile));
@@ -1584,10 +1555,12 @@ impl VellirApp {
                 }
             }
         }
-        if let Some(paths) = ui.file_dialog_result("export_html")
+        if let Some(outcome) = ui.file_dialog_outcome("export_html")
+            && let Some(snapshot) = self.pending_export.take()
+            && let FileDialogOutcome::Chosen(paths) = outcome
             && let Some(path) = paths.first().cloned()
         {
-            self.export_html_to_path(path);
+            self.start_export(snapshot, Some(path), ui.waker());
         }
 
         let dropped_all: Vec<PathBuf> = ui.dropped_files().to_vec();
@@ -1599,6 +1572,40 @@ impl VellirApp {
             }
         }
     }
+
+    /// 在打开保存对话框时固定文本和路径，切换标签后也导出原文稿。
+    fn start_export(&mut self, snapshot: ExportSnapshot, path: Option<PathBuf>, waker: cpui::Waker) {
+        let s = self.config.locale.strings();
+        let failed = if path.is_some() { s.err_export_failed } else { s.err_print_failed };
+        match ExportJob::start(snapshot.title, snapshot.text, snapshot.file, snapshot.workspace, path, waker) {
+            Ok(job) => {
+                self.export_job = Some(job);
+                self.set_notice(s.notice_exporting, NoticeKind::Info);
+            }
+            Err(err) => self.set_notice(format!("{failed}{err}"), NoticeKind::Error),
+        }
+    }
+
+    /// 仅在写盘成功后显示通知或打开预览，替换时释放旧的临时文件。
+    fn poll_export(&mut self) {
+        let Some(job) = &mut self.export_job else {
+            return;
+        };
+        let Some(result) = job.poll() else {
+            return;
+        };
+        let s = self.config.locale.strings();
+        let failed = if job.is_print() { s.err_print_failed } else { s.err_export_failed };
+        self.export_job = None;
+        match result {
+            Ok(None) => self.set_notice(s.notice_exported_html, NoticeKind::Success),
+            Ok(Some(preview)) => {
+                self.print_preview = Some(preview);
+                self.set_notice(s.notice_print_preview, NoticeKind::Success);
+            }
+            Err(err) => self.set_notice(format!("{failed}{err}"), NoticeKind::Error),
+        }
+    }
 }
 
 impl App for VellirApp {
@@ -1608,9 +1615,16 @@ impl App for VellirApp {
         self.watcher.ensure_started(ui.waker());
         self.native_menu.ensure_waker(ui.waker());
         self.poll_external_file_change();
+        self.poll_export();
+        let refreshing = self.workspace.is_refreshing();
         match self.workspace.poll_scan(ui.waker()) {
-            Ok(true) if self.status_notice.as_ref().is_some_and(|n| n.text == self.config.locale.strings().notice_refreshing_folder) => {
-                self.status_notice = None;
+            Ok(true) => {
+                if refreshing {
+                    self.editor.refresh_image_paths();
+                }
+                if self.status_notice.as_ref().is_some_and(|n| n.text == self.config.locale.strings().notice_refreshing_folder) {
+                    self.status_notice = None;
+                }
             }
             Err(err) => self.set_notice(format!("{}{err}", self.config.locale.strings().err_open_failed), NoticeKind::Error),
             _ => {}
@@ -2333,5 +2347,25 @@ mod tests {
         }
         assert_eq!(app.sidebar.search_query, "UniqueDraft");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 大量命中时切换高亮只更新序号，正文变化后再更换匹配数组。
+    #[test]
+    fn stepping_shares_matches_and_edit_invalidates_them() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.load_text(&"文档 ".repeat(10_000));
+        app.open_find_bar(false);
+        app.find.query = "文档".to_owned();
+        app.refresh_find_matches(true);
+        let matches = app.find.matches.clone();
+        assert_eq!(matches.len(), 10_000);
+        app.step_find_match(true);
+        assert_eq!(app.find.active, Some(9_999));
+        assert!(std::sync::Arc::ptr_eq(&matches, &app.find.matches));
+        app.editor.buffer.insert_text("修改");
+        app.refresh_find_matches(false);
+        assert_eq!(app.find.matches.len(), 9_999);
+        assert_eq!(app.find.active, Some(0));
     }
 }

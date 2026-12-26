@@ -203,6 +203,7 @@ struct TabViewsCacheKey {
     active_doc_version: u64,
     active_dirty: bool,
     active_conflict: bool,
+    active_doc_id: u64,
 }
 
 /// Cohesive owner of open tabs, active index invariant, path lookup, and cached tab view snapshots.
@@ -446,12 +447,12 @@ impl TabManager {
             };
             if self.active == Some(i) {
                 if active_buffer.is_dirty() {
-                    out.insert(path.clone(), active_buffer.search_snapshot());
+                    out.insert(path.clone(), active_buffer.text_snapshot());
                 }
             } else if let Some(ref buf) = tab.stashed_buffer
                 && buf.is_dirty()
             {
-                out.insert(path.clone(), buf.search_snapshot());
+                out.insert(path.clone(), buf.text_snapshot());
             }
         }
         out
@@ -483,9 +484,22 @@ impl TabManager {
             },
             active_dirty,
             active_conflict,
+            active_doc_id: active_buffer.doc_id(),
         };
 
         if self.cached_views_key != key {
+            // 仅正文或保存状态变化时，保留所有标签的标题及路径。
+            let previous = self.cached_views_key;
+            if previous.structure_rev == key.structure_rev && previous.view == key.view && previous.locale == key.locale && previous.workspace_rev == key.workspace_rev
+                && let Some(index) = self.active
+            {
+                let item = &mut self.cached_views[index];
+                item.word_count = active_buffer.word_count();
+                item.is_dirty = active_dirty;
+                item.external_conflict = active_conflict;
+                self.cached_views_key = key;
+                return &self.cached_views;
+            }
             self.cached_views.clear();
             self.cached_views.reserve(self.tabs.len());
             for (i, tab) in self.tabs.iter().enumerate() {

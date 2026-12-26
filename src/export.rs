@@ -1,12 +1,16 @@
 //! Self-contained HTML export (with embedded Base64 local images and print-ready PDF CSS).
 
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, JoinHandle};
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options as MdOptions, Parser, Tag, TagEnd, html};
 
 use crate::images::resolve_image_path;
 use crate::markdown::{CalloutKind, frontmatter_byte_len, is_image_path_like};
 use crate::syntax::{TokenKind, highlight_line};
+use crate::workspace::atomic_write_file;
 
 /// Converts `markdown` into a clean, self-contained HTML5 document with Typora-inspired CSS
 /// and print-ready `@media print` styling for crisp macOS PDF printing.
@@ -26,14 +30,9 @@ pub fn render_standalone_html(
     options.insert(MdOptions::ENABLE_TASKLISTS);
     options.insert(MdOptions::ENABLE_FOOTNOTES);
 
-    // Process `pulldown-cmark` AST events directly:
-    // 1. Inline local images right on `Tag::Image` (using the raw unescaped URL, including
-    //    absolute paths pasted into unsaved drafts!).
-    // 2. Transform `==highlight==` strictly within each block (Paragraph / Heading / Item /
-    //    TableCell), so `a == b` in one paragraph NEVER pairs across paragraphs with `==mark==`,
-    //    while still supporting nested inline formatting like `==你好 **朋友**==`!
-    let raw_events: Vec<Event<'_>> = Parser::new_ext(&preprocessed, options).collect();
-    let mut events = Vec::with_capacity(raw_events.len());
+    // 按段落、标题、列表项或单元格配对高亮标记，避免跨段误配。
+    let raw_events = Parser::new_ext(&preprocessed, options);
+    let mut events = Vec::new();
     let mut block_buf: Vec<Event<'_>> = Vec::new();
     let mut in_inline_block = false;
     let mut active_fenced_code: Option<(String, String)> = None;
@@ -67,28 +66,14 @@ pub fn render_standalone_html(
         }
 
         let mapped = match event {
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }) => {
-                let resolved_url = if !dest_url.starts_with("http://")
-                    && !dest_url.starts_with("https://")
-                    && !dest_url.starts_with("data:")
-                    && let Some(data_uri) = load_as_data_uri(&dest_url, current_file, workspace_dir)
-                {
-                    CowStr::from(data_uri)
-                } else {
-                    dest_url
-                };
-                Event::Start(Tag::Image {
-                    link_type,
-                    dest_url: resolved_url,
-                    title,
-                    id,
-                })
-            }
+            // 打印页会自动打开，原文中的 HTML 只允许不含属性的简单排版标签。
+            Event::Html(raw) | Event::InlineHtml(raw) if auto_print && !matches!(
+                raw.trim(),
+                "<br>" | "<br/>" | "<br />" | "<hr>" | "<hr/>" | "<hr />"
+                    | "<b>" | "</b>" | "<strong>" | "</strong>" | "<i>" | "</i>" | "<em>" | "</em>"
+                    | "<u>" | "</u>" | "<del>" | "</del>" | "<mark>" | "</mark>"
+                    | "<sup>" | "</sup>" | "<sub>" | "</sub>" | "<kbd>" | "</kbd>" | "<code>" | "</code>"
+            ) => Event::Text(raw),
             other => other,
         };
 
@@ -123,14 +108,33 @@ pub fn render_standalone_html(
         flush_block_with_highlights(&mut block_buf, &mut events);
     }
 
-    let events = transform_callouts(events);
+    // 输出时才内嵌图片，避免在事件和引用块副本中同时保留所有图片的 Base64。
+    let events = transform_callouts(events).into_iter().map(|mut event| {
+        if let Event::Start(Tag::Image { dest_url, .. }) = &mut event {
+            if !dest_url.contains("://") && !dest_url.starts_with("//") && !dest_url.starts_with("data:")
+                && let Some(data_uri) = load_as_data_uri(dest_url, current_file, workspace_dir)
+            {
+                *dest_url = CowStr::from(data_uri);
+            } else if auto_print && !dest_url.starts_with("data:image/") {
+                // 打印预览不会向远端请求图片，也不把未解析的本机路径写入页面。
+                *dest_url = CowStr::Borrowed("data:,");
+            }
+        }
+        event
+    });
     let mut body_html = String::new();
-    html::push_html(&mut body_html, events.into_iter());
+    html::push_html(&mut body_html, events);
 
-    let print_script = if auto_print {
-        "<script>window.addEventListener('load', () => setTimeout(() => window.print(), 180));</script>"
+    // 打印页仅允许内嵌图片和下方固定脚本。修改脚本文本时同步更新其 SHA-256 摘要。
+    let (print_policy, print_script) = if auto_print {
+        (
+            r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-lgrUFr8qizEpJ3/4K6aVKppLueHDT74Tqne10K3e8xU='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="X-DNS-Prefetch-Control" content="off">
+<meta name="referrer" content="no-referrer">"#,
+            "<script>window.addEventListener('load', () => setTimeout(() => window.print(), 180));</script>",
+        )
     } else {
-        ""
+        ("", "")
     };
 
     format!(
@@ -138,6 +142,7 @@ pub fn render_standalone_html(
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+{print_policy}
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escaped_title}</title>
 <style>
@@ -494,10 +499,9 @@ fn load_as_data_uri(
 ) -> Option<String> {
     let path = resolve_image_path(src, current_file, workspace_dir)?;
     let meta = std::fs::metadata(&path).ok()?;
-    if meta.len() > 5 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
     let mime = match path
         .extension()
         .and_then(|e| e.to_str())
@@ -511,6 +515,15 @@ fn load_as_data_uri(
         Some("svg") => "image/svg+xml",
         _ => return None,
     };
+    // 防止非图片文件经同名后缀或符号链接被打包到可分享的 HTML 里。
+    let bytes = std::fs::read(&path).ok()?;
+    if mime == "image/svg+xml" {
+        if !bytes.windows(4).any(|tag| tag == b"<svg") {
+            return None;
+        }
+    } else if image::guess_format(&bytes).ok()?.to_mime_type() != mime {
+        return None;
+    }
     Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
 }
 
@@ -720,6 +733,105 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub struct ExportJob {
+    print: bool,
+    worker: Option<JoinHandle<()>>,
+    result: Receiver<io::Result<Option<PrintPreview>>>,
+}
+
+pub struct PrintPreview(PathBuf);
+
+impl ExportJob {
+    /// 用触发导出时的文稿快照和路径解析附件，在后台生成并写入 HTML。
+    pub fn start(
+        title: String,
+        text: ropey::Rope,
+        file: Option<PathBuf>,
+        workspace: Option<PathBuf>,
+        destination: Option<PathBuf>,
+        waker: cpui::Waker,
+    ) -> io::Result<Self> {
+        let print = destination.is_none();
+        let (tx, result) = mpsc::channel();
+        let worker = thread::Builder::new().name("vellir-export".to_owned()).spawn(move || {
+            let html = render_standalone_html(&title, &text.to_string(), file.as_deref(), workspace.as_deref(), print);
+            let written = match destination {
+                Some(path) => atomic_write_file(&path, html.as_bytes()).map(|()| None),
+                None => PrintPreview::create(html.as_bytes()).and_then(|preview| {
+                    let status = std::process::Command::new("/usr/bin/open").arg(preview.path()).status()?;
+                    if !status.success() {
+                        return Err(io::Error::other(format!("打开打印预览失败（{status}）")));
+                    }
+                    Ok(Some(preview))
+                }),
+            };
+            if tx.send(written).is_ok() {
+                waker.wake();
+            }
+        })?;
+        Ok(Self { print, worker: Some(worker), result })
+    }
+
+    /// 写入完成后仅交付一次结果，渲染期间不阻塞界面。
+    pub fn poll(&mut self) -> Option<io::Result<Option<PrintPreview>>> {
+        self.worker.as_ref()?;
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("导出任务意外中止")),
+        };
+        self.worker = None;
+        Some(result)
+    }
+
+    /// 区分打印预览和用户指定路径的导出结果。
+    pub fn is_print(&self) -> bool {
+        self.print
+    }
+}
+
+impl Drop for ExportJob {
+    /// 窗口退出时等待尚未完成的导出，避免中途截断写入。
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl PrintPreview {
+    /// 独占创建仅当前用户可读写的预览文件，写入出错时也清理临时文件。
+    fn create(html: &[u8]) -> io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let pid = std::process::id();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+        let path = std::env::temp_dir().join(format!("vellir-print-{pid}-{stamp}.html"));
+        let mut file = options.open(&path)?;
+        let preview = Self(path);
+        file.write_all(html)?;
+        file.flush()?;
+        Ok(preview)
+    }
+
+    /// 返回供系统打开的已写完预览文件。
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrintPreview {
+    /// 替换预览或退出时只删除本次创建的临时文件。
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,5 +954,93 @@ mod tests {
         assert!(html.contains("<span class=\"tok-kw\">fn</span>"));
         assert!(html.contains("<span class=\"tok-str\">&quot;a &lt; b&quot;</span>"));
         assert!(html.contains("<span class=\"tok-cmt\">// 注释</span>"));
+    }
+
+    /// 验证导出使用启动时的快照，完成通知和结果只交付一次。
+    #[test]
+    fn export_job_writes_snapshot_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!("vellir-html-export-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let destination = dir.join("note.html");
+        let mut text = ropey::Rope::from_str("# 初稿");
+        let (tx, rx) = mpsc::channel();
+        let waker = cpui::Waker::new(move || tx.send(()).unwrap());
+        let mut job = ExportJob::start("笔记".to_owned(), text.clone(), None, None, Some(destination.clone()), waker.clone()).unwrap();
+        text.insert(0, "修订");
+        assert!(!job.is_print());
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(job.poll().unwrap().unwrap().is_none());
+        assert!(job.poll().is_none());
+        let html = std::fs::read_to_string(&destination).unwrap();
+        assert!(html.contains("<h1>初稿</h1>"));
+        assert!(!html.contains("修订"));
+        assert!(!html.contains("window.print()"));
+
+        let mut failed = ExportJob::start("笔记".to_owned(), text.clone(), None, None, Some(dir.join("missing/note.html")), waker.clone()).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(failed.poll().unwrap().is_err());
+        assert!(failed.poll().is_none());
+
+        // 退出时未轮询的导出也应当写完，且原子替换已有文件。
+        drop(ExportJob::start("笔记".to_owned(), text, None, None, Some(destination.clone()), waker).unwrap());
+        assert!(std::fs::read_to_string(destination).unwrap().contains("修订"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 验证预览独占创建、仅本人可读写，释放后不残留。
+    #[test]
+    fn preview_is_private_and_removed_on_drop() {
+        let preview = PrintPreview::create(b"preview").unwrap();
+        let path = preview.path().to_path_buf();
+        let other = PrintPreview::create(b"other").unwrap();
+        assert_ne!(path, other.path());
+        assert_eq!(std::fs::read(&path).unwrap(), b"preview");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(preview);
+        assert!(!path.exists());
+        assert!(other.path().exists());
+    }
+
+    /// 打印只允许固定脚本和内嵌图片，普通导出仍保留原始 HTML 和远程链接。
+    #[test]
+    fn preview_blocks_external_requests_and_injected_html() {
+        let md = concat!(
+            "![外链](https://example.invalid/track.png) ![相对](//example.invalid/pixel.png)\n\n",
+            "![内嵌](data:image/png;base64,iVBORw0KGgo=) <kbd>⌘</kbd>\n\n",
+            "<script>window.alert(1)</script>\n\n",
+            "<meta http-equiv=\"refresh\" content=\"0;URL=https://example.invalid\">\n\n",
+            "<img src=\"https://example.invalid/a\" onerror=\"alert(2)\">\n"
+        );
+        let html = render_standalone_html("打印", md, None, None, true);
+        assert!(html.contains("default-src 'none'; img-src data:"));
+        assert!(html.contains("script-src 'sha256-"));
+        assert_eq!(html.matches("<script>").count(), 1);
+        assert!(html.contains("window.print()"));
+        assert!(html.contains("<kbd>⌘</kbd>"));
+        assert!(html.contains("data:image/png;base64,iVBORw0KGgo="));
+        assert!(!html.contains("<meta http-equiv=\"refresh\""));
+        assert!(!html.contains("<img src=\"http"));
+        assert!(!html.contains("<img src=\"//"));
+        let exported = render_standalone_html("笔记", md, None, None, false);
+        assert!(exported.contains("<img src=\"https://example.invalid/track.png\""));
+        assert!(!exported.contains("Content-Security-Policy"));
+    }
+
+    /// 图片后缀不能让普通文本或配置内容混入分享文件。
+    #[test]
+    fn non_image_files_are_not_embedded() {
+        let dir = std::env::temp_dir().join(format!("vellir-html-images-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["fake.png", "fake.svg"] {
+            std::fs::write(dir.join(name), b"plain text").unwrap();
+            assert!(load_as_data_uri(name, None, Some(&dir)).is_none());
+        }
+        std::fs::write(dir.join("img.svg"), b"<svg></svg>").unwrap();
+        assert!(load_as_data_uri("img.svg", None, Some(&dir)).unwrap().starts_with("data:image/svg+xml;base64,"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

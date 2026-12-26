@@ -243,6 +243,11 @@ impl Workspace {
             }
         });
     }
+
+    /// 区分首次加载与后续刷新，避免首次目录扫描完成时重复排版图片。
+    pub fn is_refreshing(&self) -> bool {
+        self.scan.is_some() && !self.expand_top_level
+    }
 }
 
 type WatchTarget = Arc<Mutex<Option<(PathBuf, Option<SystemTime>)>>>;
@@ -324,11 +329,14 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut allocated = None;
     for attempt in 0u32..32 {
         let cand = parent.join(format!(".vellir.{pid}.{attempt}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&cand)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&cand) {
             Ok(f) => {
                 allocated = Some((cand, f));
                 break;
@@ -345,15 +353,18 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     };
 
     use std::io::Write;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+    let written = file.write_all(bytes).and_then(|()| file.flush()).and_then(|()| {
+        if let Some(perms) = prev_perms {
+            file.set_permissions(perms)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = written {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     drop(file);
-    if let Some(perms) = prev_perms {
-        let _ = std::fs::set_permissions(&tmp_path, perms);
-    }
     if let Err(err) = std::fs::rename(&tmp_path, &target) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
@@ -1153,7 +1164,10 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
             atomic_write_file(&link, b"updated").unwrap();
+            assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
             assert!(
                 std::fs::symlink_metadata(&link)
                     .unwrap()
@@ -1177,6 +1191,11 @@ mod tests {
         let long_name = format!("{}.md", "a".repeat(235));
         let long_path = dir.join(long_name);
         atomic_write_file(&long_path, b"long ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&long_path).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert_eq!(std::fs::read_to_string(&long_path).unwrap(), "long ok");
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -875,10 +875,8 @@ impl EditorView {
             if !self.search_matches.is_empty() && run.display_override.is_none() {
                 let run_abs_start = row_abs_start + run.slice_range.start;
                 let run_abs_end = row_abs_start + run.slice_range.end;
-                for (mi, m) in self.search_matches.iter().enumerate() {
-                    if m.end <= run_abs_start {
-                        continue;
-                    }
+                let first = self.search_matches.partition_point(|m| m.end <= run_abs_start);
+                for (mi, m) in self.search_matches.iter().enumerate().skip(first) {
                     if m.start >= run_abs_end {
                         break;
                     }
@@ -1118,10 +1116,8 @@ impl EditorView {
         let slice = &line_text[row.byte_range.clone()];
         let base_x = rect.x + row.text_x;
 
-        for (mi, m) in self.search_matches.iter().enumerate() {
-            if m.end <= row_abs_start {
-                continue;
-            }
+        let first = self.search_matches.partition_point(|m| m.end <= row_abs_start);
+        for (mi, m) in self.search_matches.iter().enumerate().skip(first) {
             if m.start >= row_abs_end {
                 break;
             }

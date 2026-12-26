@@ -236,7 +236,7 @@ pub struct EditorView {
     hovered_copy_fence: Option<usize>,
     copied_fence: Option<(usize, Instant)>,
     pending_copy_text: Option<String>,
-    search_matches: Vec<Range<usize>>,
+    search_matches: Arc<[Range<usize>]>,
     active_search_match: Option<usize>,
     theme_spec: ThemeSpec,
     typography: TypographyConfig,
@@ -245,6 +245,7 @@ pub struct EditorView {
     need_scroll_to_caret: bool,
     pending_scroll_anchor_line: Option<usize>,
     request_initial_focus: bool,
+    previous_wrap: Option<layout::WrapCache>,
 }
 
 impl EditorView {
@@ -278,7 +279,7 @@ impl EditorView {
             hovered_copy_fence: None,
             copied_fence: None,
             pending_copy_text: None,
-            search_matches: Vec::new(),
+            search_matches: Arc::default(),
             active_search_match: None,
             theme_spec: BuiltinTheme::Paper.spec(),
             typography: TypographyConfig::default(),
@@ -287,6 +288,7 @@ impl EditorView {
             need_scroll_to_caret: false,
             pending_scroll_anchor_line: None,
             request_initial_focus: true,
+            previous_wrap: None,
         }
     }
 
@@ -371,8 +373,8 @@ impl EditorView {
         100
     }
 
-    pub fn set_search_highlights(&mut self, matches: Vec<Range<usize>>, active: Option<usize>) {
-        if self.search_matches != matches || self.active_search_match != active {
+    pub fn set_search_highlights(&mut self, matches: Arc<[Range<usize>]>, active: Option<usize>) {
+        if self.active_search_match != active || (!Arc::ptr_eq(&self.search_matches, &matches) && !(self.search_matches.is_empty() && matches.is_empty())) {
             self.search_matches = matches;
             self.active_search_match = active;
             self.bump_paint();
@@ -393,7 +395,9 @@ impl EditorView {
             self.current_file = new_file;
             self.workspace_dir = new_ws;
             self.images.clear_resolution_cache();
-            self.layout.doc_version = 0;
+            if self.layout.doc_id == self.buffer.doc_id() {
+                self.layout.doc_version = 0;
+            }
             self.bump_paint();
         }
     }
@@ -408,6 +412,7 @@ impl EditorView {
 
     /// Reloads document text from disk while preserving scroll position and clamping caret.
     pub fn reload_preserving_view(&mut self, text: &str) {
+        self.images.clear_resolution_cache();
         let prev_caret = self.buffer.caret();
         let prev_scroll = self.scroll_y;
         self.buffer = DocumentBuffer::new(text);
@@ -418,7 +423,6 @@ impl EditorView {
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
-        self.layout.doc_version = 0;
         self.bump_paint();
     }
 
@@ -429,7 +433,6 @@ impl EditorView {
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
-        self.layout.doc_version = 0;
         self.bump_paint();
     }
 
@@ -448,10 +451,9 @@ impl EditorView {
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
-        self.layout.doc_version = 0;
         self.pending_scroll_anchor_line = None;
         self.need_scroll_to_caret = false;
-        self.search_matches.clear();
+        self.search_matches = Arc::default();
         self.active_search_match = None;
         self.bump_paint();
         (prev_buffer, prev_mode, prev_scroll)
@@ -756,6 +758,7 @@ impl EditorView {
         // Decode ONLY images inside or within ~1 screen of the current viewport so documents
         // with >64 MiB of total images never thrash the LRU cache!
         self.request_visible_images(&waker);
+        self.images.resolve_pending(self.workspace_dir.as_deref(), &waker);
 
         if response.focused()
             && let Some(caret_rect) = self.compute_ime_caret_rect(ui.font_system())
@@ -766,4 +769,11 @@ impl EditorView {
         response
     }
 
+    /// 工作区刷新后重新解析当前文稿中的图片，包括上次未找到的文件。
+    pub fn refresh_image_paths(&mut self) {
+        if self.images.clear_resolution_cache() && self.layout.doc_id == self.buffer.doc_id() {
+            self.layout.doc_version = 0;
+            self.bump_paint();
+        }
+    }
 }

@@ -20,6 +20,20 @@ use super::{
 use crate::math::measure_display_math;
 use crate::mermaid::measure_mermaid_height;
 
+/// 只保留上次切出的文稿的折行边界，不保存正文、图片或完整视觉行。
+pub(super) struct WrapCache {
+    doc_id: u64,
+    doc_version: u64,
+    mode: EditorMode,
+    content_w: f32,
+    font_scale: f32,
+    scale_factor: f32,
+    font_rev: u64,
+    first: Vec<usize>,
+    ranges: Vec<Range<usize>>,
+    active_special_block: Option<usize>,
+}
+
 impl EditorView {
     pub(super) fn ensure_layout(&mut self, fonts: &FontSystem, scale_factor: f32) {
         let viewport_w = self.viewport_size.0.max(260.0);
@@ -58,9 +72,8 @@ impl EditorView {
             return;
         }
 
-        // O(1) fast path: when only a single ordinary text line was edited, re-wrap just that
-        // line in place instead of re-classifying and re-shaping the entire document.
-        if self.try_incremental_single_line_layout(
+        // 局部编辑只重测受影响的行。
+        if self.try_incremental_layout(
             fonts,
             viewport_w,
             scale,
@@ -102,10 +115,12 @@ impl EditorView {
         };
 
         let max_table_w = (viewport_w - 56.0).max(content_w);
-        let mut table_metrics: Vec<TableMetrics> = tables
+        // 源码模式按普通文本折行，不生成预览专用的列宽和单元格坐标。
+        let preview_tables = if self.mode == EditorMode::LivePreview { tables.as_slice() } else { &[] };
+        let mut table_metrics: Vec<TableMetrics> = preview_tables
             .iter()
             .map(|table| {
-                let col_widths = compute_single_table_widths(
+                let widths = compute_single_table_widths(
                     fonts,
                     &line_kinds,
                     table,
@@ -113,7 +128,7 @@ impl EditorView {
                     max_table_w,
                     self.font_scale,
                 );
-                let total_w: f32 = col_widths.iter().sum();
+                let total_w: f32 = widths.fitted.iter().sum();
                 let origin_x = table_origin_x_for(total_w, content_x, content_w, viewport_w);
                 let editable_lines: Vec<usize> = (table.header_line..=table.last_line)
                     .filter(|&l| l != table.separator_line)
@@ -121,7 +136,7 @@ impl EditorView {
                 TableMetrics::new(
                     table.table_id,
                     origin_x,
-                    col_widths,
+                    widths,
                     editable_lines,
                     self.font_scale,
                 )
@@ -130,19 +145,27 @@ impl EditorView {
 
         let mut rows = Vec::with_capacity(line_count + 16);
         let mut line_first_row = Vec::with_capacity(line_count);
-        let mut table_body_counters = vec![0usize; tables.len()];
+        let mut table_body_counters = vec![0usize; preview_tables.len()];
         let mut y = TOP_PADDING;
+        let mut blocks = special_blocks.iter().peekable();
+        let cached = self.previous_wrap.as_ref().filter(|wrap| {
+            wrap.doc_id == self.buffer.doc_id() && wrap.doc_version == self.buffer.version() && wrap.mode == self.mode
+                && wrap.content_w == content_w && wrap.scale_factor == scale && wrap.font_scale == self.font_scale && wrap.font_rev == font_rev && wrap.active_special_block == active_special_block
+        });
 
         for line_idx in 0..line_count {
             line_first_row.push(rows.len());
             let kind = line_kinds.get(line_idx).unwrap_or(&LineKind::Paragraph);
             let line_str = &line_texts[line_idx];
 
-            // Check whether this line belongs to a collapsed Mermaid or multi-line Math block.
+            // 块按行号有序且互不重叠，每个块仅向前推进一次。
+            while blocks.peek().is_some_and(|b| b.close_line < line_idx) {
+                blocks.next();
+            }
+            let block = blocks.peek().copied();
             if self.mode == EditorMode::LivePreview
-                && let Some(blk) = special_blocks
-                    .iter()
-                    .find(|b| line_idx > b.open_line && line_idx <= b.close_line)
+                && let Some(blk) = block
+                && line_idx > blk.open_line
                 && active_special_block != Some(blk.open_line)
             {
                 rows.push(VisualRow {
@@ -170,7 +193,7 @@ impl EditorView {
                     lang,
                 } = kind
                 && lang.eq_ignore_ascii_case("mermaid")
-                && let Some(blk) = special_blocks.iter().find(|b| b.open_line == line_idx)
+                && let Some(blk) = block.filter(|b| b.open_line == line_idx)
             {
                 y += 6.0;
                 let source = line_texts[(blk.open_line + 1)..blk.close_line].join("\n");
@@ -201,7 +224,7 @@ impl EditorView {
             // Multi-line `$$` ... `$$` Display Math card on opening fence!
             if self.mode == EditorMode::LivePreview
                 && let LineKind::MathFence { opening: true, .. } = kind
-                && let Some(blk) = special_blocks.iter().find(|b| b.open_line == line_idx)
+                && let Some(blk) = block.filter(|b| b.open_line == line_idx)
             {
                 y += 6.0;
                 let expr = line_texts[(blk.open_line + 1)..blk.close_line].join("\n");
@@ -399,9 +422,29 @@ impl EditorView {
                 content_w,
                 y,
                 &mut rows,
+                cached.map(|wrap| {
+                    let end = wrap.first.get(line_idx + 1).copied().unwrap_or(wrap.ranges.len());
+                    &wrap.ranges[wrap.first[line_idx]..end]
+                }),
             );
         }
 
+        if self.layout.doc_id != self.buffer.doc_id() {
+            let layout = &mut self.layout;
+            let bytes = layout.line_first_row.capacity() * size_of::<usize>() + layout.rows.len() * size_of::<Range<usize>>();
+            self.previous_wrap = (layout.doc_version != 0 && bytes <= 2 * 1024 * 1024).then(|| WrapCache {
+                doc_id: layout.doc_id,
+                doc_version: layout.doc_version,
+                mode: layout.mode,
+                content_w: layout.content_w,
+                font_scale: layout.font_scale,
+                scale_factor: layout.scale_factor,
+                font_rev: layout.font_rev,
+                first: std::mem::take(&mut layout.line_first_row),
+                ranges: layout.rows.iter().map(|row| row.byte_range.clone()).collect(),
+                active_special_block: layout.active_special_block,
+            });
+        }
         self.layout = LayoutCache {
             doc_id: self.buffer.doc_id(),
             doc_version: self.buffer.version(),
@@ -438,6 +481,7 @@ impl EditorView {
         content_w: f32,
         mut y: f32,
         out: &mut Vec<VisualRow>,
+        cached: Option<&[Range<usize>]>,
     ) -> f32 {
         let (font, extra_top, extra_bottom, indent_px, line_spacing) = self.line_typography(kind);
         y += extra_top;
@@ -472,8 +516,15 @@ impl EditorView {
             0
         };
 
-        let wrapped = wrap_line(fonts, font, line_str, hanging_prefix, wrap_width);
-        for (sub_idx, range) in wrapped.into_iter().enumerate() {
+        let measured;
+        let wrapped = match cached {
+            Some(ranges) => ranges,
+            None => {
+                measured = wrap_line(fonts, font, line_str, hanging_prefix, wrap_width);
+                &measured
+            }
+        };
+        for (sub_idx, range) in wrapped.iter().cloned().enumerate() {
             out.push(VisualRow {
                 line_idx,
                 byte_range: range,
@@ -495,8 +546,8 @@ impl EditorView {
         y + extra_bottom
     }
 
-    /// Re-layouts only a single edited text line when guaranteed equivalent to a full layout.
-    fn try_incremental_single_line_layout(
+    /// 仅在排版约束未变且已知编辑范围时尝试局部排版。
+    fn try_incremental_layout(
         &mut self,
         fonts: &FontSystem,
         viewport_w: f32,
@@ -517,7 +568,7 @@ impl EditorView {
         }
 
         let Some(edit_line) = self.buffer.single_line_edit_since(self.layout.doc_version) else {
-            return false;
+            return self.buffer.line_edit_since(self.layout.doc_version).is_some_and(|(first, old, new)| self.rewrap_paragraphs(fonts, first, old, new));
         };
         let line_count = self.buffer.line_count();
         if line_count != self.layout.line_texts.len() || edit_line >= self.layout.line_kinds.len() {
@@ -643,6 +694,7 @@ impl EditorView {
             self.layout.content_w,
             slot_start_y,
             &mut new_rows,
+            None,
         );
 
         let dy = new_slot_end_y - old_slot_end_y;
@@ -1132,6 +1184,82 @@ impl EditorView {
                 .set_caret(range.start + prefix.min(range.len()), false);
         }
     }
+
+    /// 普通段落拆行或合并后只测量受影响的行，结构语法及相邻块边界交给完整排版。
+    fn rewrap_paragraphs(&mut self, fonts: &FontSystem, first: usize, old: usize, new: usize) -> bool {
+        let layout = &self.layout;
+        let end = first + old;
+        if layout.active_special_block.is_some() || layout.line_texts[0].trim() == "---" || old.max(new) > 32 {
+            return false;
+        }
+        let around = first.saturating_sub(1)..(end + 1).min(layout.line_kinds.len());
+        if !layout.line_kinds[around].iter().all(|kind| matches!(kind, LineKind::Paragraph | LineKind::Empty)) {
+            return false;
+        }
+        let mut texts = Vec::with_capacity(new);
+        let mut kinds = Vec::with_capacity(new);
+        let mut starts = Vec::with_capacity(new);
+        let mut rows = Vec::with_capacity(new);
+        let start_row = layout.line_first_row[first];
+        let end_row = layout.line_first_row.get(end).copied().unwrap_or(layout.rows.len());
+        let (_, top, _, _, _) = self.line_typography(&layout.line_kinds[first]);
+        let (_, _, bottom, _, _) = self.line_typography(&layout.line_kinds[end - 1]);
+        let mut y = layout.rows[start_row].y - top;
+        for line in first..first + new {
+            let text = self.buffer.line_text(line);
+            let trimmed = text.trim();
+            let kind = classify_non_code_line(&text);
+            if !matches!(kind, LineKind::Paragraph | LineKind::Empty) || text.contains('|') || trimmed.starts_with('>') || trimmed.starts_with("```") || trimmed.starts_with("~~~") || trimmed.starts_with("$$") {
+                return false;
+            }
+            starts.push(start_row + rows.len());
+            y = self.append_text_line_rows(fonts, line, &kind, &text, layout.content_x, layout.content_w, y, &mut rows, None);
+            texts.push(text);
+            kinds.push(kind);
+        }
+
+        let line_delta = new as isize - old as isize;
+        let row_delta = rows.len() as isize - (end_row - start_row) as isize;
+        let tail = start_row + rows.len();
+        let last = &layout.rows[end_row - 1];
+        let dy = y - (last.y + last.height + bottom);
+        let layout = &mut self.layout;
+        layout.rows.splice(start_row..end_row, rows);
+        layout.line_first_row.splice(first..end, starts);
+        layout.line_texts.splice(first..end, texts);
+        layout.line_kinds.splice(first..end, kinds);
+        for start in &mut layout.line_first_row[first + new..] {
+            *start = start.checked_add_signed(row_delta).unwrap();
+        }
+        for row in &mut layout.rows[tail..] {
+            row.line_idx = row.line_idx.checked_add_signed(line_delta).unwrap();
+            row.y += dy;
+        }
+        for block in &mut layout.special_blocks {
+            if block.open_line >= end {
+                block.open_line = block.open_line.checked_add_signed(line_delta).unwrap();
+                block.close_line = block.close_line.checked_add_signed(line_delta).unwrap();
+            }
+        }
+        for table in &mut layout.tables {
+            if table.header_line >= end {
+                table.header_line = table.header_line.checked_add_signed(line_delta).unwrap();
+                table.separator_line = table.separator_line.checked_add_signed(line_delta).unwrap();
+                table.last_line = table.last_line.checked_add_signed(line_delta).unwrap();
+                if let Some(metrics) = layout.table_metrics.get_mut(table.table_id) {
+                    for line in &mut metrics.editable_lines {
+                        *line = line.checked_add_signed(line_delta).unwrap();
+                    }
+                    metrics.top_y += dy;
+                    metrics.bottom_y += dy;
+                }
+            }
+        }
+        layout.total_height += dy;
+        layout.doc_version = self.buffer.version();
+        self.bump_paint();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1254,5 +1382,60 @@ mod tests {
         fence.buffer.backspace(); // "```" -> "``", exposing "# Hidden Heading"
         assert_eq!(fence.outline().len(), 1);
         assert_eq!(fence.outline()[0].title, "Hidden Heading");
+    }
+
+    /// 用全量结果核对局部排版和切换缓存的行位置、命中测试及大纲。
+    fn compare_with_fresh(editor: &mut EditorView, fonts: &FontSystem) {
+        editor.ensure_layout(fonts, 2.0);
+        let mut full = EditorView::new(&editor.buffer.text(), Locale::En);
+        full.viewport_size = editor.viewport_size;
+        full.mode = editor.mode;
+        full.font_scale = editor.font_scale;
+        full.buffer.set_caret(editor.buffer.caret(), false);
+        full.ensure_layout(fonts, 2.0);
+        assert_eq!(editor.layout.line_kinds, full.layout.line_kinds);
+        assert_eq!(editor.layout.line_texts, full.layout.line_texts);
+        assert_eq!(editor.layout.line_first_row, full.layout.line_first_row);
+        assert_eq!(editor.layout.total_height, full.layout.total_height);
+        assert_eq!(editor.layout.tables, full.layout.tables);
+        for (a, b) in editor.layout.table_metrics.iter().zip(&full.layout.table_metrics) {
+            assert_eq!((&a.editable_lines, a.top_y, a.bottom_y), (&b.editable_lines, b.top_y, b.bottom_y));
+        }
+        assert_eq!(editor.layout.rows.len(), full.layout.rows.len());
+        for (a, b) in editor.layout.rows.iter().zip(&full.layout.rows) {
+            assert_eq!((a.line_idx, &a.byte_range, a.y, a.height), (b.line_idx, &b.byte_range, b.y, b.height));
+            assert_eq!(editor.hit_test(fonts, 92.0, a.y + 1.0), full.hit_test(fonts, 92.0, b.y + 1.0));
+        }
+        assert_eq!(editor.outline(), full.outline());
+        assert_eq!(editor.compute_ime_caret_rect(fonts), full.compute_ime_caret_rect(fonts));
+    }
+
+    /// 校验中英文折行、空行、表格与公式前后的增量位移及结构回退。
+    #[test]
+    fn split_merge_and_tab_wrap_match_full_layout() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = format!("开头\n\n{}尾部\n\n# 标题\n\n|a|b|\n|--|--|\n|1|2|\n\n$$\nx\n$$\n尾声", "长段落 Word ".repeat(12));
+        for mode in [EditorMode::LivePreview, EditorMode::Source] {
+            let mut editor = EditorView::new(&text, Locale::En);
+            editor.mode = mode;
+            editor.ensure_layout(&fonts, 2.0);
+            assert_eq!(editor.layout.table_metrics.is_empty(), mode == EditorMode::Source);
+            let pos = text.find("尾部").unwrap();
+            editor.buffer.set_caret(pos, false);
+            for value in ["\n", "\n\n", "\n# 新标题\n", "\n$$\n", "\n---\n"] {
+                editor.buffer.insert_text(value);
+                compare_with_fresh(&mut editor, &fonts);
+                editor.buffer.set_selection(pos, pos + value.len());
+                editor.buffer.backspace();
+                compare_with_fresh(&mut editor, &fonts);
+            }
+            for width in [800.0, 380.0] {
+                let (old, _, _) = editor.swap_document(crate::buffer::DocumentBuffer::new("其他"), mode, 0.0);
+                editor.ensure_layout(&fonts, 2.0);
+                editor.swap_document(old, mode, 0.0);
+                editor.viewport_size.0 = width;
+                compare_with_fresh(&mut editor, &fonts);
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! In-document Find & Replace bar.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use cpui::{IconName, Key, Ui};
 
@@ -13,7 +14,7 @@ pub struct FindState {
     pub query: String,
     pub replace_query: String,
     pub case_sensitive: bool,
-    pub matches: Vec<Range<usize>>,
+    pub matches: Arc<[Range<usize>]>,
     pub active: Option<usize>,
     pub cache_key: (u64, u64, String, bool),
     pub focus_input: bool,
@@ -27,7 +28,7 @@ impl FindState {
     pub fn close(&mut self) {
         self.open = false;
         self.replace_open = false;
-        self.matches.clear();
+        self.matches = Arc::default();
         self.active = None;
         self.invalidate_cache();
     }
