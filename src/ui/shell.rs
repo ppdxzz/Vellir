@@ -1,5 +1,7 @@
 //! Unified macOS integrated titlebar and quiet status bar.
 
+use std::path::Path;
+
 use cpui::{Align, CursorIcon, IconName, Scrollbar, Ui};
 
 use crate::command::Command;
@@ -16,12 +18,10 @@ pub struct ToolbarProps<'a> {
     pub spec: ThemeSpec,
     pub can_show_sidebar: bool,
     pub show_sidebar: bool,
-    pub doc_name: &'a str,
-    pub is_dirty: bool,
-    pub external_conflict: bool,
     pub mode: EditorMode,
     pub scrolled: bool,
     pub appearance: &'a AppearanceDialogProps<'a>,
+    pub tabs: &'a [TabItemView],
 }
 
 pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Command>) {
@@ -36,6 +36,9 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
         12.0
     };
     let pad_r = insets.right + 12.0;
+    let active = props.tabs.iter().find(|tab| tab.is_active);
+    let single = active.filter(|_| props.tabs.len() == 1);
+    let title_max_w = (ui.window_size().0 - pad_l - pad_r).max(0.0) * 0.40;
 
     let mut palette_resp = None;
 
@@ -73,13 +76,17 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
                     .icon(IconName::Plus)
                     .ghost()
                     .small()
-                    .tooltip(s.new_doc_tip)
+                    .tooltip(if props.tabs.len() > 1 { s.new_tab_tip } else { s.new_doc_tip })
                     .clicked()
                 {
                     out.push(Command::NewDocument);
                 }
 
-                if props.external_conflict
+                if let Some(tab) = single {
+                    show_close_button(ui, tab.id, props.locale, out);
+                }
+
+                if active.is_some_and(|tab| tab.external_conflict)
                     && ui
                         .button(s.reload_btn)
                         .icon(IconName::Refresh)
@@ -94,13 +101,23 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
 
             ui.spacer();
 
-            if in_editor {
-                let dirty_mark = if props.is_dirty { " •" } else { "" };
-                ui.text(format_args!("{}{dirty_mark}", props.doc_name))
-                    .text_sm()
-                    .font_bold()
-                    .text_color(theme.foreground.alpha(0.84))
-                    .truncate();
+            if let Some(tab) = single {
+                ui.key(tab.id, |ui| {
+                    let (_, resp) = ui.row()
+                        .h(26)
+                        .max_w(title_max_w)
+                        .px(7)
+                        .gap(5)
+                        .items_center()
+                        .rounded(5)
+                        .hover(|st| st.bg(theme.muted))
+                        .children_with_response(|ui| show_tab_title(ui, tab, &theme));
+                    handle_tab_actions(ui, &resp, props.tabs, 0, props.locale, out);
+                });
+            } else if let Some(dir) = active.and_then(|tab| duplicate_title_parent(tab, props.tabs)) {
+                ui.row().max_w(title_max_w).children(|ui| {
+                    ui.text(dir.display()).text_sm().text_color(theme.muted_foreground).truncate();
+                });
             }
 
             ui.spacer();
@@ -159,11 +176,11 @@ pub fn show_tab_bar(
     spec: ThemeSpec,
     out: &mut Vec<Command>,
 ) {
-    if tabs.is_empty() {
+    // 欢迎页上仍需保留单个后台标签，用户可以点击它回到文稿。
+    if tabs.is_empty() || matches!(tabs, [tab] if tab.is_active) {
         *last_active_tab_id = None;
         return;
     }
-    let s = locale.strings();
     let theme = spec.ui;
     let total = tabs.len();
     let current_active_id = tabs.iter().find(|t| t.is_active).map(|t| t.id);
@@ -202,12 +219,6 @@ pub fn show_tab_bar(
                             } else {
                                 theme.muted.alpha(0.65)
                             };
-                            let text_color = if tab.is_active {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            };
-
                             let (_, resp) = ui
                                 .row()
                                 .h(26)
@@ -222,135 +233,26 @@ pub fn show_tab_bar(
                                 .rounded(6)
                                 .hover(|st| st.bg(hover_bg))
                                 .children_with_response(|ui| {
-                                    if tab.external_conflict {
-                                        ui.text("•")
-                                            .text_sm()
-                                            .font_bold()
-                                            .text_color(theme.warning);
-                                    } else if tab.is_dirty {
-                                        ui.text("•")
-                                            .text_sm()
-                                            .font_bold()
-                                            .text_color(theme.accent);
-                                    }
-
-                                    if tab.is_active {
-                                        ui.text(&tab.title)
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(text_color)
-                                            .truncate();
-                                    } else {
-                                        ui.text(&tab.title)
-                                            .text_sm()
-                                            .text_color(text_color)
-                                            .truncate();
-                                    }
-
+                                    show_tab_title(ui, tab, &theme);
                                     ui.spacer();
-
-                                    if ui
-                                        .button("")
-                                        .icon(IconName::Close)
-                                        .ghost()
-                                        .small()
-                                        .tooltip(s.close_tab_tip)
-                                        .clicked()
-                                    {
-                                        out.push(Command::CloseTab(tab.id));
-                                    }
+                                    show_close_button(ui, tab.id, locale, out);
                                 });
 
                             if active_changed && tab.is_active {
                                 ui.scroll_into_view(&resp);
                             }
-                            if resp.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
-                            }
-                            if resp.middle_clicked() {
-                                out.push(Command::CloseTab(tab.id));
-                            } else if resp.double_clicked() {
-                                out.push(Command::RenameTab(tab.id));
-                            } else if resp.clicked() && !tab.is_active {
-                                out.push(Command::SwitchTab(tab.id));
-                            }
-
-                            ui.context_menu(&resp).children(|ui| {
-                                if ui
-                                    .menu_item(s.ctx_close_tab)
-                                    .icon(IconName::Close)
-                                    .clicked()
-                                {
-                                    out.push(Command::CloseTab(tab.id));
-                                }
-                                if total > 1
-                                    && ui.menu_item(s.ctx_close_other_tabs).clicked()
-                                {
-                                    out.push(Command::CloseOtherTabs(tab.id));
-                                }
-                                if idx + 1 < total
-                                    && ui.menu_item(s.ctx_close_tabs_right).clicked()
-                                {
-                                    out.push(Command::CloseTabsToRight(tab.id));
-                                }
-                                ui.menu_separator();
-                                if let Some(ref path) = tab.file_path {
-                                    if ui
-                                        .menu_item(s.ctx_rename)
-                                        .icon(IconName::Edit)
-                                        .clicked()
-                                    {
-                                        out.push(Command::RenameTab(tab.id));
-                                    }
-                                    if ui
-                                        .menu_item(s.ctx_reveal_finder)
-                                        .icon(IconName::ExternalLink)
-                                        .clicked()
-                                    {
-                                        out.push(Command::RevealInFinder(path.clone()));
-                                    }
-                                    if ui
-                                        .menu_item(s.ctx_copy_path)
-                                        .icon(IconName::Copy)
-                                        .clicked()
-                                    {
-                                        out.push(Command::CopyPath(path.clone()));
-                                    }
-                                } else if ui
-                                    .menu_item(s.ctx_save_as)
-                                    .icon(IconName::Save)
-                                    .clicked()
-                                {
-                                    out.push(Command::RenameTab(tab.id));
-                                }
-                            });
+                            handle_tab_actions(ui, &resp, tabs, idx, locale, out);
                         });
                     }
                 });
 
-            ui.row().px(6).gap(2).items_center().children(|ui| {
-                if ui
-                    .button("")
-                    .icon(IconName::Plus)
-                    .ghost()
-                    .small()
-                    .tooltip(s.new_tab_tip)
-                    .clicked()
-                {
-                    out.push(Command::NewDocument);
-                }
-                if total > 1
-                    && ui
-                        .button(format_args!("{total}"))
-                        .icon(IconName::Layers)
-                        .ghost()
-                        .small()
-                        .tooltip(s.all_tabs_tip)
-                        .clicked()
-                {
-                    out.push(Command::OpenAllTabs);
-                }
-            });
+            if total > 1 {
+                ui.row().px(6).items_center().children(|ui| {
+                    if ui.button(format_args!("{total}")).icon(IconName::Layers).ghost().small().tooltip(locale.strings().all_tabs_tip).clicked() {
+                        out.push(Command::OpenAllTabs);
+                    }
+                });
+            }
         });
 
     ui.separator();
@@ -373,7 +275,7 @@ pub fn show_status_bar(ui: &mut Ui<'_>, props: &StatusBarProps<'_>) {
     let theme = props.spec.ui;
     let s = props.locale.strings();
     let show_word_stats = props.approx_win_w >= 680.0;
-    let quiet = theme.muted_foreground.alpha(0.74);
+    let quiet = theme.muted_foreground;
 
     ui.separator();
     ui.row()
@@ -384,9 +286,7 @@ pub fn show_status_bar(ui: &mut Ui<'_>, props: &StatusBarProps<'_>) {
         .items_center()
         .bg(theme.background)
         .children(|ui| {
-            ui.text(format_ln_col(props.locale, props.line, props.col))
-                .text_sm()
-                .text_color(quiet);
+            ui.text(format_ln_col(props.locale, props.line, props.col)).text_sm().text_color(quiet).truncate();
 
             if let Some(notice) = props.notice {
                 let color = match notice.kind {
@@ -395,30 +295,142 @@ pub fn show_status_bar(ui: &mut Ui<'_>, props: &StatusBarProps<'_>) {
                     NoticeKind::Warning => theme.warning,
                     NoticeKind::Error => theme.danger,
                 };
-                ui.text(&notice.text).text_sm().text_color(color).truncate();
+                ui.text(&notice.text).text_sm().text_color(color).truncate().layout_priority(-1.0).tooltip(&notice.text);
             }
 
             ui.spacer();
 
             if props.typography.focus_mode {
-                ui.text(s.focus_badge)
-                    .text_sm()
-                    .text_color(theme.accent.alpha(0.88));
+                ui.text(s.focus_badge).text_sm().text_color(theme.accent).truncate();
             }
             if props.typography.typewriter_mode {
-                ui.text(s.typewriter_badge)
-                    .text_sm()
-                    .text_color(theme.accent.alpha(0.88));
+                ui.text(s.typewriter_badge).text_sm().text_color(theme.accent).truncate();
             }
 
             if show_word_stats {
-                ui.text(format_word_stats(props.locale, props.words, props.chars))
-                    .text_sm()
-                    .text_color(quiet);
+                ui.text(format_word_stats(props.locale, props.words, props.chars)).text_sm().text_color(quiet).truncate();
             }
 
-            ui.text(props.mode.label(props.locale))
-                .text_sm()
-                .text_color(quiet);
+            ui.text(props.mode.label(props.locale)).text_sm().text_color(quiet).truncate();
         });
+}
+
+// 仅在文件同名时显示当前文稿所在目录，避免额外构造完整路径字符串。
+fn duplicate_title_parent<'a>(active: &'a TabItemView, tabs: &[TabItemView]) -> Option<&'a Path> {
+    let parent = active.file_path.as_deref()?.parent()?;
+    let mut depth = 0;
+    for tab in tabs {
+        if tab.id != active.id && tab.title == active.title && let Some(other) = tab.file_path.as_deref().and_then(Path::parent) {
+            // 两个项目都有 docs 等同名目录时，向前多显示一级即可区分。
+            let shared = parent.components().rev().zip(other.components().rev()).take_while(|(a, b)| a == b).count();
+            depth = depth.max(shared + 1);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let prefix = parent.ancestors().nth(depth);
+    Some(prefix.and_then(|base| parent.strip_prefix(base).ok()).unwrap_or(parent))
+}
+
+// 标题和标签共用状态标记，磁盘冲突与本地未保存可以同时出现。
+fn show_tab_title(ui: &mut Ui<'_>, tab: &TabItemView, theme: &cpui::Theme) {
+    if tab.is_dirty {
+        ui.text("•").text_sm().font_bold().text_color(theme.accent);
+    }
+    if tab.external_conflict {
+        ui.text("!").text_sm().font_bold().text_color(theme.warning);
+    }
+    let title = ui.text(&tab.title).text_sm().truncate();
+    if tab.is_active {
+        title.font_semibold().text_color(theme.foreground);
+    } else {
+        title.text_color(theme.muted_foreground);
+    }
+}
+
+// 标题栏和标签行的关闭按钮都通过原命令执行未保存检查。
+fn show_close_button(ui: &mut Ui<'_>, id: u64, locale: Locale, out: &mut Vec<Command>) {
+    if ui.button("").icon(IconName::Close).ghost().small().tooltip(locale.strings().close_tab_tip).clicked() {
+        out.push(Command::CloseTab(id));
+    }
+}
+
+// 复用标签的鼠标操作和上下文菜单，单文稿收起标签行时保留全部入口。
+fn handle_tab_actions(ui: &mut Ui<'_>, resp: &cpui::Response, tabs: &[TabItemView], idx: usize, locale: Locale, out: &mut Vec<Command>) {
+    let tab = &tabs[idx];
+    let total = tabs.len();
+    let s = locale.strings();
+    if tab.external_conflict {
+        ui.tooltip(resp, s.notice_changed_on_disk);
+    }
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if resp.middle_clicked() {
+        out.push(Command::CloseTab(tab.id));
+    } else if resp.double_clicked() {
+        out.push(Command::RenameTab(tab.id));
+    } else if resp.clicked() && !tab.is_active {
+        out.push(Command::SwitchTab(tab.id));
+    }
+
+    ui.context_menu(resp).children(|ui| {
+        if ui.menu_item(s.ctx_close_tab).icon(IconName::Close).clicked() {
+            out.push(Command::CloseTab(tab.id));
+        }
+        if total > 1 && ui.menu_item(s.ctx_close_other_tabs).clicked() {
+            out.push(Command::CloseOtherTabs(tab.id));
+        }
+        if idx + 1 < total && ui.menu_item(s.ctx_close_tabs_right).clicked() {
+            out.push(Command::CloseTabsToRight(tab.id));
+        }
+        ui.menu_separator();
+        if let Some(ref path) = tab.file_path {
+            if ui.menu_item(s.ctx_rename).icon(IconName::Edit).clicked() {
+                out.push(Command::RenameTab(tab.id));
+            }
+            if ui.menu_item(s.ctx_reveal_finder).icon(IconName::ExternalLink).clicked() {
+                out.push(Command::RevealInFinder(path.clone()));
+            }
+            if ui.menu_item(s.ctx_copy_path).icon(IconName::Copy).clicked() {
+                out.push(Command::CopyPath(path.clone()));
+            }
+        } else if ui.menu_item(s.ctx_save_as).icon(IconName::Save).clicked() {
+            out.push(Command::RenameTab(tab.id));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 同名文件只展示足以区分它们的目录，切换文稿后不保留上一个目录。
+    #[test]
+    fn title_disambiguates_files_with_matching_parent_names() {
+        let mut tabs = vec![TabItemView {
+            id: 1,
+            title: "notes.md".into(),
+            subtitle: None,
+            file_path: Some("work/red/docs/notes.md".into()),
+            is_active: true,
+            is_dirty: false,
+            external_conflict: false,
+            word_count: 0,
+        }];
+        assert_eq!(duplicate_title_parent(&tabs[0], &tabs), None);
+        tabs.push(TabItemView {
+            id: 2,
+            file_path: Some("work/blue/docs/notes.md".into()),
+            is_active: false,
+            ..tabs[0].clone()
+        });
+        assert_eq!(duplicate_title_parent(&tabs[0], &tabs), Some(Path::new("red/docs")));
+        assert_eq!(duplicate_title_parent(&tabs[1], &tabs), Some(Path::new("blue/docs")));
+        tabs[1].file_path = Some("work/blue/notes.md".into());
+        assert_eq!(duplicate_title_parent(&tabs[0], &tabs), Some(Path::new("docs")));
+        tabs[1].title = "other.md".into();
+        assert_eq!(duplicate_title_parent(&tabs[0], &tabs), None);
+    }
 }

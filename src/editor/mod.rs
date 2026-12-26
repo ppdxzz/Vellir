@@ -243,9 +243,11 @@ pub struct EditorView {
     viewport_size: (f32, f32),
     paint_revision: u64,
     need_scroll_to_caret: bool,
-    pending_scroll_anchor_line: Option<usize>,
+    pending_scroll_anchor: Option<(usize, usize, f32)>,
     request_initial_focus: bool,
     previous_wrap: Option<layout::WrapCache>,
+    preferred_x: Option<f32>,
+    pending_jump_line: Option<usize>,
 }
 
 impl EditorView {
@@ -286,9 +288,11 @@ impl EditorView {
             viewport_size: (800.0, 600.0),
             paint_revision: 1,
             need_scroll_to_caret: false,
-            pending_scroll_anchor_line: None,
+            pending_scroll_anchor: None,
             request_initial_focus: true,
             previous_wrap: None,
+            preferred_x: None,
+            pending_jump_line: None,
         }
     }
 
@@ -298,10 +302,6 @@ impl EditorView {
 
     pub fn is_focused(&self) -> bool {
         self.focused
-    }
-
-    pub fn viewport_width(&self) -> f32 {
-        self.viewport_size.0
     }
 
     pub fn set_locale(&mut self, locale: Locale) {
@@ -323,7 +323,7 @@ impl EditorView {
             if self.typography.column_width != typography.column_width
                 || self.typography.line_spacing != typography.line_spacing
             {
-                self.pending_scroll_anchor_line = self.top_visible_line();
+                self.pending_scroll_anchor = self.scroll_anchor();
             }
             self.typography = typography;
             if self.typography.typewriter_mode {
@@ -345,19 +345,22 @@ impl EditorView {
         }
     }
 
-    fn top_visible_line(&self) -> Option<usize> {
+    /// 记录视口顶部所见的原文字节和行内偏移，切模式和缩放时保持阅读位置。
+    fn scroll_anchor(&self) -> Option<(usize, usize, f32)> {
+        if self.layout.doc_id != self.buffer.doc_id() || self.layout.doc_version != self.buffer.version() {
+            return None;
+        }
         let start = self.first_visible_row_idx(self.scroll_y);
-        self.layout.rows[start..]
-            .iter()
-            .find(|r| r.height > 0.0 && r.y + r.height >= self.scroll_y)
-            .map(|r| r.line_idx)
+        self.layout.rows[start..].iter()
+            .find(|r| r.height > 0.0 && r.y + r.height > self.scroll_y)
+            .map(|r| (r.line_idx, r.byte_range.start, r.y - self.scroll_y))
     }
 
     pub fn adjust_font_scale(&mut self, delta: f32) -> u32 {
         let next = ((self.font_scale + delta) * 10.0).round() / 10.0;
         let clamped = next.clamp(0.8, 1.5);
         if (clamped - self.font_scale).abs() > 0.005 {
-            self.pending_scroll_anchor_line = self.top_visible_line();
+            self.pending_scroll_anchor = self.scroll_anchor();
             self.font_scale = clamped;
             self.bump_paint();
         }
@@ -366,7 +369,7 @@ impl EditorView {
 
     pub fn reset_font_scale(&mut self) -> u32 {
         if (self.font_scale - 1.0).abs() > 0.005 {
-            self.pending_scroll_anchor_line = self.top_visible_line();
+            self.pending_scroll_anchor = self.scroll_anchor();
             self.font_scale = 1.0;
             self.bump_paint();
         }
@@ -382,6 +385,9 @@ impl EditorView {
     }
 
     pub fn reveal_byte_range(&mut self, range: Range<usize>) {
+        self.preferred_x = None;
+        self.pending_jump_line = None;
+        self.pending_scroll_anchor = None;
         self.table_selection = None;
         self.buffer.set_selection(range.start, range.end);
         self.need_scroll_to_caret = true;
@@ -423,6 +429,10 @@ impl EditorView {
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
+        self.preferred_x = None;
+        self.pending_jump_line = None;
+        self.pending_scroll_anchor = None;
+        self.need_scroll_to_caret = false;
         self.bump_paint();
     }
 
@@ -433,6 +443,10 @@ impl EditorView {
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
+        self.preferred_x = None;
+        self.pending_jump_line = None;
+        self.pending_scroll_anchor = None;
+        self.need_scroll_to_caret = false;
         self.bump_paint();
     }
 
@@ -451,7 +465,9 @@ impl EditorView {
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
-        self.pending_scroll_anchor_line = None;
+        self.preferred_x = None;
+        self.pending_jump_line = None;
+        self.pending_scroll_anchor = None;
         self.need_scroll_to_caret = false;
         self.search_matches = Arc::default();
         self.active_search_match = None;
@@ -468,6 +484,7 @@ impl EditorView {
             let s = range.start + byte_start_in_line;
             let e = s + byte_len;
             self.buffer.set_selection(s, e);
+            self.pending_jump_line = None;
             self.need_scroll_to_caret = true;
             self.bump_paint();
         }
@@ -475,9 +492,11 @@ impl EditorView {
 
     pub fn set_mode(&mut self, mode: EditorMode) {
         if self.mode != mode {
+            self.pending_scroll_anchor = self.scroll_anchor();
+            self.preferred_x = None;
             self.mode = mode;
             self.table_selection = None;
-            self.need_scroll_to_caret = true;
+            self.need_scroll_to_caret = false;
             self.bump_paint();
         }
     }
@@ -577,8 +596,19 @@ impl EditorView {
 
     pub fn jump_to_line(&mut self, line_idx: usize) {
         self.table_selection = None;
+        self.preferred_x = None;
+        self.pending_scroll_anchor = None;
+        self.need_scroll_to_caret = false;
         let clamped = line_idx.min(self.buffer.line_count().saturating_sub(1));
         let range = self.buffer.line_content_byte_range(clamped);
+        // 切换文稿后先定位原文，首帧排版完成后再使用新文稿的前缀和行高。
+        if self.layout.doc_id != self.buffer.doc_id() || self.layout.doc_version != self.buffer.version() || self.layout.mode != self.mode {
+            self.buffer.set_caret(range.start, false);
+            self.pending_jump_line = Some(clamped);
+            self.bump_paint();
+            return;
+        }
+        self.pending_jump_line = None;
         let prefix = if self.mode == EditorMode::LivePreview {
             self.layout
                 .line_kinds
@@ -592,7 +622,7 @@ impl EditorView {
         if let Some(&row_idx) = self.layout.line_first_row.get(clamped)
             && let Some(row) = self.layout.rows.get(row_idx)
         {
-            let target = (row.y - 36.0).max(0.0);
+            let target = (row.y - TOP_PADDING).max(0.0);
             self.scroll_y = target.min(self.max_scroll());
         } else {
             self.need_scroll_to_caret = true;
@@ -659,6 +689,7 @@ impl EditorView {
 
         let waker = ui.waker();
         self.ensure_layout(ui.font_system(), ui.scale_factor());
+        self.restore_scroll_position();
 
         // Track hover over floating table toolbar buttons, code Copy buttons, task checkboxes,
         // and Cmd+hover WikiLinks ONLY when the pointer is actually over the editor canvas
@@ -744,12 +775,6 @@ impl EditorView {
 
         self.ensure_layout(ui.font_system(), ui.scale_factor());
 
-        if let Some(anchor_line) = self.pending_scroll_anchor_line.take()
-            && let Some(&row_idx) = self.layout.line_first_row.get(anchor_line)
-            && let Some(row) = self.layout.rows.get(row_idx)
-        {
-            self.scroll_y = (row.y - TOP_PADDING).max(0.0);
-        }
         if std::mem::take(&mut self.need_scroll_to_caret) {
             self.scroll_caret_into_view();
         }
@@ -774,6 +799,56 @@ impl EditorView {
         if self.images.clear_resolution_cache() && self.layout.doc_id == self.buffer.doc_id() {
             self.layout.doc_version = 0;
             self.bump_paint();
+        }
+    }
+
+    /// 插入独立 Markdown 块，保留原选区及所在行，表格内操作落在整张表之后。
+    pub fn insert_block(&mut self, template: &str) {
+        let template = template.trim_matches(['\r', '\n']);
+        if template.is_empty() || !self.preedit.is_empty() {
+            return;
+        }
+        let (mut line, _) = self.buffer.byte_to_line_col(self.buffer.selection_range().end);
+        let line_count = self.buffer.line_count();
+        if self.layout.doc_id == self.buffer.doc_id() && self.layout.doc_version == self.buffer.version() {
+            if let Some(LineKind::TableRow { table_id, .. }) = self.layout.line_kinds.get(line) {
+                line = self.layout.tables[*table_id].last_line;
+            }
+        } else if crate::markdown::looks_like_table_row(&self.buffer.line_text(line)) {
+            // 本帧刚编辑过，旧布局尚未更新，只向后检查连续的表格行。
+            while line + 1 < line_count && crate::markdown::looks_like_table_row(&self.buffer.line_text(line + 1)) {
+                line += 1;
+            }
+        }
+        let range = self.buffer.line_content_byte_range(line);
+        let before = if !range.is_empty() {
+            "\n\n"
+        } else if line > 0 && !self.buffer.line_content_byte_range(line - 1).is_empty() {
+            "\n"
+        } else {
+            ""
+        };
+        let after = if line + 1 < line_count && !self.buffer.line_content_byte_range(line + 1).is_empty() { "\n" } else { "" };
+        self.buffer.replace_range(range.end..range.end, &format!("{before}{template}{after}"));
+        self.table_selection = None;
+        self.preferred_x = None;
+        self.pending_jump_line = None;
+        self.pending_scroll_anchor = None;
+        self.need_scroll_to_caret = true;
+        self.request_focus();
+        self.bump_paint();
+    }
+
+    /// 在新布局上恢复顶部折行，遇到折叠块或表格分隔行则定位到前一可见行。
+    fn restore_scroll_position(&mut self) {
+        if let Some(line) = self.pending_jump_line.take() {
+            self.jump_to_line(line);
+        } else if let Some((line, byte, offset)) = self.pending_scroll_anchor.take()
+            && let Some(index) = self.visual_row_index(line, byte)
+            && let Some(row) = self.layout.rows[..=index].iter().rev().find(|row| row.height > 0.0)
+        {
+            // 高图片或公式切换为单行源码时，偏移不能越过目标行底部。
+            self.scroll_y = (row.y - offset.max(1.0 - row.height)).clamp(0.0, self.max_scroll());
         }
     }
 }

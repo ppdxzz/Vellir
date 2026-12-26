@@ -3,7 +3,7 @@
 //! Coordinates `AppConfig`, `ThemeRegistry`, `Workspace`, multi-tab `TabSession`s,
 //! shared `EditorView`, and declarative `ui::*` views via the unified `Command` bus.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use cpui::{App, FileDialog, FileDialogOutcome, Frame, Key, KeyCode, Rect, Shortcut, Ui, Window};
@@ -21,7 +21,7 @@ use crate::theme::{AppearanceMode, ThemeRegistry, ThemeSpec};
 use crate::ui::find_bar::{FindState, show_find_bar};
 use crate::ui::overlays::{
     AllTabsState, AppearanceDialogProps, ConflictDecision, DeleteConfirmState, PathPromptKind,
-    PathPromptState, QuickOpenState, UnsavedDecision, paint_theme_swatch, show_all_tabs_dialog,
+    PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision, paint_theme_swatch, show_all_tabs_dialog,
     show_appearance_dialog, show_conflict_dialog, show_delete_confirm_dialog,
     show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog,
 };
@@ -47,7 +47,7 @@ tags: [rust, markdown, cpui, obsidian]
 Vellir 是一款基于 **纯 Rust + CPUI** 构建的现代极简本地 Markdown 编辑器——零 WebView、无 Electron 负担、原生 CPU 渲染。
 
 > [!TIP] 轻快、克制、本地优先
-> 支持 4 套现代极简主题（含 **Vue 翠绿** 与 **Vue Dark 深翠**）以及自定义 `.theme` 主题，点击右上角 `Aa` 或按 `Cmd + ,` 随时切换外观、页宽、行距、专注模式与打字机模式。
+> 支持 4 套现代极简主题（含 **Vue 翠绿** 与 **Vue Dark 深翠**）以及自定义 `.theme` 主题，点击右上角的调色板或按 `Cmd + ,` 随时切换外观、页宽、行距、专注模式与打字机模式。
 
 ## 核心亮点
 
@@ -61,7 +61,9 @@ Vellir 是一款基于 **纯 Rust + CPUI** 构建的现代极简本地 Markdown 
    - `Cmd + T` / `Cmd + W`：新建 / 关闭标签页；`Cmd + Shift + [` / `]` 切换标签页；`Cmd + Shift + \` 查看所有标签页
    - `Cmd + ,`：外观与排版设置（主题 / 页宽 / 行距 / 专注与打字机模式）
    - `Cmd + F` / `Cmd + Option + F`：文内查找 / 查找替换；`Cmd + Shift + G`：工作区全文搜索
-   - `Cmd + P`：模糊快搜切换当前目录或 Vault 内的任意 `.md` 文件
+   - `Cmd + P`：切换已打开、最近使用或工作区内的文稿，输入 `#` 跳转到当前文稿的标题
+   - `Cmd + [` / `Cmd + ]`：在跳转位置间后退 / 前进
+   - 从「格式 → 快速插入」添加表格、公式或提示块
    - `Cmd + Shift + F` / `Cmd + Shift + T`：专注模式 / 打字机模式
    - `Cmd + Shift + E` / `Cmd + Shift + P`：导出独立 HTML / 打印并保存 PDF
    - `Cmd + /` / `Cmd + \`：切换源码模式 / 开关侧边栏
@@ -121,6 +123,17 @@ struct ExportSnapshot {
     workspace: Option<PathBuf>,
 }
 
+/// 跳转位置只引用标签和文内坐标，改名后仍可定位，不保存路径或正文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JumpLocation {
+    tab_id: u64,
+    line: usize,
+    col: usize,
+    len: usize,
+    doc_id: u64,
+    version: u64,
+}
+
 pub struct VellirApp {
     config: AppConfig,
     themes: ThemeRegistry,
@@ -159,6 +172,9 @@ pub struct VellirApp {
     pending_export: Option<ExportSnapshot>,
     export_job: Option<ExportJob>,
     print_preview: Option<PrintPreview>,
+    back: VecDeque<JumpLocation>,
+    forward: VecDeque<JumpLocation>,
+    find_origin: Option<JumpLocation>,
 }
 
 impl VellirApp {
@@ -209,6 +225,9 @@ impl VellirApp {
             pending_export: None,
             export_job: None,
             print_preview: None,
+            back: VecDeque::new(),
+            forward: VecDeque::new(),
+            find_origin: None,
         };
 
         if let Some(p) = initial_path {
@@ -247,6 +266,7 @@ impl VellirApp {
         let Some(idx) = self.tabs.take_active_for_stash() else {
             return;
         };
+        self.find_origin = None;
         let (buf, mode, scroll_y) = self.editor.swap_document(
             DocumentBuffer::new(""),
             crate::editor::EditorMode::LivePreview,
@@ -449,9 +469,9 @@ impl VellirApp {
 
         self.close_find_bar();
         if reuse_active && let Some(tab) = self.tabs.active_tab_mut() {
-            tab.session.reset_untitled();
-            tab.title_override = Some(guide_title);
-            tab.is_guide = true;
+            let old_id = tab.id;
+            *tab = TabSession::new_active_guide(guide_title);
+            self.forget_tab_positions(old_id);
             self.tabs.bump_revision();
         } else {
             self.stash_active_tab();
@@ -479,9 +499,9 @@ impl VellirApp {
                 let reuse_active = self.tabs.active_is_pristine_untitled(&self.editor.buffer);
                 let mtime = self.watcher.watch(Some(&path));
                 if reuse_active && let Some(tab) = self.tabs.active_tab_mut() {
-                    tab.session.bind_file(path.clone(), mtime);
-                    tab.title_override = None;
-                    tab.is_guide = false;
+                    let old_id = tab.id;
+                    *tab = TabSession::new_active_file(path.clone(), mtime);
+                    self.forget_tab_positions(old_id);
                     self.tabs.bump_revision();
                 } else {
                     self.stash_active_tab();
@@ -519,6 +539,7 @@ impl VellirApp {
         let Some((was_active, next_idx)) = self.tabs.remove_by_id(tab_id) else {
             return;
         };
+        self.forget_tab_positions(tab_id);
         if was_active {
             if let Some(next) = next_idx {
                 self.mount_tab(next);
@@ -854,9 +875,10 @@ impl VellirApp {
                 byte_start,
                 byte_len,
             } => {
+                let from = self.jump_location();
                 if self.open_file_path(path) {
-                    self.editor
-                        .jump_to_line_and_select(line_idx, byte_start, byte_len);
+                    self.editor.jump_to_line_and_select(line_idx, byte_start, byte_len);
+                    self.record_jump(from);
                 }
             }
             Command::OpenFolder(dir) => {
@@ -1207,6 +1229,35 @@ impl VellirApp {
                     );
                 }
             }
+            Command::JumpToLine(line) => {
+                if self.view == AppView::Editor {
+                    let from = self.jump_location();
+                    self.editor.jump_to_line(line);
+                    self.editor.request_focus();
+                    self.record_jump(from);
+                }
+            }
+            Command::JumpToTab(id) => {
+                let from = self.jump_location();
+                self.switch_tab_by_id(id);
+                self.record_jump(from);
+            }
+            Command::JumpToFile(path) => {
+                let from = self.jump_location();
+                if self.open_file_path(path) {
+                    self.record_jump(from);
+                }
+            }
+            Command::NavigateBack | Command::NavigateForward => {
+                if !ui.is_dialog_open("quick_open") && !ui.is_dialog_open("all_tabs") && !ui.is_dialog_open("path_prompt") && !ui.is_dialog_open("delete_confirm") && !ui.is_dialog_open("appearance") {
+                    self.navigate(matches!(cmd, Command::NavigateForward));
+                }
+            }
+            Command::InsertBlock(template) => {
+                if self.view == AppView::Editor && self.editor.is_focused() {
+                    self.editor.insert_block(template);
+                }
+            }
         }
     }
 
@@ -1220,6 +1271,12 @@ impl VellirApp {
             out.push(Command::PrevTab);
         } else if ui.shortcut_pressed(Shortcut::new(KeyCode::Named(Key::Tab)).ctrl()) {
             out.push(Command::NextTab);
+        }
+
+        if ui.input().back {
+            out.push(Command::NavigateBack);
+        } else if ui.input().forward {
+            out.push(Command::NavigateForward);
         }
 
         // On macOS, native `NSMenuItem` key equivalents handle all top-menu shortcuts directly
@@ -1336,6 +1393,9 @@ impl VellirApp {
     }
 
     fn open_find_bar(&mut self, with_replace: bool) {
+        if !self.find.open {
+            self.find_origin = self.jump_location();
+        }
         self.find.open = true;
         self.find.replace_open = with_replace;
         self.find.focus_input = true;
@@ -1349,6 +1409,7 @@ impl VellirApp {
     }
 
     fn close_find_bar(&mut self) {
+        self.find_origin = None;
         self.find.close();
         self.editor.set_search_highlights(Default::default(), None);
         if self.view == AppView::Editor {
@@ -1382,6 +1443,9 @@ impl VellirApp {
                 if jump_to_nearest {
                     let r = self.find.matches[idx].clone();
                     self.editor.reveal_byte_range(r);
+                    if let Some(from) = self.find_origin.take() {
+                        self.record_jump(Some(from));
+                    }
                 }
             }
             self.editor
@@ -1400,9 +1464,11 @@ impl VellirApp {
             Some(i) => (i + len - 1) % len,
             None => 0,
         };
+        let from = self.jump_location();
         self.find.active = Some(next);
         let range = self.find.matches[next].clone();
         self.editor.reveal_byte_range(range);
+        self.record_jump(from);
         self.editor
             .set_search_highlights(self.find.matches.clone(), self.find.active);
     }
@@ -1606,6 +1672,68 @@ impl VellirApp {
             Err(err) => self.set_notice(format!("{failed}{err}"), NoticeKind::Error),
         }
     }
+
+    /// 仅在主动跳转时读取光标，单行搜索选区随历史一起恢复。
+    fn jump_location(&self) -> Option<JumpLocation> {
+        let tab_id = self.tabs.active_tab()?.id;
+        let buffer = &self.editor.buffer;
+        let selection = buffer.selection_range();
+        let (line, col) = buffer.byte_to_line_col(buffer.caret());
+        let len = if selection.end == buffer.caret() && selection.len() <= col { selection.len() } else { 0 };
+        Some(JumpLocation { tab_id, line, col, len, doc_id: buffer.doc_id(), version: buffer.version() })
+    }
+
+    /// 取消、失败和原地跳转都不占用历史。每个窗口只保留最近 64 个位置。
+    fn record_jump(&mut self, from: Option<JumpLocation>) {
+        let Some(origin) = from else {
+            return;
+        };
+        if self.jump_location() == from || self.tabs.index_by_id(origin.tab_id).is_none() {
+            return;
+        }
+        self.forward.clear();
+        if self.back.back() != Some(&origin) {
+            if self.back.len() == 64 {
+                self.back.pop_front();
+            }
+            self.back.push_back(origin);
+        }
+    }
+
+    /// 后退与前进复用现有标签。文稿缩短时限制行列范围，字符边界由缓冲区校正。
+    fn navigate(&mut self, forward: bool) {
+        let Some(current) = self.jump_location() else {
+            return;
+        };
+        let (source, destination) = if forward { (&mut self.forward, &mut self.back) } else { (&mut self.back, &mut self.forward) };
+        while let Some(target) = source.pop_back() {
+            if target == current {
+                continue;
+            }
+            let Some(index) = self.tabs.index_by_id(target.tab_id) else {
+                continue;
+            };
+            destination.push_back(current);
+            self.mount_tab(index);
+            let buffer = &self.editor.buffer;
+            let line = buffer.line_content_byte_range(target.line);
+            let end = if target.line < buffer.line_count() { line.start + target.col.min(line.len()) } else { buffer.len_bytes() };
+            // 原文已修改或重载时仅恢复光标，旧选区可能对应完全不同的内容。
+            let start = if target.doc_id == buffer.doc_id() && target.version == buffer.version() { end - target.len } else { end };
+            self.editor.reveal_byte_range(start..end);
+            self.editor.request_focus();
+            return;
+        }
+    }
+
+    /// 关闭或复用空白标签时清理历史，避免错误跳转到新文稿。
+    fn forget_tab_positions(&mut self, tab_id: u64) {
+        self.back.retain(|pos| pos.tab_id != tab_id);
+        self.forward.retain(|pos| pos.tab_id != tab_id);
+        if self.find_origin.is_some_and(|pos| pos.tab_id == tab_id) {
+            self.find_origin = None;
+        }
+    }
 }
 
 impl App for VellirApp {
@@ -1640,9 +1768,6 @@ impl App for VellirApp {
 
         let doc_label = self.active_doc_label();
         let active_dirty = self.view == AppView::Editor && self.editor.buffer.is_dirty();
-        let active_conflict = self
-            .active_session()
-            .is_some_and(|s| s.external_conflict);
 
         if self.view == AppView::Editor {
             let dirty_prefix = if active_dirty { "• " } else { "" };
@@ -1690,6 +1815,7 @@ impl App for VellirApp {
             HashSet::new()
         };
         let active_file_cloned = self.active_file_path().cloned();
+        let tab_revision = self.tabs.revision();
         let tab_views = self.tabs.views(
             self.view,
             locale,
@@ -1724,9 +1850,7 @@ impl App for VellirApp {
                         spec: active_spec,
                         can_show_sidebar,
                         show_sidebar: show_sidebar_now,
-                        doc_name: &doc_label,
-                        is_dirty: active_dirty,
-                        external_conflict: active_conflict,
+                        tabs: tab_views,
                         mode: self.editor.mode,
                         scrolled: self.editor.scroll_y > 2.0,
                         appearance: &appearance_props,
@@ -1800,12 +1924,7 @@ impl App for VellirApp {
 
                 if self.view == AppView::Editor {
                     let (line, col) = self.editor.buffer.caret_line_col_display();
-                    let approx_win_w = self.editor.viewport_width()
-                        + if show_sidebar_now {
-                            self.config.sidebar_width
-                        } else {
-                            0.0
-                        };
+                    let approx_win_w = ui.window_size().0;
                     show_status_bar(
                         ui,
                         &StatusBarProps {
@@ -1835,10 +1954,14 @@ impl App for VellirApp {
             show_quick_open_dialog(
                 ui,
                 &mut self.quick_open,
-                self.workspace.root.is_some(),
-                &self.workspace.flat_files,
-                self.workspace.revision,
-                locale,
+                QuickOpenProps {
+                    workspace: &self.workspace,
+                    tabs: tab_views,
+                    tab_revision,
+                    recent: &self.config.recent_files,
+                    outline: || (self.view == AppView::Editor).then(|| self.editor.outline_arc()),
+                    locale,
+                },
                 &mut commands,
             );
 
@@ -1934,8 +2057,7 @@ impl App for VellirApp {
         }
 
         if let Some(line) = jump_line {
-            self.editor.jump_to_line(line);
-            self.editor.request_focus();
+            commands.push(Command::JumpToLine(line));
         }
         if let Some(dir) = toggle_dir {
             self.workspace.toggle_dir(dir);
@@ -1943,10 +2065,12 @@ impl App for VellirApp {
 
         // Editor async notifications
         if let Some(link) = self.editor.take_pending_link() {
+            let from = self.jump_location();
             match link {
                 LinkTarget::Wiki(target) => self.open_wikilink(&target),
                 LinkTarget::Link(url) => self.open_markdown_link(&url),
             }
+            self.record_jump(from);
         }
         if let Some(notice) = self.editor.take_pending_notice() {
             self.set_notice(notice, NoticeKind::Success);
@@ -2038,6 +2162,8 @@ impl App for VellirApp {
                 column_width: self.config.typography.column_width,
                 line_spacing: self.config.typography.line_spacing,
                 themes_rev: self.themes_rev,
+                can_go_back: self.view == AppView::Editor && !self.back.is_empty(),
+                can_go_forward: self.view == AppView::Editor && !self.forward.is_empty(),
             },
             &self.themes,
         );
@@ -2367,5 +2493,99 @@ mod tests {
         app.refresh_find_matches(false);
         assert_eq!(app.find.matches.len(), 9_999);
         assert_eq!(app.find.active, Some(0));
+    }
+
+    /// 验证工作区命中、改名、历史双向切换、失效行列与关闭清理。
+    #[test]
+    fn jump_history_tracks_tabs_and_clamps_after_edits() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.buffer.insert_text("文稿\n中文内容");
+        let first_id = app.tabs.active_tab().unwrap().id;
+        let from = app.jump_location();
+        app.new_document_now();
+        app.editor.load_text("另一篇文稿\n命中词");
+        app.editor.jump_to_line_and_select(1, 0, "命中".len());
+        app.record_jump(from);
+        assert_eq!(app.back.len(), 1);
+        app.tabs.active_tab_mut().unwrap().title_override = Some("新标题".into());
+        app.navigate(false);
+        assert_eq!(app.tabs.active_tab().unwrap().id, first_id);
+        assert_eq!(app.editor.buffer.caret(), "文稿\n中文内容".len());
+        app.navigate(true);
+        assert_eq!(app.active_doc_label(), "新标题");
+        assert_eq!(app.editor.buffer.selected_text(), "命中");
+        app.navigate(false);
+        let second = app.tabs.get_mut(1).unwrap().stashed_buffer.as_mut().unwrap();
+        second.select_all();
+        second.insert_text("甲");
+        app.navigate(true);
+        assert_eq!(app.editor.buffer.caret(), "甲".len());
+        assert!(!app.editor.buffer.has_selection());
+        app.close_tab_now(first_id);
+        assert!(app.back.is_empty());
+        assert!(app.forward.is_empty());
+    }
+
+    /// 检查连续跳转的容量、原地跳转以及后退后选择不同目标时的前进栈。
+    #[test]
+    fn jump_history_is_bounded_and_drops_abandoned_branch() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.load_text(&"中文\n".repeat(100));
+        for line in 1..=90 {
+            let from = app.jump_location();
+            app.editor.jump_to_line(line);
+            app.record_jump(from);
+        }
+        assert_eq!(app.back.len(), 64);
+        app.navigate(false);
+        assert_eq!(app.jump_location().unwrap().line, 89);
+        app.record_jump(app.jump_location());
+        assert_eq!(app.forward.len(), 1);
+        let from = app.jump_location();
+        app.editor.jump_to_line(3);
+        app.record_jump(from);
+        assert!(app.forward.is_empty());
+        assert_eq!(app.back.len(), 64);
+    }
+
+    /// 使用真实弹窗输入和后退按键验证标题跳转不修改文稿。
+    #[test]
+    fn quick_open_heading_and_back_preserve_document() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.load_text("# 起点\n正文\n\n## 第二节\n正文");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let original = app.jump_location();
+        app.quick_open.open();
+        for _ in 0..4 {
+            ctx.frame(&mut target, &mut app);
+        }
+        ctx.input.preedit = "di er".to_owned();
+        ctx.input.push_key(Key::Down);
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.quick_open.selected, 0);
+        assert_eq!(app.jump_location(), original);
+        ctx.input.preedit.clear();
+        ctx.input.text.push_str("#第二节");
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.jump_location(), original);
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.jump_location().unwrap().line, 3);
+        ctx.input.back = true;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.jump_location(), original);
+        assert!(!app.editor.buffer.is_dirty());
+        ctx.input.forward = true;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.jump_location().unwrap().line, 3);
     }
 }

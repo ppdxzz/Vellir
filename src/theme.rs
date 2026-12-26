@@ -435,10 +435,8 @@ fn paper_spec() -> ThemeSpec {
 }
 
 fn vue_spec() -> ThemeSpec {
-    // Authentic Typora Vue theme: pure white canvas, neutral light-gray chrome & code blocks,
-    // `#34495e` Vue slate prose, `#42b983` emerald accents, `#e96900` iconic Vue orange inline code.
+    // 保留装饰用的亮绿，正文中的链接和行内代码单独使用深色。
     let accent = Color::hex(0x42b983);
-    let accent_deep = Color::hex(0x33a06f);
     let bg = Color::hex(0xffffff);
     let surface = Color::hex(0xf8f8f8);
     let ui = Theme {
@@ -459,9 +457,9 @@ fn vue_spec() -> ThemeSpec {
         heading_rule: Color::hex(0xeaecef),
         quote_bar: accent,
         quote_bg: accent.alpha(0.09),
-        inline_code_fg: Color::hex(0xe96900),
+        inline_code_fg: Color::hex(0xb44b00),
         inline_code_bg: Color::hex(0xf8f8f8),
-        link: accent_deep,
+        link: Color::hex(0x227754),
         highlight_bg: accent.alpha(0.22),
         code: CodePalette {
             background: Color::hex(0xf8f8f8),
@@ -772,5 +770,31 @@ mod tests {
             ThemeKey::from_config_value(&k2.to_config_value(), BuiltinTheme::Paper),
             k2
         );
+    }
+
+    // 按实际相邻背景的相对亮度验证小字对比度，避免装饰色覆盖正文样式。
+    #[test]
+    fn small_text_contrasts_with_its_background() {
+        let luminance = |c: Color| {
+            let [r, g, b] = [c.r, c.g, c.b].map(|v| if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let paper = paper_spec().ui;
+        let graphite = graphite_spec().ui;
+        let vue = vue_spec();
+        for (fg, bg) in [
+            (paper.muted_foreground, paper.background),
+            (graphite.muted_foreground, graphite.background),
+            (vue.link, vue.ui.background),
+            (vue.inline_code_fg, vue.inline_code_bg),
+        ] {
+            let (a, b) = (luminance(fg), luminance(bg));
+            assert_eq!(fg.a, 1.0);
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+        }
     }
 }

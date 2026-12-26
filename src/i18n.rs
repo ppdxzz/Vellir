@@ -134,6 +134,9 @@ pub struct Strings {
     pub quick_open_placeholder: &'static str,
     pub quick_open_need_folder: &'static str,
     pub quick_open_empty: &'static str,
+    pub quick_open_heading_empty: &'static str,
+    pub quick_open_open_tab: &'static str,
+    pub quick_open_recent: &'static str,
 
     // File dialogs
     pub dlg_open_file: &'static str,
@@ -323,10 +326,13 @@ static ZH_CN: Strings = Strings {
     replace_btn: "替换",
     replace_all_btn: "全部",
 
-    quick_open_title: "快速打开文件 (Cmd+P)",
-    quick_open_placeholder: "输入关键词模糊搜索 Markdown 文件…",
-    quick_open_need_folder: "请先打开本地目录 (Cmd+Shift+O) 以启用快搜切换。",
-    quick_open_empty: "未找到匹配的 Markdown 文件",
+    quick_open_title: "快速打开 (Cmd+P)",
+    quick_open_placeholder: "搜索文件，或输入 # 跳转到当前文稿的标题…",
+    quick_open_need_folder: "打开文稿或目录后，可在此快速切换。",
+    quick_open_empty: "未找到匹配的文稿",
+    quick_open_heading_empty: "当前文稿中没有匹配的标题",
+    quick_open_open_tab: "已打开",
+    quick_open_recent: "最近打开",
 
     dlg_open_file: "打开 Markdown 文件",
     dlg_open_folder: "打开本地目录",
@@ -511,10 +517,13 @@ static EN: Strings = Strings {
     replace_btn: "Replace",
     replace_all_btn: "All",
 
-    quick_open_title: "Quick Open File (Cmd+P)",
-    quick_open_placeholder: "Type to fuzzy-search Markdown files…",
-    quick_open_need_folder: "Open a local folder (Cmd+Shift+O) to quick-switch files.",
-    quick_open_empty: "No matching Markdown files",
+    quick_open_title: "Quick Open (Cmd+P)",
+    quick_open_placeholder: "Search files, or type # for headings in this document…",
+    quick_open_need_folder: "Open a document or folder to switch files here.",
+    quick_open_empty: "No matching documents",
+    quick_open_heading_empty: "No matching headings in this document",
+    quick_open_open_tab: "Open",
+    quick_open_recent: "Recent",
 
     dlg_open_file: "Open Markdown File",
     dlg_open_folder: "Open Folder",

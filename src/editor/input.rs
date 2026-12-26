@@ -94,16 +94,13 @@ impl EditorView {
         let Some(cell) = self.active_table_cell() else {
             return false;
         };
-        let Some(table) = self.layout.tables.get(cell.table_id).cloned() else {
+        let Some(table) = self.layout.tables.get(cell.table_id) else {
             return false;
         };
-        let Some(editable_rows) = self
-            .table_metrics(cell.table_id)
-            .map(|m| m.editable_lines.clone())
-        else {
+        let Some(editable_rows) = self.table_metrics(cell.table_id).map(|m| &m.editable_lines) else {
             return false;
         };
-        let Some(pos) = editable_rows.iter().position(|&l| l == cell.line_idx) else {
+        let Ok(pos) = editable_rows.binary_search(&cell.line_idx) else {
             return false;
         };
         if down {
@@ -321,6 +318,10 @@ impl EditorView {
             || self.hovered_link.is_some()
             || (self.mode == EditorMode::LivePreview
                 && self.task_checkbox_line_at(local_x, local_y).is_some());
+
+        if response.pressed() {
+            self.preferred_x = None;
+        }
 
         if response.clicks() == 2 {
             if over_inline_control || self.pointer_drag == PointerDrag::ConsumedByControl {
@@ -649,6 +650,9 @@ impl EditorView {
     pub(super) fn handle_keyboard_and_ime(&mut self, ui: &mut Ui<'_>, response: &Response) {
         let shift = ui.input().shift;
         let mut edited = false;
+        let mut vertical = false;
+        let mut reveal = true;
+        let mut composing = !self.preedit.is_empty();
         let table_sel = if self.mode == EditorMode::LivePreview {
             self.valid_table_selection()
         } else {
@@ -663,7 +667,7 @@ impl EditorView {
         if let Some(ime) = ui.ime_on(response) {
             let preedit = ime.preedit();
             let preedit_cursor = ime.preedit_cursor();
-            let composing_selection = table_sel.is_some() && (!self.preedit.is_empty() || !preedit.is_empty());
+            composing |= !preedit.is_empty();
             if self.preedit != preedit || self.preedit_cursor != preedit_cursor {
                 self.preedit.clear();
                 self.preedit.push_str(preedit);
@@ -672,8 +676,7 @@ impl EditorView {
             }
 
             let committed = ime.text();
-            // 退格、取消等按键可能与输入法更新同帧到达，不能再作用于原选区。
-            if composing_selection && committed.is_empty() {
+            if composing && committed.is_empty() {
                 return;
             }
             let pasted_flag = ime.pasted();
@@ -726,6 +729,16 @@ impl EditorView {
                     }
                 }
             }
+        }
+
+        // 候选词的方向键、取消和提交按键由输入法消费，避免同帧再次移动光标或删除选区。
+        if composing {
+            if edited {
+                self.preferred_x = None;
+                self.need_scroll_to_caret = true;
+                self.bump_paint();
+            }
+            return;
         }
 
         if table_sel.is_some() && ui.key_pressed_on(response, Key::Escape) {
@@ -928,53 +941,29 @@ impl EditorView {
             }
             edited = true;
         }
-        if ui.key_pressed_on(response, Key::Up) {
-            if shift && (table_sel.is_some() || in_live_table.is_some()) {
-                if self.extend_table_selection(-1, 0) {
-                    edited = true;
-                }
-            } else if (table_sel.is_some() || in_live_table.is_some())
-                && !shift
-                && self.navigate_table_vertical(false)
-            {
+        for (key, down) in [(Key::Up, false), (Key::Down, true)] {
+            if !ui.key_pressed_on(response, key) {
+                continue;
+            }
+            let in_table = table_sel.is_some() || in_live_table.is_some();
+            if shift && in_table {
+                edited |= self.extend_table_selection(if down { 1 } else { -1 }, 0);
+            } else if in_table && self.navigate_table_vertical(down) {
                 edited = true;
             } else {
                 self.table_selection = None;
-                self.buffer.move_vertical(-1, shift);
-                if self.mode == EditorMode::LivePreview && !shift {
-                    self.clamp_caret_past_prefix();
-                }
+                reveal = self.move_visual(ui.font_system(), down, false, shift);
+                vertical = true;
                 edited = true;
             }
         }
-        if ui.key_pressed_on(response, Key::Down) {
-            if shift && (table_sel.is_some() || in_live_table.is_some()) {
-                if self.extend_table_selection(1, 0) {
-                    edited = true;
-                }
-            } else if (table_sel.is_some() || in_live_table.is_some())
-                && !shift
-                && self.navigate_table_vertical(true)
-            {
-                edited = true;
-            } else {
+        for (key, down) in [(Key::PageUp, false), (Key::PageDown, true)] {
+            if ui.key_pressed_on(response, key) {
                 self.table_selection = None;
-                self.buffer.move_vertical(1, shift);
-                if self.mode == EditorMode::LivePreview && !shift {
-                    self.clamp_caret_past_prefix();
-                }
+                reveal = self.move_visual(ui.font_system(), down, true, shift);
+                vertical = true;
                 edited = true;
             }
-        }
-        if ui.key_pressed_on(response, Key::PageUp) {
-            self.table_selection = None;
-            self.buffer.move_vertical(-16, shift);
-            edited = true;
-        }
-        if ui.key_pressed_on(response, Key::PageDown) {
-            self.table_selection = None;
-            self.buffer.move_vertical(16, shift);
-            edited = true;
         }
         if ui.key_pressed_on(response, Key::Home) {
             self.table_selection = None;
@@ -1056,7 +1045,10 @@ impl EditorView {
         }
 
         if edited {
-            self.need_scroll_to_caret = true;
+            if !vertical {
+                self.preferred_x = None;
+            }
+            self.need_scroll_to_caret = reveal;
             self.bump_paint();
         }
     }

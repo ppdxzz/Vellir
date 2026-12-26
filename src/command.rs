@@ -49,6 +49,11 @@ pub enum Command {
     CloseFind,
     OpenQuickOpen,
     OpenWorkspaceSearch,
+    JumpToTab(u64),
+    JumpToFile(PathBuf),
+    JumpToLine(usize),
+    NavigateBack,
+    NavigateForward,
 
     // Workspace File Tree CRUD & Helpers
     PromptNewFile(PathBuf),
@@ -66,6 +71,7 @@ pub enum Command {
     FormatWrap(&'static str),
     InsertLink,
     SetHeading(u8),
+    InsertBlock(&'static str),
 
     // View & Writing Flow
     ToggleSidebar,

@@ -11,7 +11,7 @@ use crate::markdown::{
     pad_table_cells, parse_inline_spans, split_table_cells_with_ranges,
 };
 
-use super::inline::{is_cjk_line_start_forbidden, styled_font, wrap_line};
+use super::inline::{adjust_cjk_break, styled_font, wrap_line};
 use super::{ActiveTableCell, EditorMode, EditorView, VisualRow};
 
 pub(super) const TABLE_TOP_GAP: f32 = 20.0;
@@ -446,7 +446,7 @@ where
             }
         }
 
-        let mut break_ci = lo.max(ci + 1);
+        let mut break_ci = adjust_cjk_break(text, &char_offsets, ci, lo.max(ci + 1));
         let break_byte = char_offsets[break_ci];
         let segment = &text[row_start..break_byte];
 
@@ -471,12 +471,6 @@ where
                     break_ci = ci + found_ci;
                 }
             }
-        } else if break_ci < total_chars
-            && break_ci > ci + 1
-            && let Some(next_ch) = text[char_offsets[break_ci]..].chars().next()
-            && is_cjk_line_start_forbidden(next_ch)
-        {
-            break_ci -= 1;
         }
 
         ranges.push(row_start..char_offsets[break_ci]);

@@ -527,6 +527,11 @@ impl TabManager {
 
         &self.cached_views
     }
+
+    /// 快速打开仅在标签结构或活动文稿变化时更新候选。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 #[cfg(test)]

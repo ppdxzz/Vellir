@@ -304,7 +304,7 @@ pub(super) fn wrap_line(
             }
         }
 
-        let mut break_ci = lo.max(ci + 1);
+        let mut break_ci = adjust_cjk_break(text, &char_offsets, ci, lo.max(ci + 1));
         let break_byte = char_offsets[break_ci];
         let segment = &text[row_start..break_byte];
 
@@ -340,13 +340,6 @@ pub(super) fn wrap_line(
                     break_ci = ci + found_ci;
                 }
             }
-        } else if break_ci < total_chars
-            && break_ci > ci + 1
-            && let Some(next_ch) = text[char_offsets[break_ci]..].chars().next()
-            && is_cjk_line_start_forbidden(next_ch)
-        {
-            // CJK Kinsoku: avoid starting a wrapped line with closing punctuation (`。`, `，`, `、`, etc.).
-            break_ci -= 1;
         }
 
         let row_end = char_offsets[break_ci];
@@ -364,8 +357,25 @@ pub(super) fn is_cjk_line_start_forbidden(ch: char) -> bool {
     matches!(
         ch,
         '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | '】' | '》' | '」' | '』' | '”' | '’'
+            | '…' | '〕' | '〉' | '］' | '｝' | '％'
             | '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'
     )
+}
+
+/// 将连续的闭合标点和 Markdown 结束标记连同前一个正文字符移到下一行。
+pub(super) fn adjust_cjk_break(text: &str, offsets: &[usize], start: usize, split: usize) -> usize {
+    let marker = |ch| matches!(ch, '*' | '`' | '~' | '=');
+    let next = text[offsets[split]..].chars().take(4).find(|&ch| !marker(ch));
+    if !next.is_some_and(is_cjk_line_start_forbidden) {
+        return split;
+    }
+    for idx in (start + 1..split).rev() {
+        let ch = text[offsets[idx]..].chars().next().unwrap();
+        if !is_cjk_line_start_forbidden(ch) && !marker(ch) && !ch.is_whitespace() {
+            return idx;
+        }
+    }
+    split
 }
 
 #[cfg(test)]
@@ -435,5 +445,28 @@ mod tests {
         let slice = &line[2..];
         assert!(runs.iter().any(|r| &slice[r.slice_range.clone()] == "斜体" && r.style.italic));
         assert!(runs.iter().any(|r| slice[r.slice_range.clone()].contains("普通列表项") && !r.style.italic));
+    }
+
+    // 连续的闭合标点和隐藏的行内结束标记不应单独落到新行。
+    #[test]
+    fn wrap_keeps_closing_punctuation_with_text() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let font = Font::ui(15.0);
+        for (prefix, tail) in [
+            ("这是中文的最后一句", "。”"),
+            ("请确认这个结果", "？！"),
+            ("混合排版 **最后两个字", "**。”"),
+            ("中文可搭配 WebView", "。”"),
+        ] {
+            let text = format!("{prefix}{tail}");
+            let width = fonts.measure(font, &text[..text.char_indices().next_back().unwrap().0]);
+            let ranges = wrap_line(&fonts, font, &text, 0, width);
+            assert_eq!(ranges.len(), 2);
+            assert_eq!(ranges[0].end, ranges[1].start);
+            let last = &text[ranges[1].clone()];
+            assert!(last.ends_with(tail));
+            assert!(last.len() > tail.len());
+            assert!(fonts.measure(font, last) <= width);
+        }
     }
 }

@@ -36,7 +36,7 @@ pub(super) struct WrapCache {
 
 impl EditorView {
     pub(super) fn ensure_layout(&mut self, fonts: &FontSystem, scale_factor: f32) {
-        let viewport_w = self.viewport_size.0.max(260.0);
+        let viewport_w = self.viewport_size.0.max(1.0);
         let scale = scale_factor.max(1.0);
         let font_rev = fonts.revision();
         let (caret_line, _) = self.buffer.byte_to_line_col(self.buffer.caret());
@@ -103,13 +103,14 @@ impl EditorView {
         let (content_x, content_w) = match self.mode {
             EditorMode::LivePreview => {
                 let max_col = self.typography.column_width.max_px();
-                let w = (viewport_w - HORIZONTAL_MARGIN * 2.0).clamp(280.0, max_col);
-                let x = ((viewport_w - w) * 0.5).max(HORIZONTAL_MARGIN);
-                (x, w)
+                // 按编辑区实际宽度收边，侧栏展开时也保留可用的正文宽度。
+                let margin = (22.0 + (viewport_w - 440.0).max(0.0) * 0.1).min(HORIZONTAL_MARGIN);
+                let w = (viewport_w - margin * 2.0).clamp(1.0, max_col);
+                ((viewport_w - w) * 0.5, w)
             }
             EditorMode::Source => {
-                let x = SOURCE_GUTTER_WIDTH + 18.0;
-                let w = (viewport_w - x - 24.0).max(200.0);
+                let x = (SOURCE_GUTTER_WIDTH + 18.0).min(viewport_w * 0.5);
+                let w = (viewport_w - x - 24.0).max(1.0);
                 (x, w)
             }
         };
@@ -508,7 +509,7 @@ impl EditorView {
         } else {
             0.0
         };
-        let wrap_width = (content_w - indent_px - right_pad).max(120.0);
+        let wrap_width = (content_w - indent_px - right_pad).max(font.size);
 
         let hanging_prefix = if self.mode == EditorMode::LivePreview {
             line_prefix_bytes(kind).min(line_str.len())
@@ -1033,18 +1034,8 @@ impl EditorView {
 
     fn find_caret_row(&self) -> Option<(&VisualRow, usize)> {
         let (caret_line, caret_col) = self.buffer.byte_to_line_col(self.buffer.caret());
-        let first = *self.layout.line_first_row.get(caret_line)?;
-        let mut matched = None;
-        for row in &self.layout.rows[first..] {
-            if row.line_idx != caret_line {
-                break;
-            }
-            if self.caret_is_on_row(row, caret_col) {
-                matched = Some((row, caret_col));
-                break;
-            }
-        }
-        matched.or_else(|| self.layout.rows.get(first).map(|r| (r, caret_col)))
+        let index = self.visual_row_index(caret_line, caret_col)?;
+        Some((&self.layout.rows[index], caret_col))
     }
 
     pub(super) fn compute_ime_caret_rect(&self, fonts: &FontSystem) -> Option<Rect> {
@@ -1260,6 +1251,68 @@ impl EditorView {
         self.bump_paint();
         true
     }
+
+    /// 在指定逻辑行的折行区间内查找光标，软换行的边界归入下一行。
+    pub(super) fn visual_row_index(&self, line: usize, byte: usize) -> Option<usize> {
+        let first = *self.layout.line_first_row.get(line)?;
+        let end = self.layout.line_first_row.get(line + 1).copied().unwrap_or(self.layout.rows.len());
+        let rows = &self.layout.rows[first..end];
+        let offset = rows.partition_point(|row| row.byte_range.end <= byte);
+        Some(first + offset.min(rows.len() - 1))
+    }
+
+    /// 沿视觉行或视口高度上下移动。翻页后若光标已在视口内，就保留翻页后的滚动位置。
+    pub(super) fn move_visual(&mut self, fonts: &FontSystem, down: bool, page: bool, extend: bool) -> bool {
+        if self.layout.doc_id != self.buffer.doc_id() || self.layout.doc_version != self.buffer.version() {
+            self.buffer.move_vertical(if down { 1 } else { -1 }, extend);
+            self.preferred_x = None;
+            return true;
+        }
+        let Some((current, _)) = self.find_caret_row() else {
+            return false;
+        };
+        let goal = self.preferred_x.or_else(|| self.compute_ime_caret_rect(fonts).map(|rect| rect.x)).unwrap_or(current.text_x);
+        let height = self.viewport_size.1;
+        let step = if page { height } else { 0.0 };
+        let center = current.y + current.height * 0.5;
+        let rows = &self.layout.rows;
+        let target = if down {
+            let y = (center + step).max(current.y + current.height);
+            let start = rows.partition_point(|row| row.y + row.height <= y);
+            rows[start..].iter().find(|row| row.height > 0.0)
+        } else {
+            let y = (center - step).min(current.y);
+            let end = rows.partition_point(|row| row.y < y);
+            rows[..end].iter().rev().find(|row| row.height > 0.0)
+        };
+        self.preferred_x = Some(goal);
+        let Some(row) = target else {
+            self.buffer.set_caret(if down { self.buffer.len_bytes() } else { 0 }, extend);
+            if !extend && self.mode == EditorMode::LivePreview {
+                self.clamp_caret_past_prefix();
+            }
+            return true;
+        };
+        let line = self.buffer.line_content_byte_range(row.line_idx);
+        let y = row.y + row.height * 0.5;
+        let mut byte = if row.mermaid.is_some() || row.display_math.as_ref().is_some_and(|math| !math.single_line) {
+            // 键盘先落在块首，避免点击卡片的展开逻辑把光标送回原来的源码行。
+            line.end
+        } else {
+            self.hit_test(fonts, goal, y - self.scroll_y)
+        };
+        if !self.is_last_row_of_line(row) && byte == line.start + row.byte_range.end {
+            // 短折行的末端与下一行共享偏移，退到最后一个完整字符前，避免跳过该行。
+            let text = &self.layout.line_texts[row.line_idx];
+            byte = line.start + text.floor_char_boundary(row.byte_range.end - 1);
+        }
+        self.buffer.set_caret(byte, extend);
+        if page {
+            self.scroll_y = (self.scroll_y + if down { height } else { -height }).clamp(0.0, self.max_scroll());
+            return self.typography.typewriter_mode || y < self.scroll_y || y >= self.scroll_y + height;
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1437,5 +1490,218 @@ mod tests {
                 compare_with_fresh(&mut editor, &fonts);
             }
         }
+    }
+
+    // 使用真实按键事件验证连续移动的目标横坐标、选区和输入法对方向键的优先权。
+    #[test]
+    fn visual_keys_preserve_column_and_respect_preedit_and_tables() {
+        struct Keys(EditorView);
+
+        impl cpui::App for Keys {
+            // 将按键送往当前聚焦的编辑区。
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                self.0.show(ui);
+            }
+        }
+
+        let long = "中文 Abcdef 123 中文";
+        let text = format!("{long}\n短\n{long}\n\n| 甲 | 乙 |\n| --- | --- |\n| A | B |\n| C | D |");
+        let mut app = Keys(EditorView::new(&text, Locale::ZhCn));
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(438.0, 360.0, 2.0).unwrap();
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let col = "中文 Abcdef".len();
+        app.0.buffer.set_caret(col, false);
+        for key in [cpui::Key::Up, cpui::Key::Down, cpui::Key::PageUp, cpui::Key::PageDown] {
+            ctx.input.preedit = "拼音".into();
+            ctx.input.preedit_cursor = Some((3, 6));
+            ctx.input.push_key(key);
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.0.buffer.caret(), col);
+            assert_eq!(app.0.scroll_y, 0.0);
+        }
+        ctx.input.preedit.clear();
+        ctx.input.preedit_cursor = None;
+        ctx.input.push_key(cpui::Key::PageDown);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.0.buffer.caret(), col);
+        ctx.input.push_key(cpui::Key::Down);
+        ctx.frame(&mut target, &mut app);
+        let short_end = app.0.buffer.line_content_byte_range(1).end;
+        assert_eq!(app.0.buffer.caret(), short_end);
+        ctx.input.shift = true;
+        ctx.input.push_key(cpui::Key::Down);
+        ctx.frame(&mut target, &mut app);
+        let far = app.0.buffer.line_content_byte_range(2).start + col;
+        assert_eq!(app.0.buffer.selection_range(), short_end..far);
+        ctx.input.shift = false;
+        ctx.input.push_key(cpui::Key::Up);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(cpui::Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.0.buffer.caret(), col);
+        assert!(!app.0.buffer.has_selection());
+        app.0.move_caret_into_cell(4, 1, false);
+        ctx.input.push_key(cpui::Key::Down);
+        ctx.frame(&mut target, &mut app);
+        let cell = app.0.active_table_cell().unwrap();
+        assert_eq!((cell.line_idx, cell.col_idx), (6, 1));
+        ctx.input.shift = true;
+        ctx.input.push_key(cpui::Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.0.table_selection.is_some());
+        assert_eq!(app.0.buffer.text(), text);
+
+        ctx.input.shift = false;
+        app.0.load_text(&"正文中文测试\n".repeat(90));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(cpui::Key::PageDown);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.0.scroll_y, app.0.viewport_size.1);
+        ctx.input.push_key(cpui::Key::PageUp);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.0.scroll_y, 0.0);
+        assert_eq!(app.0.buffer.caret(), 0);
+    }
+
+    // 覆盖中英文长段落的软换行边界，短折行的末端不能使上移停在原处。
+    #[test]
+    fn visual_navigation_stays_on_each_wrapped_row() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = "中文 English 另一个词 WebView 甲乙丙丁 ".repeat(90);
+        for mode in [EditorMode::LivePreview, EditorMode::Source] {
+            let mut editor = EditorView::new(&text, Locale::ZhCn);
+            editor.viewport_size = (260.0, 220.0);
+            editor.set_mode(mode);
+            editor.ensure_layout(&fonts, 1.0);
+            assert!(editor.layout.rows.len() > 20);
+            editor.preferred_x = Some(400.0);
+            for index in (1..20).chain((0..19).rev()) {
+                let down = index > editor.visual_row_index(0, editor.buffer.caret()).unwrap();
+                editor.move_visual(&fonts, down, false, true);
+                let caret = editor.buffer.caret();
+                assert!(text.is_char_boundary(caret));
+                assert_eq!(editor.visual_row_index(0, caret), Some(index));
+                assert_eq!(editor.buffer.selection_range(), 0..caret);
+            }
+        }
+    }
+
+    // 不同视口高度精确翻页，跨过表格分隔行也只落到可见行。
+    #[test]
+    fn page_moves_by_the_viewport_and_skips_zero_height_rows() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        for height in [147.0, 432.0] {
+            let mut ed = EditorView::new(&"中文 page\n".repeat(120), Locale::ZhCn);
+            ed.viewport_size = (438.0, height);
+            ed.ensure_layout(&fonts, 1.0);
+            ed.buffer.set_caret("中文".len(), false);
+            let origin = ed.compute_ime_caret_rect(&fonts).unwrap();
+            assert!(!ed.move_visual(&fonts, true, true, true));
+            let next = ed.compute_ime_caret_rect(&fonts).unwrap();
+            assert_eq!(ed.scroll_y, height);
+            assert!((next.y - origin.y).abs() <= origin.h * 0.5);
+            assert!(ed.buffer.has_selection());
+            ed.move_visual(&fonts, false, true, false);
+            assert_eq!(ed.buffer.caret(), "中文".len());
+            assert_eq!(ed.scroll_y, 0.0);
+        }
+        let mut ed = EditorView::new("| 甲 | 乙 |\n| --- | --- |\n| A | B |", Locale::ZhCn);
+        ed.ensure_layout(&fonts, 1.0);
+        ed.move_caret_into_cell(0, 0, false);
+        ed.move_visual(&fonts, true, false, false);
+        assert_eq!(ed.active_table_cell().unwrap().line_idx, 2);
+        ed.move_visual(&fonts, false, false, false);
+        assert_eq!(ed.active_table_cell().unwrap().line_idx, 0);
+    }
+
+    // 窄屏保留对称边距，宽屏限制列宽，切换源码时保留长段落内的阅读位置。
+    #[test]
+    fn responsive_width_and_mode_anchor_follow_visible_text() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let mut ed = EditorView::new(&"中文 WebView 与折行内容 ".repeat(250), Locale::ZhCn);
+        for width in [180.0, 438.0, 590.0, 740.0, 1300.0] {
+            ed.viewport_size = (width, 300.0);
+            ed.ensure_layout(&fonts, 1.0);
+            assert_eq!(ed.layout.content_x * 2.0 + ed.layout.content_w, width);
+            assert_eq!(ed.layout.content_x, match width {
+                180.0 | 438.0 => 22.0,
+                590.0 => 37.0,
+                740.0 => 52.0,
+                _ => (width - ed.typography.column_width.max_px()) * 0.5,
+            });
+        }
+        ed.viewport_size = (438.0, 300.0);
+        ed.ensure_layout(&fonts, 1.0);
+        ed.scroll_y = ed.layout.rows[28].y + 7.0;
+        for mode in [EditorMode::Source, EditorMode::LivePreview] {
+            let (line, byte, offset) = ed.scroll_anchor().unwrap();
+            ed.set_mode(mode);
+            ed.ensure_layout(&fonts, 1.0);
+            ed.restore_scroll_position();
+            let row = &ed.layout.rows[ed.visual_row_index(line, byte).unwrap()];
+            assert_eq!(row.y - ed.scroll_y, offset);
+            assert!(!ed.need_scroll_to_caret);
+            assert_eq!(ed.buffer.caret(), 0);
+        }
+    }
+
+    // 文稿版本号相同但文稿 ID 不同，跳转需等待新布局，异步查找选区不可丢失。
+    #[test]
+    fn jump_uses_only_the_mounted_document_layout() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let mut ed = EditorView::new("标题\n##### 旧标题", Locale::ZhCn);
+        ed.ensure_layout(&fonts, 1.0);
+        ed.load_text("开头\n新文稿正文");
+        ed.jump_to_line(1);
+        assert_eq!(ed.buffer.caret(), "开头\n".len());
+        ed.ensure_layout(&fonts, 1.0);
+        ed.restore_scroll_position();
+        assert_eq!(ed.buffer.caret(), "开头\n".len());
+        ed.load_text("开头\n## 标题");
+        ed.jump_to_line(1);
+        ed.ensure_layout(&fonts, 1.0);
+        ed.restore_scroll_position();
+        assert_eq!(ed.buffer.caret(), "开头\n## ".len());
+        ed.load_text("正文\n查找关键词");
+        ed.jump_to_line_and_select(1, "查找".len(), "关键词".len());
+        ed.ensure_layout(&fonts, 1.0);
+        ed.restore_scroll_position();
+        assert_eq!(ed.buffer.selected_text(), "关键词");
+    }
+
+    // 快速插入在选区、表格、预编辑和未排版文稿中均保留原文，且支持一次撤销。
+    #[test]
+    fn insert_block_preserves_selection_and_tables_in_one_undo() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let template = "$$\na + b\n$$";
+        let table = "| 名称 | 内容 |\n| --- | --- |\n| A | B |";
+        let text = format!("{table}\n正文");
+        for layout_ready in [false, true] {
+            let mut ed = EditorView::new(&text, Locale::ZhCn);
+            if layout_ready {
+                ed.ensure_layout(&fonts, 1.0);
+            }
+            let selected = 2..2 + "名称".len();
+            ed.buffer.set_selection(selected.start, selected.end);
+            ed.preedit = "pin".into();
+            ed.insert_block(template);
+            assert_eq!(ed.buffer.text(), text);
+            ed.preedit.clear();
+            ed.insert_block(template);
+            assert_eq!(ed.buffer.text(), format!("{table}\n\n{template}\n\n正文"));
+            assert!(ed.buffer.undo());
+            assert_eq!(ed.buffer.selection_range(), selected);
+            assert_eq!(ed.buffer.text(), text);
+            assert!(!ed.buffer.undo());
+        }
+        let mut ed = EditorView::new("前文\n\n后文", Locale::ZhCn);
+        ed.buffer.set_caret("前文\n".len(), false);
+        ed.insert_block("> [!NOTE]\n> 提示");
+        assert_eq!(ed.buffer.text(), "前文\n\n> [!NOTE]\n> 提示\n\n后文");
+        ed.load_text("");
+        ed.insert_block(table);
+        assert_eq!(ed.buffer.text(), table);
     }
 }

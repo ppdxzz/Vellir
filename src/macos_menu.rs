@@ -27,6 +27,8 @@ pub struct NativeMenuState {
     pub column_width: ColumnWidth,
     pub line_spacing: LineSpacing,
     pub themes_rev: u64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -107,6 +109,8 @@ mod imp {
         spacing_items: [(LineSpacing, Retained<NSMenuItem>); 3],
         appearance_auto_item: Retained<NSMenuItem>,
         theme_items: Vec<(usize, Retained<NSMenuItem>)>,
+        back: Retained<NSMenuItem>,
+        forward: Retained<NSMenuItem>,
     }
 
     #[derive(Default)]
@@ -300,7 +304,7 @@ mod imp {
                 false,
             ));
             file_menu.addItem(&make_cmd(
-                if zh { "快速切换文件…" } else { "Quick Open File…" },
+                if zh { "快速打开…" } else { "Quick Open…" },
                 "p",
                 None,
                 Command::OpenQuickOpen,
@@ -452,6 +456,13 @@ mod imp {
                 Command::InsertLink,
                 true,
             ));
+            let insert = new_submenu(mtm, if zh { "快速插入" } else { "Quick Insert" });
+            let table = if zh { "| 项目 | 说明 |\n| --- | --- |\n| 内容 | 内容 |" } else { "| Item | Description |\n| --- | --- |\n| Text | Text |" };
+            let callout = if zh { "> [!NOTE] 提示\n> 正文" } else { "> [!NOTE] Note\n> Text" };
+            insert.addItem(&make_cmd(if zh { "表格" } else { "Table" }, "", None, Command::InsertBlock(table), true));
+            insert.addItem(&make_cmd(if zh { "公式" } else { "Math Block" }, "", None, Command::InsertBlock("$$\nx^2 + y^2 = r^2\n$$"), true));
+            insert.addItem(&make_cmd(if zh { "提示块" } else { "Callout" }, "", None, Command::InsertBlock(callout), true));
+            attach_submenu(mtm, &fmt_menu, &insert);
             attach_submenu(mtm, &menubar, &fmt_menu);
 
             // 6. View Menu
@@ -580,6 +591,11 @@ mod imp {
                 Command::ZoomReset,
                 false,
             ));
+            view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let back = make_cmd(if zh { "后退" } else { "Back" }, "[", None, Command::NavigateBack, false);
+            let forward = make_cmd(if zh { "前进" } else { "Forward" }, "]", None, Command::NavigateForward, false);
+            view_menu.addItem(&back);
+            view_menu.addItem(&forward);
             attach_submenu(mtm, &menubar, &view_menu);
 
             // 7. Theme Menu
@@ -755,6 +771,8 @@ mod imp {
                 ],
                 appearance_auto_item,
                 theme_items,
+                back,
+                forward,
             });
         }
 
@@ -767,6 +785,8 @@ mod imp {
                     item.setEnabled(state.has_document);
                 }
                 h.sidebar_item.setEnabled(state.can_show_sidebar);
+                h.back.setEnabled(state.can_go_back);
+                h.forward.setEnabled(state.can_go_forward);
                 set_checked(&h.sidebar_item, state.can_show_sidebar && state.show_sidebar);
                 set_checked(
                     &h.source_mode_item,

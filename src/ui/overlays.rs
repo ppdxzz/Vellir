@@ -1,19 +1,24 @@
 //! Modal panels, anchored popovers, and native dropdown menu content:
 //! Appearance & Typography, More/Format Menu, Quick Open, Unsaved Changes, External Conflict.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cpui::{CursorIcon, Frame, IconName, Key, Rect, Sizing, StrokeStyle, Ui};
 
 use crate::command::Command;
+use crate::config::RecentFile;
 use crate::i18n::{Locale, format_tab_words};
+use crate::markdown::OutlineItem;
 use crate::session::TabItemView;
 use crate::theme::{
     AppearanceMode, ColumnWidth, LineSpacing, ThemeEntry, ThemeKey, ThemeRegistry,
     TypographyConfig,
 };
 use crate::ui::THEME_SWATCH_BASE_TAG;
-use crate::workspace::{FlatFile, fuzzy_filter_files, fuzzy_score};
+use crate::workspace::{Workspace, format_display_dir, fuzzy_filter_files, fuzzy_score, fuzzy_score_lowered};
 
 pub struct AppearanceDialogProps<'a> {
     pub locale: Locale,
@@ -350,8 +355,11 @@ pub struct QuickOpenState {
     pub trigger: bool,
     pub query: String,
     pub selected: usize,
-    results: Vec<usize>,
-    results_key: Option<(u64, String)>,
+    results: Vec<QuickOpenRow>,
+    results_key: Option<(u64, u64, Locale)>,
+    cached_query: String,
+    recent: Vec<RecentFile>,
+    outline: Option<Arc<[OutlineItem]>>,
 }
 
 impl QuickOpenState {
@@ -359,33 +367,68 @@ impl QuickOpenState {
         self.trigger = true;
         self.query.clear();
         self.selected = 0;
+        self.results_key = None;
+    }
+
+    /// 仅在查询或对应来源变化后重新筛选，文件模式无需读取大纲。
+    fn refresh(&mut self, props: QuickOpenProps<'_, impl FnOnce() -> Option<Arc<[OutlineItem]>>>) -> bool {
+        let query = self.query.trim();
+        if let Some(title) = query.strip_prefix('#') {
+            let outline = (props.outline)();
+            let unchanged = match (&self.outline, &outline) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged && self.cached_query == query {
+                return false;
+            }
+            self.results = quick_heading_rows(outline.as_deref().unwrap_or_default(), title.trim());
+            self.outline = outline;
+        } else {
+            let key = (props.workspace.revision, props.tab_revision, props.locale);
+            let recent_changed = self.recent != props.recent;
+            if self.results_key == Some(key) && self.cached_query == query && !recent_changed {
+                return false;
+            }
+            self.results = quick_file_rows(props.workspace, props.tabs, props.recent, query);
+            self.results_key = Some(key);
+            if recent_changed {
+                props.recent.clone_into(&mut self.recent);
+            }
+            self.outline = None;
+        }
+        query.clone_into(&mut self.cached_query);
+        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        true
     }
 }
 
 pub fn show_quick_open_dialog(
     ui: &mut Ui<'_>,
     state: &mut QuickOpenState,
-    has_workspace: bool,
-    flat_files: &[FlatFile],
-    workspace_revision: u64,
-    locale: Locale,
+    props: QuickOpenProps<'_, impl FnOnce() -> Option<Arc<[OutlineItem]>>>,
     out: &mut Vec<Command>,
 ) {
-    if std::mem::take(&mut state.trigger) {
+    let opening = std::mem::take(&mut state.trigger);
+    if opening {
         ui.close_dialog("appearance");
+        ui.close_dialog("all_tabs");
         ui.open_dialog("quick_open");
     }
 
-    let mut picked_path: Option<PathBuf> = None;
-    let mut close_dialog = false;
-
-    let s = locale.strings();
+    let open = ui.is_dialog_open("quick_open");
+    let mut picked = None;
+    let s = props.locale.strings();
+    let (workspace, tabs, recent) = (props.workspace, props.tabs, props.recent);
     ui.dialog("quick_open")
         .title(s.quick_open_title)
         .children(|ui| {
-            let mut move_down = ui.take_key(Key::Down);
-            let mut move_up = ui.take_key(Key::Up);
-            let enter_pressed = ui.take_key(Key::Enter);
+            // 输入法选择候选词时不移动结果，也不打开文稿。
+            let navigating = ui.input().preedit.is_empty();
+            let mut move_down = navigating && ui.take_key(Key::Down);
+            let mut move_up = navigating && ui.take_key(Key::Up);
+            let enter_pressed = navigating && ui.take_key(Key::Enter);
 
             let search = ui
                 .text_input(&mut state.query)
@@ -398,10 +441,8 @@ pub fn show_quick_open_dialog(
                 move_up = false;
             }
 
-            if state.results_key.as_ref().is_none_or(|(rev, q)| *rev != workspace_revision || *q != state.query) {
-                state.results = fuzzy_filter_files(flat_files, &state.query, 40);
-                state.results_key = Some((workspace_revision, state.query.clone()));
-            }
+            // CPUI 淡出期间仍会绘制内容，只显示缓存，避免读到切换后的文稿。
+            let refreshed = open && state.refresh(props);
             let matches = &state.results;
             let visible_count = matches.len();
 
@@ -412,10 +453,8 @@ pub fn show_quick_open_dialog(
                 if move_up {
                     state.selected = (state.selected + visible_count - 1) % visible_count;
                 }
-                state.selected = state.selected.min(visible_count - 1);
-                if enter_pressed {
-                    picked_path = Some(flat_files[matches[state.selected]].path.clone());
-                    close_dialog = true;
+                if enter_pressed && !search.changed() {
+                    picked = Some(matches[state.selected].target);
                 }
             }
 
@@ -424,25 +463,31 @@ pub fn show_quick_open_dialog(
             let compact = ui.theme().compact();
             ui.with_theme(compact, |ui| {
                 ui.scroll().w(440).h(280).gap(2).children(|ui| {
-                    if !has_workspace {
-                        ui.text(s.quick_open_need_folder).text_sm().muted().m(8);
-                    } else if visible_count == 0 {
-                        ui.text(s.quick_open_empty).text_sm().muted().m(8);
+                    if visible_count == 0 {
+                        let message = if state.query.trim_start().starts_with('#') {
+                            s.quick_open_heading_empty
+                        } else if workspace.root.is_none() && tabs.is_empty() && recent.is_empty() {
+                            s.quick_open_need_folder
+                        } else {
+                            s.quick_open_empty
+                        };
+                        ui.text(message).text_sm().muted().m(8);
                     } else {
-                        let mut cur = Some(state.selected);
-                        for (i, &index) in matches.iter().enumerate() {
-                            let file = &flat_files[index];
-                            ui.key(&file.path, |ui| {
-                                let resp = ui
-                                    .sidebar_item(&mut cur, Some(i), &file.rel_path)
-                                    .icon(IconName::FileMarkdown)
-                                    .response();
-                                if (move_down || move_up || search.changed()) && i == state.selected {
+                        let mut cur = state.selected;
+                        for (i, row) in matches.iter().enumerate() {
+                            ui.key(row.target, |ui| {
+                                let item = ui.sidebar_item(&mut cur, i, &row.label);
+                                let resp = match row.target {
+                                    QuickTarget::Tab { position, .. } => item.icon(IconName::Layers).badge(format_args!("{} · {position}", s.quick_open_open_tab)),
+                                    QuickTarget::Recent(_) => item.icon(IconName::History).badge(s.quick_open_recent),
+                                    QuickTarget::File(_) => item.icon(IconName::FileMarkdown),
+                                    QuickTarget::Heading { line, level } => item.icon(IconName::Hash).badge(format_args!("H{level} · {}", line + 1)),
+                                }.response();
+                                if (opening || move_down || move_up || search.changed() || refreshed) && i == state.selected {
                                     ui.scroll_into_view(&resp);
                                 }
                                 if resp.clicked() || resp.changed() {
-                                    picked_path = Some(file.path.clone());
-                                    close_dialog = true;
+                                    picked = Some(row.target);
                                 }
                             });
                         }
@@ -451,11 +496,18 @@ pub fn show_quick_open_dialog(
             });
         });
 
-    if close_dialog {
+    if open && let Some(target) = picked {
         ui.close_dialog("quick_open");
+        out.push(match target {
+            QuickTarget::Tab { id, .. } => Command::JumpToTab(id),
+            QuickTarget::Recent(index) => Command::JumpToFile(recent[index].path.clone()),
+            QuickTarget::File(index) => Command::JumpToFile(workspace.flat_files[index].path.clone()),
+            QuickTarget::Heading { line, .. } => Command::JumpToLine(line),
+        });
     }
-    if let Some(path) = picked_path {
-        out.push(Command::OpenFile(path));
+    if !open && state.outline.take().is_some() {
+        state.cached_query.clear();
+        state.results_key = None;
     }
 }
 
@@ -616,9 +668,11 @@ pub fn show_all_tabs_dialog(
     ui.dialog("all_tabs")
         .title(s.all_tabs_title)
         .children(|ui| {
-            let mut move_down = ui.take_key(Key::Down);
-            let mut move_up = ui.take_key(Key::Up);
-            let enter_pressed = ui.take_key(Key::Enter);
+            // 输入法选择候选词时不移动结果，也不打开文稿。
+            let navigating = ui.input().preedit.is_empty();
+            let mut move_down = navigating && ui.take_key(Key::Down);
+            let mut move_up = navigating && ui.take_key(Key::Up);
+            let enter_pressed = navigating && ui.take_key(Key::Enter);
 
             let search = ui
                 .text_input(&mut state.query)
@@ -661,7 +715,7 @@ pub fn show_all_tabs_dialog(
                     state.selected = (state.selected + count - 1) % count;
                 }
                 state.selected = state.selected.min(count - 1);
-                if enter_pressed {
+                if enter_pressed && !search.changed() {
                     picked_id = Some(filtered[state.selected].id);
                     close_dialog = true;
                 }
@@ -951,4 +1005,220 @@ pub fn show_delete_confirm_dialog(
         state.target = None;
     }
     None
+}
+
+pub struct QuickOpenProps<'a, O> {
+    pub workspace: &'a Workspace,
+    pub tabs: &'a [TabItemView],
+    pub tab_revision: u64,
+    pub recent: &'a [RecentFile],
+    pub locale: Locale,
+    pub outline: O,
+}
+
+const QUICK_OPEN_LIMIT: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum QuickTarget {
+    Tab { id: u64, position: usize },
+    Recent(usize),
+    File(usize),
+    Heading { line: usize, level: u8 },
+}
+
+#[derive(Debug)]
+struct QuickOpenRow {
+    label: String,
+    target: QuickTarget,
+}
+
+/// 优先使用已打开的标签和最近文件，按路径去重，保留没有路径的每一份草稿。
+fn quick_file_rows(workspace: &Workspace, tabs: &[TabItemView], recent: &[RecentFile], query: &str) -> Vec<QuickOpenRow> {
+    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let open = tabs.iter().enumerate().map(|(i, t)| {
+        (QuickTarget::Tab { id: t.id, position: i + 1 }, t.file_path.as_deref(), Cow::Borrowed(t.title.as_str()))
+    });
+    let history = recent.iter().enumerate().map(|(i, file)| {
+        let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy();
+        (QuickTarget::Recent(i), Some(file.path.as_path()), name)
+    });
+    let files = fuzzy_filter_files(&workspace.flat_files, query, QUICK_OPEN_LIMIT).into_iter().map(|i| {
+        let file = &workspace.flat_files[i];
+        (QuickTarget::File(i), Some(file.path.as_path()), Cow::Borrowed(file.name.as_str()))
+    });
+    let mut seen = HashSet::new();
+    let mut matches = Vec::new();
+    for (target, path, name) in open.chain(history).chain(files) {
+        if path.is_some_and(|p| !seen.insert(p)) {
+            continue;
+        }
+        let relative = path.and_then(|p| p.strip_prefix(workspace.root.as_ref()?).ok());
+        let score = if q.is_empty() {
+            0
+        } else {
+            let title = fuzzy_score_lowered(&q, &name).map(|s| s + 20);
+            let location = relative.or(path).map(|p| p.to_string_lossy()).filter(|p| *p != name);
+            let Some(best) = title.max(location.and_then(|p| fuzzy_score_lowered(&q, &p))) else {
+                continue;
+            };
+            best
+        };
+        matches.push((std::cmp::Reverse(score), target, relative, path, name));
+        if q.is_empty() && matches.len() == QUICK_OPEN_LIMIT {
+            break;
+        }
+    }
+    if !q.is_empty() {
+        // 同分时保持标签、最近文件和工作区各自的顺序。
+        matches.sort_by_key(|row| row.0);
+    }
+    matches.into_iter().take(QUICK_OPEN_LIMIT).map(|(_, target, relative, path, name)| {
+        let label = if let Some(relative) = relative {
+            relative.to_string_lossy().into_owned()
+        } else if let Some(path) = path {
+            format!("{name} · {}", format_display_dir(path, 36))
+        } else {
+            name.into_owned()
+        };
+        QuickOpenRow { label, target }
+    }).collect()
+}
+
+/// 空标题查询保持文稿顺序，搜索时按匹配度排序并保留同名标题各自的行号。
+fn quick_heading_rows(items: &[OutlineItem], query: &str) -> Vec<QuickOpenRow> {
+    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut matches = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(score) = fuzzy_score_lowered(&q, &item.title) {
+            matches.push((std::cmp::Reverse(score), index));
+            if q.is_empty() && matches.len() == QUICK_OPEN_LIMIT {
+                break;
+            }
+        }
+    }
+    if matches.len() > QUICK_OPEN_LIMIT {
+        matches.select_nth_unstable(QUICK_OPEN_LIMIT);
+        matches.truncate(QUICK_OPEN_LIMIT);
+    }
+    if !q.is_empty() {
+        matches.sort_unstable();
+    }
+    matches.into_iter().map(|(_, index)| {
+        let item = &items[index];
+        QuickOpenRow {
+            label: item.title.clone(),
+            target: QuickTarget::Heading { line: item.line, level: item.level },
+        }
+    }).collect()
+}
+
+#[cfg(test)]
+mod quick_open_tests {
+    use super::*;
+    use crate::workspace::FlatFile;
+
+    /// 同路径只展示优先级最高的一项，同名无路径标签按各自的 ID 跳转。
+    #[test]
+    fn default_order_deduplicates_paths_and_keeps_drafts() {
+        let mut workspace = Workspace::default();
+        let root = PathBuf::from("notes");
+        workspace.root = Some(root.clone());
+        workspace.flat_files = ["open.md", "recent.md", "other.md"].map(|name| FlatFile {
+            name: name.to_owned(),
+            rel_path: name.to_owned(),
+            path: root.join(name),
+        }).into();
+        let draft = TabItemView {
+            id: 1,
+            title: "未命名".to_owned(),
+            subtitle: None,
+            file_path: None,
+            is_active: false,
+            is_dirty: true,
+            external_conflict: false,
+            word_count: 1,
+        };
+        let tabs = [
+            TabItemView { id: 2, title: "open.md".to_owned(), file_path: Some(root.join("open.md")), ..draft.clone() },
+            TabItemView { id: 3, ..draft.clone() },
+            draft,
+        ];
+        let recent = ["open.md", "recent.md"].map(|name| RecentFile { path: root.join(name), opened_at_secs: 1 });
+        let rows = quick_file_rows(&workspace, &tabs, &recent, "");
+        assert_eq!(rows.iter().map(|r| r.target).collect::<Vec<_>>(), [
+            QuickTarget::Tab { id: 2, position: 1 }, QuickTarget::Tab { id: 3, position: 2 }, QuickTarget::Tab { id: 1, position: 3 },
+            QuickTarget::Recent(1), QuickTarget::File(2),
+        ]);
+        assert_eq!(rows[4].label, "other.md");
+        assert_eq!(quick_file_rows(&workspace, &tabs, &recent, "otH")[0].target, QuickTarget::File(2));
+        assert_eq!(quick_file_rows(&Workspace::default(), &tabs, &recent, "rcnt")[0].target, QuickTarget::Recent(1));
+        assert_eq!(quick_file_rows(&Workspace::default(), &tabs, &recent, "未名").len(), 2);
+    }
+
+    /// 文件查询不获取大纲，改变选择不重算，目录、标签及最近路径改变时更新。
+    #[test]
+    fn file_results_track_versions_and_ignore_navigation() {
+        let mut workspace = Workspace::default();
+        workspace.root = Some(PathBuf::from("notes"));
+        workspace.flat_files = (0..80).map(|i| {
+            let name = format!("file{i}.md");
+            FlatFile { path: PathBuf::from("notes").join(&name), rel_path: name.clone(), name }
+        }).collect();
+        let mut state = QuickOpenState::default();
+        let refresh = |state: &mut QuickOpenState, workspace: &Workspace, revision, recent: &[RecentFile]| {
+            state.refresh(QuickOpenProps {
+                workspace, tabs: &[], tab_revision: revision, recent, locale: Locale::En,
+                outline: || panic!("文件查询不应解析正文"),
+            })
+        };
+        assert!(refresh(&mut state, &workspace, 0, &[]));
+        assert_eq!(state.results.len(), QUICK_OPEN_LIMIT);
+        state.selected = 31;
+        assert!(!refresh(&mut state, &workspace, 0, &[]));
+        assert_eq!(state.selected, 31);
+        state.open();
+        assert!(refresh(&mut state, &workspace, 0, &[]));
+        assert_eq!(state.selected, 0);
+        state.selected = 31;
+        state.query = "file79".to_owned();
+        assert!(refresh(&mut state, &workspace, 0, &[]));
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.results[0].target, QuickTarget::File(79));
+        assert!(refresh(&mut state, &workspace, 1, &[]));
+        let recent = [RecentFile { path: PathBuf::from("notes/file79.md"), opened_at_secs: 2 }];
+        assert!(refresh(&mut state, &workspace, 1, &recent));
+        assert_eq!(state.results[0].target, QuickTarget::Recent(0));
+        workspace.revision += 1;
+        assert!(refresh(&mut state, &workspace, 1, &recent));
+        assert!(!refresh(&mut state, &workspace, 1, &recent));
+    }
+
+    /// 标题查询复用快照，重复标题按行号区分，切换文稿后立即失效。
+    #[test]
+    fn heading_matches_follow_outline_snapshots_and_preserve_lines() {
+        let workspace = Workspace::default();
+        let outline: Arc<[OutlineItem]> = (0..60).map(|i| OutlineItem {
+            line: i * 3, byte_offset: i * 10, level: 2,
+            title: if i >= 58 { "小节总结".to_owned() } else { format!("第{i}节") },
+        }).collect();
+        let mut state = QuickOpenState { query: "#".to_owned(), ..QuickOpenState::default() };
+        let refresh = |state: &mut QuickOpenState, outline| state.refresh(QuickOpenProps {
+            workspace: &workspace, tabs: &[], tab_revision: 0, recent: &[], locale: Locale::ZhCn,
+            outline: || outline,
+        });
+        assert!(refresh(&mut state, Some(Arc::clone(&outline))));
+        assert_eq!(state.results.len(), QUICK_OPEN_LIMIT);
+        assert_eq!(state.results[1].target, QuickTarget::Heading { line: 3, level: 2 });
+        state.query = " # 小总 ".to_owned();
+        assert!(refresh(&mut state, Some(Arc::clone(&outline))));
+        assert_eq!(state.results.len(), 2);
+        assert_eq!(state.results[0].target, QuickTarget::Heading { line: 174, level: 2 });
+        assert_eq!(state.results[1].target, QuickTarget::Heading { line: 177, level: 2 });
+        state.selected = 1;
+        assert!(!refresh(&mut state, Some(outline)));
+        assert!(refresh(&mut state, Some(Arc::from([]))));
+        assert!(state.results.is_empty());
+        assert!(refresh(&mut state, None));
+        assert!(!refresh(&mut state, None));
+    }
 }
