@@ -1050,25 +1050,44 @@ fn find_first_in_line(
         let pos = find_ascii_case_insensitive(line.as_bytes(), query_lower.as_bytes())?;
         return Some((pos, query_lower.len()));
     }
-    // Unicode-safe case-insensitive scan for cased non-ASCII queries (e.g., Ü, É, Cyrillic).
+    if line.is_ascii() {
+        return None;
+    }
+    // 仅在小写转换改变字节位置且实际命中时回查原文，避免逐字节分配下标表。
     let mut lowered = String::with_capacity(line.len());
-    let mut byte_map: Vec<usize> = Vec::with_capacity(line.len() + 1);
-    for (orig_idx, ch) in line.char_indices() {
+    let mut checkpoints = Vec::new();
+    let mut next = 0;
+    for (idx, ch) in line.char_indices() {
+        let before = lowered.len();
         for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let s = lc.encode_utf8(&mut buf);
-            for _ in 0..s.len() {
-                byte_map.push(orig_idx);
-            }
-            lowered.push_str(s);
+            lowered.push(lc);
+        }
+        // 从首次长度变化处开始，每隔约 1 KiB 记录一对位置，长行命中无需从头回查。
+        if idx >= next && (next != 0 || lowered.len() != idx + ch.len_utf8()) {
+            checkpoints.push((before, idx));
+            next = idx + 1024;
         }
     }
-    byte_map.push(line.len());
     let pos = lowered.find(query_lower)?;
-    let end_pos = (pos + query_lower.len()).min(lowered.len());
-    let orig_start = byte_map[pos];
-    let orig_end = byte_map[end_pos];
-    (orig_end > orig_start).then_some((orig_start, orig_end - orig_start))
+    if checkpoints.first().is_none_or(|&(at, _)| pos + query_lower.len() <= at) {
+        return Some((pos, query_lower.len()));
+    }
+    let index = checkpoints.partition_point(|&(at, _)| at <= pos);
+    let (mut offset, original) = checkpoints[index.saturating_sub(1)];
+    let mut start = pos;
+    let mut end = line.len();
+    for (relative, ch) in line[original..].char_indices() {
+        let idx = original + relative;
+        if offset <= pos {
+            start = idx;
+        }
+        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if offset > pos + query_lower.len() {
+            end = idx;
+            break;
+        }
+    }
+    (end > start).then_some((start, end - start))
 }
 
 fn build_match_snippet(line: &str, byte_start: usize, max_chars: usize) -> String {
@@ -1517,5 +1536,25 @@ mod tests {
         assert_eq!(build_match_snippet(text, 2, 72), text.trim());
         let long = format!("{}目标{}", "甲".repeat(100_000), "乙".repeat(100_000));
         assert_eq!(build_match_snippet(&long, 300_000, 6), "…甲甲甲目标乙…");
+    }
+
+    /// 大小写转换改变 UTF-8 长度时，结果仍应精确截取原文，包括命中前方与内部的变化。
+    #[test]
+    fn unicode_search_maps_only_matching_ranges() {
+        for (line, query, expected) in [
+            ("中文 ÜBER", "über", "ÜBER"),
+            ("K开头 Café 末尾", "CAFÉ", "Café"),
+            ("中文İ前缀 ÜBER", "über", "ÜBER"),
+            ("前 İSTANBUL 后", "İstanbul", "İSTANBUL"),
+            ("İK试 İK", "K试", "K试"),
+            ("AKB 中文", "中文", "中文"),
+        ] {
+            let (start, len) = find_first_in_line(line, query, &query.to_lowercase(), false, false).unwrap();
+            assert_eq!(&line[start..start + len], expected);
+        }
+        assert_eq!(find_first_in_line("ASCII", "É", "é", false, false), None);
+        let long = format!("{}文İ案", "Kİ中文".repeat(3000));
+        let query = "文İ案";
+        assert_eq!(find_first_in_line(&long, query, &query.to_lowercase(), false, false), Some((long.len() - query.len(), query.len())));
     }
 }

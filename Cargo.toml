@@ -1,6 +1,6 @@
 [package]
 name = "vellir"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "A lightweight, local-first, pure-Rust Markdown editor powered by CPUI"
 license = "MIT"

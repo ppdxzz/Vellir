@@ -42,6 +42,7 @@ pub struct SidebarState {
     collapsed_search_files: HashSet<PathBuf>,
     changed_paths: HashSet<PathBuf>,
     search_due: Option<Instant>,
+    last_query_input: Option<Instant>,
 }
 
 impl Default for SidebarState {
@@ -65,6 +66,7 @@ impl Default for SidebarState {
             collapsed_search_files: HashSet::new(),
             changed_paths: HashSet::new(),
             search_due: None,
+            last_query_input: None,
         }
     }
 }
@@ -83,6 +85,7 @@ impl SidebarState {
         self.search_results = WorkspaceSearchResults::default();
         self.changed_paths.clear();
         self.search_due = None;
+        self.last_query_input = None;
     }
 
     /// 查询、大小写或目录快照发生变化时，不能复用旧命中。
@@ -101,7 +104,7 @@ impl SidebarState {
         }
     }
 
-    /// 新查询立即提交，同一查询下合并连续编辑，等上一轮结果完整返回再更新受影响的文件。
+    /// 合并连续输入与正文编辑，增量更新等上轮结果返回后再提交。
     pub fn sync_async_search(
         &mut self,
         ui: &mut Ui<'_>,
@@ -109,7 +112,7 @@ impl SidebarState {
         build_live_overrides: impl FnOnce(Option<&HashSet<PathBuf>>) -> HashMap<PathBuf, ropey::Rope>,
     ) {
         if self.search_query.trim().is_empty() {
-            if self.search_cache_key.is_some() {
+            if self.search_cache_key.is_some() || self.last_query_input.is_some() {
                 self.invalidate_search_cache();
             }
             return;
@@ -118,15 +121,17 @@ impl SidebarState {
             return;
         }
 
-        let refresh = if self.needs_search_refresh(workspace.revision) {
-            self.search_cache_key = Some((workspace.revision, self.search_query.clone(), self.search_case_sensitive));
-            None
-        } else if let Some(due) = self.search_due {
+        if let Some(due) = self.search_due {
             let now = Instant::now();
             if now < due {
                 ui.request_repaint_after(due - now);
                 return;
             }
+        }
+        let refresh = if self.needs_search_refresh(workspace.revision) {
+            self.search_cache_key = Some((workspace.revision, self.search_query.clone(), self.search_case_sensitive));
+            None
+        } else if !self.changed_paths.is_empty() {
             if self.search_engine.is_searching() {
                 return;
             }
@@ -161,6 +166,19 @@ impl SidebarState {
             self.invalidate_search_cache();
         } else {
             self.note_search_change(workspace, path);
+        }
+    }
+
+    /// 首次输入立即查询，连续输入时取消过期任务，停顿后只搜索最后的关键词。
+    fn note_query_input(&mut self, now: Instant) {
+        let pause = Duration::from_millis(120);
+        let typing = self.last_query_input.is_some_and(|last| now.duration_since(last) < pause);
+        self.invalidate_search_cache();
+        if !self.search_query.trim().is_empty() {
+            self.last_query_input = Some(now);
+            if typing {
+                self.search_due = Some(now + pause);
+            }
         }
     }
 }
@@ -693,6 +711,11 @@ fn show_search_panel(
             if focus_now {
                 ui.focus(&input);
             }
+            if input.changed() {
+                state.note_query_input(Instant::now());
+            } else if input.submitted() && ui.input().preedit.is_empty() {
+                state.search_due = None;
+            }
 
             let case_btn = if state.search_case_sensitive {
                 ui.button("Aa").primary().small()
@@ -701,6 +724,7 @@ fn show_search_panel(
             };
             if case_btn.tooltip(s.match_case_tip).clicked() {
                 state.search_case_sensitive = !state.search_case_sensitive;
+                state.invalidate_search_cache();
             }
             if !state.search_query.is_empty()
                 && ui
@@ -1057,5 +1081,29 @@ mod tests {
         ctx.input.down = false;
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.commands, vec![Command::OpenFile("notes/f/99.md".into())]);
+    }
+
+    /// 首次查询与停顿后的新查询不延迟，连续输入只保留最新截止时间，清空时取消等待。
+    #[test]
+    fn workspace_query_coalesces_only_a_typing_burst() {
+        let mut state = SidebarState { search_query: "中".into(), ..SidebarState::default() };
+        let start = Instant::now();
+        state.note_query_input(start);
+        assert!(state.search_due.is_none());
+        state.search_cache_key = Some((1, state.search_query.clone(), false));
+        state.search_query.push('文');
+        state.note_query_input(start + Duration::from_millis(50));
+        let due = state.search_due.unwrap();
+        assert!(state.search_cache_key.is_none());
+        state.search_query.push('稿');
+        state.note_query_input(start + Duration::from_millis(80));
+        assert!(state.search_due.unwrap() > due);
+        state.search_query.push('件');
+        state.note_query_input(start + Duration::from_secs(1));
+        assert!(state.search_due.is_none());
+        state.search_query.clear();
+        state.note_query_input(start + Duration::from_millis(1010));
+        assert!(state.last_query_input.is_none());
+        assert!(state.search_due.is_none());
     }
 }
