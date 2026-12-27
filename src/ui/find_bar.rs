@@ -41,6 +41,7 @@ pub struct FindBarActions {
     pub step_prev: bool,
     pub do_replace: bool,
     pub do_replace_all: bool,
+    pub query_changed: bool,
 }
 
 pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> FindBarActions {
@@ -87,7 +88,8 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                 if std::mem::take(&mut state.focus_input) {
                     ui.focus(&input);
                 }
-                if input.submitted() {
+                actions.query_changed = input.changed();
+                if input.submitted() && !input.changed() && ui.input().preedit.is_empty() {
                     if shift {
                         actions.step_prev = true;
                     } else {
@@ -117,6 +119,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                 };
                 if case_btn.tooltip(s.match_case_tip).clicked() {
                     state.case_sensitive = !state.case_sensitive;
+                    actions.query_changed = true;
                 }
 
                 if ui
@@ -159,7 +162,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                         .small()
                         .w_fill()
                         .response();
-                    if rep.submitted() {
+                    if rep.submitted() && !rep.changed() && ui.input().preedit.is_empty() {
                         actions.do_replace = true;
                     }
                     if ui.key_pressed_on(&rep, Key::Escape) {

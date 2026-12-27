@@ -33,7 +33,7 @@ use crate::ui::welcome::{WelcomeProps, paint_welcome_hero, show_welcome};
 use crate::ui::{NoticeKind, SidebarTab, StatusNotice, THEME_SWATCH_BASE_TAG, WELCOME_LOGO_TAG};
 use crate::workspace::{
     FileWatcher, Workspace, atomic_write_file, create_folder_in_dir, create_note_in_dir,
-    delete_entry, duplicate_file, is_markdown_file, rename_entry,
+    delete_entry, duplicate_file, is_markdown_file, read_document, rename_entry,
 };
 
 const GUIDE_DOC: &str = r#"---
@@ -337,7 +337,7 @@ impl VellirApp {
         if !changed {
             return;
         }
-        let Ok(disk_text) = std::fs::read_to_string(&path) else {
+        let Ok(disk_text) = read_document(&path) else {
             if let Some(sess) = self.active_session_mut() {
                 sess.external_conflict = true;
             }
@@ -402,21 +402,32 @@ impl VellirApp {
         });
     }
 
-    fn poll_external_file_change(&mut self) {
-        if !self.watcher.take_changed() {
-            return;
-        }
+    /// 处理已收到的磁盘变更通知，读取失败时保留内存中的正文与冲突保护。
+    fn handle_external_file_change(&mut self) {
         let Some(path) = self.active_file_path().cloned() else {
             return;
         };
-        let Ok(disk_text) = std::fs::read_to_string(&path) else {
-            return;
+        let disk_text = match read_document(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                if let Some(session) = self.active_session_mut() {
+                    session.external_conflict = true;
+                }
+                self.set_notice(format!("{}{err}", self.config.locale.strings().err_reload_failed), NoticeKind::Warning);
+                return;
+            }
         };
+        let s = self.config.locale.strings();
         if disk_text == self.editor.buffer.text_for_save() {
+            if let Some(session) = self.active_session_mut() {
+                session.external_conflict = false;
+            }
+            if self.status_notice.as_ref().is_some_and(|notice| notice.text.starts_with(s.err_reload_failed) || notice.text == s.notice_changed_on_disk) {
+                self.status_notice = None;
+            }
             self.update_watch_target();
             return;
         }
-        let s = self.config.locale.strings();
         if !self.editor.buffer.is_dirty() {
             self.editor.reload_preserving_view(&disk_text);
             self.last_edit_version = self.editor.buffer.version();
@@ -494,7 +505,7 @@ impl VellirApp {
         }
 
         let s = self.config.locale.strings();
-        match std::fs::read_to_string(&path) {
+        match read_document(&path) {
             Ok(content) => {
                 let reuse_active = self.tabs.active_is_pristine_untitled(&self.editor.buffer);
                 let mtime = self.watcher.watch(Some(&path));
@@ -592,7 +603,7 @@ impl VellirApp {
             return;
         };
         let s = self.config.locale.strings();
-        match std::fs::read_to_string(&path) {
+        match read_document(&path) {
             Ok(disk_text) => {
                 self.editor.reload_preserving_view(&disk_text);
                 self.last_edit_version = self.editor.buffer.version();
@@ -1742,7 +1753,9 @@ impl App for VellirApp {
 
         self.watcher.ensure_started(ui.waker());
         self.native_menu.ensure_waker(ui.waker());
-        self.poll_external_file_change();
+        if self.watcher.take_changed() {
+            self.handle_external_file_change();
+        }
         self.poll_export();
         let refreshing = self.workspace.is_refreshing();
         match self.workspace.poll_scan(ui.waker()) {
@@ -2036,9 +2049,9 @@ impl App for VellirApp {
             }
         }
 
-        // Process Find bar actions
+        // 正文输入只刷新高亮，查询条件改变或主动导航时才移动光标。
         if self.find.open {
-            self.refresh_find_matches(true);
+            self.refresh_find_matches(find_actions.query_changed);
             if find_actions.step_next {
                 self.step_find_match(false);
             }
@@ -2587,5 +2600,71 @@ mod tests {
         ctx.input.forward = true;
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.jump_location().unwrap().line, 3);
+    }
+
+    /// 查找框保留查询时继续输入，匹配可以刷新，但不能把正文光标带走。
+    #[test]
+    fn editing_with_find_open_preserves_the_caret() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.load_text("甲 target 乙 target");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        app.open_find_bar(false);
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.input.text.push_str("target");
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.buffer.selected_text(), "target");
+        assert_eq!(app.find.active, Some(0));
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.find.active, Some(1));
+        app.editor.buffer.set_caret(0, false);
+        app.editor.request_focus();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.editor.is_focused());
+        for ch in ['中', '文'] {
+            ctx.input.text.push(ch);
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.editor.buffer.text(), "中文甲 target 乙 target");
+        assert_eq!(app.editor.buffer.caret(), "中文".len());
+        assert_eq!(app.find.matches.len(), 2);
+        app.step_find_match(false);
+        assert_eq!(app.editor.buffer.selected_text(), "target");
+    }
+
+    /// 文件暂时不可读时保留修改，恢复为相同内容后清除旧的冲突提示。
+    #[test]
+    fn external_read_recovery_preserves_edits_and_clears_conflict() {
+        let dir = std::env::temp_dir().join(format!("vellir-recovery-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "原文").unwrap();
+        let mut app = test_app();
+        assert!(app.open_file_path(path.clone()));
+        app.editor.buffer.insert_text("本地");
+        std::fs::write(&path, [0xff]).unwrap();
+        app.handle_external_file_change();
+        assert!(app.active_session().unwrap().external_conflict);
+        assert_eq!(app.status_notice.as_ref().unwrap().kind, NoticeKind::Warning);
+        assert_eq!(app.editor.buffer.text(), "本地原文");
+        std::fs::write(&path, "外部内容").unwrap();
+        app.handle_external_file_change();
+        assert!(app.active_session().unwrap().external_conflict);
+        assert_eq!(app.editor.buffer.text(), "本地原文");
+        std::fs::write(&path, app.editor.buffer.text_for_save()).unwrap();
+        app.handle_external_file_change();
+        assert!(!app.active_session().unwrap().external_conflict);
+        assert!(app.status_notice.is_none());
+        assert!(app.editor.buffer.is_dirty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

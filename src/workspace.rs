@@ -2,6 +2,7 @@
 //! and external file modification watching.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -387,7 +388,7 @@ fn scan_markdown_tree(
         Err(err) => return Err(err),
     };
 
-    // 排序前过滤无关项并取一次类型。保留文件链接，不递归目录链接。
+    // 排序前过滤无关项，仅跟随指向普通文稿的文件链接。
     let mut children = Vec::new();
     for entry in read_dir.flatten() {
         if cancelled() {
@@ -403,8 +404,13 @@ fn scan_markdown_tree(
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if !kind.is_dir() && (!is_markdown_file(&path) || (kind.is_symlink() && path.is_dir())) {
-            continue;
+        if !kind.is_dir() {
+            if !is_markdown_file(&path) {
+                continue;
+            }
+            if !(kind.is_file() || kind.is_symlink() && path.is_file()) {
+                continue;
+            }
         }
         children.push((path, kind.is_dir()));
     }
@@ -923,15 +929,15 @@ fn search_workspace_files_cancellable(
         if let Some(live) = live_overrides.get(&file.path) {
             content = live.to_string();
         } else {
-            if std::fs::metadata(&file.path)
-                .ok()
-                .is_some_and(|m| m.len() > MAX_SEARCH_FILE_BYTES)
-            {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&file.path) else {
+            let Ok((source, size)) = open_document_file(&file.path, Some(MAX_SEARCH_FILE_BYTES)) else {
                 continue;
             };
+            // 文件打开后仍可能增长，多读一个字节区分恰好达到上限和超限，避免返回残缺结果。
+            let mut text = String::with_capacity(size as usize);
+            let mut limited = source.take(MAX_SEARCH_FILE_BYTES + 1);
+            if limited.read_to_string(&mut text).is_err() || text.len() as u64 > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
             content = text;
         }
         let mut file_matches = Vec::new();
@@ -1126,6 +1132,33 @@ pub(crate) fn fuzzy_score_lowered(query: &[char], candidate: &str) -> Option<i32
         length += 1;
     }
     (matched == query.len()).then_some(score - length / 4)
+}
+
+/// 手动打开和重新载入文稿时读取完整的 UTF-8 内容，不受工作区搜索上限影响。
+pub fn read_document(path: &Path) -> std::io::Result<String> {
+    let (mut file, size) = open_document_file(path, None)?;
+    let mut text = String::new();
+    text.try_reserve_exact(size as usize).map_err(std::io::Error::other)?;
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// 打开前排除特殊文件，再核对实际句柄，避免沿用目录扫描时的过期类型或大小。
+fn open_document_file(path: &Path, max_bytes: Option<u64>) -> std::io::Result<(std::fs::File, u64)> {
+    // 对路径和已打开文件应用同一组类型及大小限制。
+    let check = |meta: std::fs::Metadata| {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "只能读取普通文件"));
+        }
+        if max_bytes.is_some_and(|limit| meta.len() > limit) {
+            return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, "文稿超过工作区搜索大小上限"));
+        }
+        Ok(meta.len())
+    };
+    check(std::fs::metadata(path)?)?;
+    let file = std::fs::File::open(path)?;
+    let size = check(file.metadata()?)?;
+    Ok((file, size))
 }
 
 #[cfg(test)]
@@ -1340,5 +1373,54 @@ mod tests {
         assert_eq!(fuzzy_filter_files(&files, "ÖN", 9), [1, 2, 0]);
         assert_eq!(fuzzy_filter_files(&files, " ", 2), [0, 1]);
         assert!(fuzzy_filter_files(&files, "n", 0).is_empty());
+    }
+
+    /// 搜索只读取上限以内的文件，手动打开不截断原文，未保存内容仍优先。
+    #[test]
+    fn search_limit_does_not_truncate_open_documents() {
+        let dir = std::env::temp_dir().join(format!("vellir-limit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "范围\n").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_SEARCH_FILE_BYTES).unwrap();
+        let mut ws = Workspace::default();
+        ws.set_root(dir.clone());
+        finish_scan(&mut ws).unwrap();
+        let mut live = HashMap::new();
+        assert_eq!(search_workspace_files(&ws.flat_files, &live, "范围", true, 10).total_matches, 1);
+        file.set_len(MAX_SEARCH_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(search_workspace_files(&ws.flat_files, &live, "范围", true, 10).total_matches, 0);
+        assert_eq!(read_document(&path).unwrap().len() as u64, MAX_SEARCH_FILE_BYTES + 1);
+        live.insert(path, ropey::Rope::from_str("范围"));
+        assert_eq!(search_workspace_files(&ws.flat_files, &live, "范围", true, 10).total_matches, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 扫描后链接目标变为目录或失效时，读取和搜索都不能沿用旧的文件类型。
+    #[cfg(unix)]
+    #[test]
+    fn document_links_are_checked_again_on_read() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("vellir-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let note = dir.join("source");
+        let link = dir.join("link.md");
+        std::fs::write(&note, "插图").unwrap();
+        symlink(&note, &link).unwrap();
+        symlink(dir.join("missing"), dir.join("missing.md")).unwrap();
+        let mut ws = Workspace::default();
+        ws.set_root(dir.clone());
+        finish_scan(&mut ws).unwrap();
+        assert_eq!(ws.flat_files.len(), 1);
+        assert_eq!(ws.flat_files[0].path, link);
+        assert_eq!(read_document(&link).unwrap(), "插图");
+        std::fs::remove_file(&note).unwrap();
+        assert_eq!(read_document(&link).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::create_dir(&note).unwrap();
+        assert_eq!(read_document(&link).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(search_workspace_files(&ws.flat_files, &HashMap::new(), "插图", true, 10).total_matches, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
