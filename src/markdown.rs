@@ -8,7 +8,8 @@ pub struct OutlineItem {
     pub level: u8,
     pub title: String,
     pub line: usize,
-    pub byte_offset: usize,
+    /// 标题的末行，包含 Setext 标题下方的分隔线。
+    pub end_line: usize,
 }
 
 /// Column alignment in a GFM table.
@@ -256,11 +257,17 @@ pub fn extract_outline(markdown: &str) -> Vec<OutlineItem> {
                     let trimmed = title.trim();
                     if !trimmed.is_empty() {
                         let line = byte_to_line(&line_starts, byte_offset);
+                        let end = fm_end_byte + range.end;
+                        let end_line = if line_starts.get(line + 1).is_some_and(|&next| next < end) {
+                            byte_to_line(&line_starts, end - 1)
+                        } else {
+                            line
+                        };
                         items.push(OutlineItem {
                             level,
                             title: trimmed.to_owned(),
                             line,
-                            byte_offset,
+                            end_line,
                         });
                     }
                 }

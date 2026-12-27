@@ -1198,7 +1198,7 @@ mod quick_open_tests {
     fn heading_matches_follow_outline_snapshots_and_preserve_lines() {
         let workspace = Workspace::default();
         let outline: Arc<[OutlineItem]> = (0..60).map(|i| OutlineItem {
-            line: i * 3, byte_offset: i * 10, level: 2,
+            line: i * 3, end_line: i * 3, level: 2,
             title: if i >= 58 { "小节总结".to_owned() } else { format!("第{i}节") },
         }).collect();
         let mut state = QuickOpenState { query: "#".to_owned(), ..QuickOpenState::default() };

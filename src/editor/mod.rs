@@ -245,7 +245,7 @@ pub struct EditorView {
     need_scroll_to_caret: bool,
     pending_scroll_anchor: Option<(usize, usize, f32)>,
     request_initial_focus: bool,
-    previous_wrap: Option<layout::WrapCache>,
+    recent_wraps: Vec<layout::WrapCache>,
     preferred_x: Option<f32>,
     pending_jump_line: Option<usize>,
 }
@@ -290,7 +290,7 @@ impl EditorView {
             need_scroll_to_caret: false,
             pending_scroll_anchor: None,
             request_initial_focus: true,
-            previous_wrap: None,
+            recent_wraps: Vec::new(),
             preferred_x: None,
             pending_jump_line: None,
         }
@@ -539,15 +539,11 @@ impl EditorView {
             // Fast path: if a single-line edit cannot affect any heading, skip cloning the full
             // document and re-running `pulldown-cmark`.
             if let Some(edit_line) = self.buffer.single_line_edit_since(self.outline_version) {
-                let touches_existing = self
-                    .outline
-                    .binary_search_by_key(&edit_line, |it| it.line)
-                    .is_ok()
-                    || (edit_line > 0
-                        && self
-                            .outline
-                            .binary_search_by_key(&(edit_line - 1), |it| it.line)
-                            .is_ok());
+                // Setext 标题可跨多行，也可能向上扩展到刚输入的段落。ATX 标题后的正文可直接复用大纲。
+                let next = self.outline.partition_point(|it| it.end_line < edit_line);
+                let touches_existing = self.outline.get(next).is_some_and(|it| {
+                    it.line <= edit_line || (it.end_line > it.line && it.line == edit_line + 1)
+                });
                 if !touches_existing {
                     let prev_fence = self.layout.doc_id == self.buffer.doc_id()
                         && self
