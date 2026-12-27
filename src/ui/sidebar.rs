@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cpui::{CursorIcon, IconName, Style, Ui};
 
@@ -35,10 +36,12 @@ pub struct SidebarState {
     pub search_query: String,
     pub search_case_sensitive: bool,
     pub focus_search_input: bool,
-    search_cache_key: (u64, u64, String, bool),
+    search_cache_key: Option<(u64, String, bool)>,
     search_engine: WorkspaceSearchEngine,
     pub(crate) search_results: WorkspaceSearchResults,
     collapsed_search_files: HashSet<PathBuf>,
+    changed_paths: HashSet<PathBuf>,
+    search_due: Option<Instant>,
 }
 
 impl Default for SidebarState {
@@ -56,10 +59,12 @@ impl Default for SidebarState {
             search_query: String::new(),
             search_case_sensitive: false,
             focus_search_input: false,
-            search_cache_key: (0, 0, String::new(), false),
+            search_cache_key: None,
             search_engine: WorkspaceSearchEngine::default(),
             search_results: WorkspaceSearchResults::default(),
             collapsed_search_files: HashSet::new(),
+            changed_paths: HashSet::new(),
+            search_due: None,
         }
     }
 }
@@ -71,17 +76,20 @@ impl SidebarState {
     }
 
     pub fn invalidate_search_cache(&mut self) {
-        self.search_cache_key = (u64::MAX, u64::MAX, String::new(), false);
+        if self.search_engine.is_searching() {
+            self.search_engine.cancel();
+        }
+        self.search_cache_key = None;
+        self.search_results = WorkspaceSearchResults::default();
+        self.changed_paths.clear();
+        self.search_due = None;
     }
 
-    /// Zero-allocation check for whether workspace search needs to re-run this frame.
-    pub fn needs_search_refresh(&self, workspace_rev: u64, live_content_rev: u64) -> bool {
-        self.tab == SidebarTab::Search
-            && !self.search_query.trim().is_empty()
-            && (self.search_cache_key.0 != workspace_rev
-                || self.search_cache_key.1 != live_content_rev
-                || self.search_cache_key.2 != self.search_query
-                || self.search_cache_key.3 != self.search_case_sensitive)
+    /// 查询、大小写或目录快照发生变化时，不能复用旧命中。
+    fn needs_search_refresh(&self, workspace_rev: u64) -> bool {
+        self.search_cache_key.as_ref().is_none_or(|(rev, query, sensitive)| {
+            *rev != workspace_rev || *query != self.search_query || *sensitive != self.search_case_sensitive
+        })
     }
 
     fn sync_outline_doc(&mut self, doc_id: u64) {
@@ -93,45 +101,66 @@ impl SidebarState {
         }
     }
 
-    /// 输入更新后才为新查询收集快照，旧任务结果不参与下一轮搜索。
+    /// 新查询立即提交，同一查询下合并连续编辑，等上一轮结果完整返回再更新受影响的文件。
     pub fn sync_async_search(
         &mut self,
-        ui: &Ui<'_>,
+        ui: &mut Ui<'_>,
         workspace: &Workspace,
-        live_content_rev: u64,
-        build_live_overrides: impl FnOnce() -> HashMap<PathBuf, ropey::Rope>,
+        build_live_overrides: impl FnOnce(Option<&HashSet<PathBuf>>) -> HashMap<PathBuf, ropey::Rope>,
     ) {
-        let trimmed_empty = self.search_query.trim().is_empty();
-        if trimmed_empty {
-            if self.search_engine.is_searching() || !self.search_results.files.is_empty() {
-                self.search_engine.cancel();
-                self.search_results = WorkspaceSearchResults::default();
+        if self.search_query.trim().is_empty() {
+            if self.search_cache_key.is_some() {
+                self.invalidate_search_cache();
             }
-            self.search_cache_key = (
-                workspace.revision,
-                live_content_rev,
-                self.search_query.clone(),
-                self.search_case_sensitive,
-            );
+            return;
+        }
+        if workspace.is_scanning() {
             return;
         }
 
-        if !workspace.is_scanning() && self.needs_search_refresh(workspace.revision, live_content_rev) {
-            self.search_cache_key = (
-                workspace.revision,
-                live_content_rev,
-                self.search_query.clone(),
-                self.search_case_sensitive,
-            );
-            self.search_results = WorkspaceSearchResults::default();
-            self.search_engine.submit(
-                ui.waker(),
-                workspace.flat_files.clone(),
-                build_live_overrides(),
-                self.search_query.clone(),
-                self.search_case_sensitive,
-                300,
-            );
+        let refresh = if self.needs_search_refresh(workspace.revision) {
+            self.search_cache_key = Some((workspace.revision, self.search_query.clone(), self.search_case_sensitive));
+            None
+        } else if let Some(due) = self.search_due {
+            let now = Instant::now();
+            if now < due {
+                ui.request_repaint_after(due - now);
+                return;
+            }
+            if self.search_engine.is_searching() {
+                return;
+            }
+            Some((std::mem::take(&mut self.search_results), std::mem::take(&mut self.changed_paths)))
+        } else {
+            return;
+        };
+
+        self.changed_paths.clear();
+        self.search_due = None;
+        self.search_results = WorkspaceSearchResults::default();
+        // 若上次结果截断，补查时还可能用到截断位置之后的后台草稿。
+        let paths = refresh.as_ref().filter(|(base, _)| !base.truncated).map(|(_, paths)| paths);
+        let live = build_live_overrides(paths);
+        self.search_engine.submit(ui.waker(), workspace.flat_files.clone(), live, self.search_query.clone(), self.search_case_sensitive, refresh);
+    }
+
+    /// 只记录当前工作区内的变动路径，连续输入期间不复制文稿快照。
+    pub fn note_search_change(&mut self, workspace: &Workspace, path: &Path) {
+        if self.search_cache_key.is_none() || !workspace.root.as_deref().is_some_and(|root| path.starts_with(root)) {
+            return;
+        }
+        if !self.changed_paths.contains(path) {
+            self.changed_paths.insert(path.to_path_buf());
+        }
+        self.search_due = Some(Instant::now() + Duration::from_millis(160));
+    }
+
+    /// 磁盘写入可能同时改变链接与源文件，存在别名时重新确认完整结果。
+    pub fn note_disk_change(&mut self, workspace: &Workspace, path: &Path) {
+        if workspace.has_file_links {
+            self.invalidate_search_cache();
+        } else {
+            self.note_search_change(workspace, path);
         }
     }
 }
@@ -145,7 +174,6 @@ pub struct SidebarProps<'a> {
     pub workspace: &'a Workspace,
     pub current_file: Option<&'a PathBuf>,
     pub dirty_files: &'a HashSet<PathBuf>,
-    pub live_content_rev: u64,
 }
 
 pub fn show_sidebar(
@@ -206,7 +234,6 @@ pub fn show_sidebar(
                         state,
                         props.locale,
                         props.workspace,
-                        props.live_content_rev,
                         out_commands,
                     );
                 }
@@ -633,7 +660,6 @@ fn show_search_panel(
     state: &mut SidebarState,
     locale: Locale,
     workspace: &Workspace,
-    live_content_rev: u64,
     out_commands: &mut Vec<Command>,
 ) {
     let s = locale.strings();
@@ -688,7 +714,11 @@ fn show_search_panel(
             }
         });
 
-    if state.needs_search_refresh(workspace.revision, live_content_rev) || workspace.is_scanning() {
+    if state.search_query.trim().is_empty() {
+        ui.text(s.workspace_search_prompt).text_sm().muted().m(10);
+        return;
+    }
+    if state.needs_search_refresh(workspace.revision) || workspace.is_scanning() {
         ui.text(s.workspace_searching).text_sm().muted().m(10);
         return;
     }
@@ -696,12 +726,8 @@ fn show_search_panel(
         state.search_results = done;
     }
 
-    if state.search_query.trim().is_empty() {
-        ui.text(s.workspace_search_prompt).text_sm().muted().m(10);
-        return;
-    }
-
-    if state.search_engine.is_searching() && state.search_results.files.is_empty() {
+    // 等待更新期间不允许按旧行号跳转。
+    if state.search_due.is_some() || state.search_engine.is_searching() {
         ui.text(s.workspace_searching).text_sm().muted().m(10);
         return;
     }
@@ -720,9 +746,6 @@ fn show_search_panel(
         ))
         .text_sm()
         .muted();
-        if state.search_engine.is_searching() {
-            ui.text(s.workspace_searching).text_sm().muted();
-        }
     });
 
     let compact = ui.theme().compact();

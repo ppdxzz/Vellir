@@ -150,7 +150,6 @@ pub struct VellirApp {
 
     sidebar: SidebarState,
     last_active_tab_id: Option<u64>,
-    search_live_rev: u64,
     status_notice: Option<StatusNotice>,
     last_edit_version: u64,
 
@@ -209,7 +208,6 @@ impl VellirApp {
             editor,
             sidebar: SidebarState::default(),
             last_active_tab_id: None,
-            search_live_rev: 1,
             status_notice: None,
             last_edit_version,
             pending_action: None,
@@ -273,6 +271,10 @@ impl VellirApp {
             0.0,
         );
         if let Some(tab) = self.tabs.get_mut(idx) {
+            // 同一帧输入后立即切换标签时，下一帧已无法通过当前文稿版本发现这次修改。
+            if buf.version() != self.last_edit_version && let Some(path) = &tab.session.file_path {
+                self.sidebar.note_search_change(&self.workspace, path);
+            }
             tab.stashed_buffer = Some(buf);
             tab.mode = mode;
             tab.scroll_y = scroll_y;
@@ -337,6 +339,7 @@ impl VellirApp {
         if !changed {
             return;
         }
+        self.sidebar.note_disk_change(&self.workspace, &path);
         let Ok(disk_text) = read_document(&path) else {
             if let Some(sess) = self.active_session_mut() {
                 sess.external_conflict = true;
@@ -353,7 +356,6 @@ impl VellirApp {
         if !self.editor.buffer.is_dirty() {
             self.editor.reload_preserving_view(&disk_text);
             self.last_edit_version = self.editor.buffer.version();
-            self.sidebar.invalidate_search_cache();
             if let Some(sess) = self.active_session_mut() {
                 sess.external_conflict = false;
             }
@@ -407,6 +409,7 @@ impl VellirApp {
         let Some(path) = self.active_file_path().cloned() else {
             return;
         };
+        self.sidebar.note_disk_change(&self.workspace, &path);
         let disk_text = match read_document(&path) {
             Ok(text) => text,
             Err(err) => {
@@ -437,7 +440,6 @@ impl VellirApp {
             self.update_watch_target();
             self.find.invalidate_cache();
             self.refresh_find_matches(false);
-            self.sidebar.invalidate_search_cache();
             self.set_notice(s.notice_reloaded, NoticeKind::Info);
         } else {
             if let Some(sess) = self.active_session_mut() {
@@ -547,9 +549,12 @@ impl VellirApp {
     }
 
     fn close_tab_now(&mut self, tab_id: u64) {
-        let Some((was_active, next_idx)) = self.tabs.remove_by_id(tab_id) else {
+        let Some((was_active, next_idx, path)) = self.tabs.remove_by_id(tab_id) else {
             return;
         };
+        if let Some(path) = path {
+            self.sidebar.note_search_change(&self.workspace, &path);
+        }
         self.forget_tab_positions(tab_id);
         if was_active {
             if let Some(next) = next_idx {
@@ -564,7 +569,6 @@ impl VellirApp {
                 self.status_notice = None;
             }
         }
-        self.search_live_rev = self.search_live_rev.wrapping_add(1);
     }
 
     /// Closes a batch of tabs, prompting for any dirty tab one by one while keeping
@@ -603,6 +607,7 @@ impl VellirApp {
             return;
         };
         let s = self.config.locale.strings();
+        self.sidebar.note_disk_change(&self.workspace, &path);
         match read_document(&path) {
             Ok(disk_text) => {
                 self.editor.reload_preserving_view(&disk_text);
@@ -613,7 +618,6 @@ impl VellirApp {
                 self.update_watch_target();
                 self.find.invalidate_cache();
                 self.refresh_find_matches(false);
-                self.sidebar.invalidate_search_cache();
                 self.set_notice(s.notice_reloaded, NoticeKind::Success);
             }
             Err(err) => {
@@ -636,6 +640,10 @@ impl VellirApp {
         let content = self.editor.buffer.text_for_save();
         match atomic_write_file(&path, content.as_bytes()) {
             Ok(()) => {
+                if let Some(old_path) = self.tabs.active_file_path() && old_path != &path {
+                    self.sidebar.note_search_change(&self.workspace, old_path);
+                }
+                self.sidebar.note_disk_change(&self.workspace, &path);
                 self.editor.buffer.mark_saved();
                 let is_new_in_ws = self.workspace.contains_and_missing(&path);
                 let mtime = self.watcher.watch(Some(&path));
@@ -664,8 +672,6 @@ impl VellirApp {
                 if is_new_in_ws {
                     self.workspace.rescan();
                 }
-                self.search_live_rev = self.search_live_rev.wrapping_add(1);
-                self.sidebar.invalidate_search_cache();
                 self.config.record_recent_file(path);
                 self.config.save();
                 self.set_notice(s.notice_saved, NoticeKind::Success);
@@ -798,7 +804,6 @@ impl VellirApp {
         self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
         self.workspace.rescan();
         self.workspace.reveal_path(new_path);
-        self.search_live_rev = self.search_live_rev.wrapping_add(1);
         self.sidebar.invalidate_search_cache();
     }
 
@@ -833,7 +838,6 @@ impl VellirApp {
         self.sync_editor_paths();
         self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
         self.workspace.rescan();
-        self.search_live_rev = self.search_live_rev.wrapping_add(1);
         self.sidebar.invalidate_search_cache();
     }
 
@@ -1100,7 +1104,12 @@ impl VellirApp {
             // View & Writing Flow
             Command::ToggleSidebar => {
                 self.config.sidebar_visible = !self.config.sidebar_visible;
+                // 分栏切换会改变正文控件的父节点，恢复切换前的输入焦点。
+                if self.view == AppView::Editor && self.editor.is_focused() {
+                    self.editor.request_focus();
+                }
                 self.config.save();
+                ui.request_repaint();
             }
             Command::ToggleMode => {
                 if self.view == AppView::Editor {
@@ -1745,6 +1754,23 @@ impl VellirApp {
             self.find_origin = None;
         }
     }
+
+    /// 在绘制前和命令处理后同步文稿版本，避免漏掉这一帧的正文编辑和撤销。
+    fn sync_document_edits(&mut self) {
+        let current_ver = self.editor.buffer.version();
+        if current_ver != self.last_edit_version {
+            self.last_edit_version = current_ver;
+            if let Some(path) = self.tabs.active_file_path() {
+                self.sidebar.note_search_change(&self.workspace, path);
+            }
+            if self.editor.buffer.is_dirty() {
+                self.status_notice = None;
+            }
+            if self.find.open {
+                self.refresh_find_matches(false);
+            }
+        }
+    }
 }
 
 impl App for VellirApp {
@@ -1789,17 +1815,7 @@ impl App for VellirApp {
             ui.set_title("Vellir");
         }
 
-        let current_ver = self.editor.buffer.version();
-        if current_ver != self.last_edit_version {
-            self.last_edit_version = current_ver;
-            self.search_live_rev = self.search_live_rev.wrapping_add(1);
-            if self.editor.buffer.is_dirty() {
-                self.status_notice = None;
-            }
-            if self.find.open {
-                self.refresh_find_matches(false);
-            }
-        }
+        self.sync_document_edits();
 
         let active_spec = self.active_spec;
         let locale = self.config.locale;
@@ -1874,7 +1890,6 @@ impl App for VellirApp {
                 ui.row().fill().children(|ui| {
                     if show_sidebar_now {
                         let mut width = self.config.sidebar_width;
-                        let live_rev = self.search_live_rev;
                         let sidebar_props = SidebarProps {
                             locale,
                             spec: active_spec,
@@ -1884,7 +1899,6 @@ impl App for VellirApp {
                             workspace: &self.workspace,
                             current_file: active_file_cloned.as_ref(),
                             dirty_files: &dirty_files,
-                            live_content_rev: live_rev,
                         };
                         ui.resizable(&mut width)
                             .min(190)
@@ -2139,8 +2153,9 @@ impl App for VellirApp {
         }
 
         // 输入、标签和文件操作都完成后，用最终查询条件与同一时刻的未保存内容发起搜索。
+        self.sync_document_edits();
         if self.config.sidebar_visible && self.sidebar.tab == SidebarTab::Search && self.workspace.root.is_some() {
-            self.sidebar.sync_async_search(ui, &self.workspace, self.search_live_rev, || self.tabs.collect_dirty_tab_texts(&self.editor.buffer));
+            self.sidebar.sync_async_search(ui, &self.workspace, |paths| self.tabs.collect_dirty_tab_texts(&self.editor.buffer, paths));
         }
 
         // Ensure any modal freshly triggered after layout opens immediately on the next frame.
@@ -2666,5 +2681,85 @@ mod tests {
         assert!(app.status_notice.is_none());
         assert!(app.editor.buffer.is_dirty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 同一帧换出刚编辑的文稿，搜索仍需更新两个标签，并在关闭后台草稿后恢复磁盘命中。
+    #[test]
+    fn workspace_search_tracks_stashed_edits_and_discard() {
+        let dir = std::env::temp_dir().join(format!("vellir-search-tabs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = dir.join("a.md");
+        let second = dir.join("b.md");
+        std::fs::write(&first, "命中原文").unwrap();
+        std::fs::write(&second, "正文").unwrap();
+        let mut app = test_app();
+        assert!(app.open_file_path(first.clone()));
+        let id = app.tabs.active_tab().unwrap().id;
+        assert!(app.open_file_path(second.clone()));
+        app.config.sidebar_visible = true;
+        app.sidebar.open_workspace_search();
+        app.sidebar.search_query = "命中".into();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(960.0, 600.0, 1.0).unwrap();
+        for step in 0..3 {
+            if step == 1 {
+                app.mount_tab(0);
+                app.editor.buffer.replace_range(0.."命中".len(), "改写");
+                app.mount_tab(1);
+                app.editor.buffer.insert_text("命中");
+            } else if step == 2 {
+                app.close_tab_now(id);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let expected = match step {
+                0 => vec![&first],
+                1 => vec![&second],
+                _ => vec![&first, &second],
+            };
+            loop {
+                ctx.frame(&mut screen, &mut app);
+                if app.sidebar.search_results.files.iter().map(|file| &file.path).eq(expected.iter().copied()) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "第 {step} 步的工作区搜索结果未更新");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "命中原文");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "正文");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 通过真实命令收起与展开侧栏，确认仍可直接向正文输入。
+    #[test]
+    fn toggling_sidebar_keeps_editor_focus() {
+        struct Toggle(VellirApp, bool);
+        impl App for Toggle {
+            // 按主界面的顺序在绘制后派发切换命令。
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.ui(ui);
+                if std::mem::take(&mut self.1) {
+                    self.0.dispatch(Command::ToggleSidebar, ui);
+                }
+            }
+        }
+        let mut app = Toggle(test_app(), false);
+        app.0.new_document_now();
+        app.0.config.sidebar_visible = true;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(960.0, 600.0, 1.0).unwrap();
+        for ch in ['收', '展'] {
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            assert!(app.0.editor.is_focused());
+            app.1 = true;
+            for _ in 0..3 {
+                ctx.frame(&mut screen, &mut app);
+            }
+            ctx.input.text.push(ch);
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.0.editor.buffer.text(), "收展");
     }
 }

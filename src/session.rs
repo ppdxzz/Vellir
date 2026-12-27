@@ -325,24 +325,24 @@ impl TabManager {
         self.bump_revision();
     }
 
-    /// Removes the tab with `tab_id`. Returns `(was_active, suggested_next_active_index)`.
-    pub fn remove_by_id(&mut self, tab_id: u64) -> Option<(bool, Option<usize>)> {
+    /// 返回是否关闭了当前标签、建议激活的下标和需要更新搜索结果的原路径。
+    pub fn remove_by_id(&mut self, tab_id: u64) -> Option<(bool, Option<usize>, Option<PathBuf>)> {
         let idx = self.index_by_id(tab_id)?;
         let was_active = self.active == Some(idx);
-        self.tabs.remove(idx);
+        let path = self.tabs.remove(idx).session.file_path;
         self.bump_revision();
 
         if was_active {
             self.active = None;
             let next = (!self.tabs.is_empty()).then(|| idx.min(self.tabs.len() - 1));
-            Some((true, next))
+            Some((true, next, path))
         } else {
             if let Some(active) = self.active
                 && active > idx
             {
                 self.active = Some(active - 1);
             }
-            Some((false, self.active))
+            Some((false, self.active, path))
         }
     }
 
@@ -439,12 +439,16 @@ impl TabManager {
         out
     }
 
-    pub fn collect_dirty_tab_texts(&self, active_buffer: &DocumentBuffer) -> HashMap<PathBuf, ropey::Rope> {
+    /// 在提交搜索任务时才获取未保存的快照，增量更新只收集指定路径。
+    pub fn collect_dirty_tab_texts(&self, active_buffer: &DocumentBuffer, paths: Option<&HashSet<PathBuf>>) -> HashMap<PathBuf, ropey::Rope> {
         let mut out = HashMap::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(ref path) = tab.session.file_path else {
                 continue;
             };
+            if paths.is_some_and(|changed| !changed.contains(path)) {
+                continue;
+            }
             if self.active == Some(i) {
                 if active_buffer.is_dirty() {
                     out.insert(path.clone(), active_buffer.text_snapshot());
@@ -585,13 +589,13 @@ mod tests {
         assert_eq!(mgr.active_tab().map(|t| t.id), Some(id2));
 
         // Remove inactive tab after active -> active stays 0.
-        assert_eq!(mgr.remove_by_id(id1), Some((false, Some(0))));
+        assert_eq!(mgr.remove_by_id(id1), Some((false, Some(0), None)));
         assert_eq!(mgr.active_index(), Some(0));
 
         // Remove active tab -> suggests index 0 (id0).
-        assert_eq!(mgr.remove_by_id(id2), Some((true, Some(0))));
+        assert_eq!(mgr.remove_by_id(id2), Some((true, Some(0), None)));
         mgr.set_active_index(Some(0));
-        assert_eq!(mgr.remove_by_id(id0), Some((true, None)));
+        assert_eq!(mgr.remove_by_id(id0), Some((true, None, None)));
         assert!(mgr.is_empty());
     }
 }

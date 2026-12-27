@@ -49,6 +49,7 @@ pub struct Workspace {
     scan_waker: Option<Waker>,
     scan: Option<PendingScan>,
     expand_top_level: bool,
+    pub has_file_links: bool,
 }
 
 #[derive(Debug)]
@@ -61,6 +62,7 @@ struct PendingScan {
 struct DirectorySnapshot {
     tree: Vec<FileTreeNode>,
     files: Arc<[FlatFile]>,
+    has_file_links: bool,
 }
 
 impl Workspace {
@@ -69,6 +71,7 @@ impl Workspace {
             self.root = Some(dir);
             self.tree.clear();
             self.flat_files = Arc::default();
+            self.has_file_links = false;
             self.expanded_dirs.clear();
             self.expand_top_level = true;
             self.revision = self.revision.wrapping_add(1);
@@ -221,6 +224,7 @@ impl Workspace {
         }
         self.tree = snapshot.tree;
         self.flat_files = snapshot.files;
+        self.has_file_links = snapshot.has_file_links;
         self.revision = self.revision.wrapping_add(1);
         Ok(true)
     }
@@ -237,8 +241,9 @@ impl Workspace {
         std::thread::spawn(move || {
             let mut files = Vec::new();
             let cancelled = || latest.load(Ordering::Relaxed) != generation;
-            let snapshot = scan_markdown_tree(&root, &root, 0, 10, &mut files, &cancelled)
-                .map(|tree| DirectorySnapshot { tree, files: files.into() });
+            let mut has_file_links = false;
+            let snapshot = scan_markdown_tree(&root, &root, 0, 10, &mut files, &cancelled, &mut has_file_links)
+                .map(|tree| DirectorySnapshot { tree, files: files.into(), has_file_links });
             if tx.send(snapshot).is_ok() {
                 waker.wake();
             }
@@ -381,6 +386,7 @@ fn scan_markdown_tree(
     max_depth: usize,
     flat: &mut Vec<FlatFile>,
     cancelled: &dyn Fn() -> bool,
+    has_file_links: &mut bool,
 ) -> std::io::Result<Vec<FileTreeNode>> {
     let read_dir = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -411,6 +417,7 @@ fn scan_markdown_tree(
             if !(kind.is_file() || kind.is_symlink() && path.is_file()) {
                 continue;
             }
+            *has_file_links |= kind.is_symlink();
         }
         children.push((path, kind.is_dir()));
     }
@@ -429,7 +436,7 @@ fn scan_markdown_tree(
         };
         if is_dir {
             if depth < max_depth {
-                let sub_nodes = scan_markdown_tree(root, &path, depth + 1, max_depth, flat, cancelled)?;
+                let sub_nodes = scan_markdown_tree(root, &path, depth + 1, max_depth, flat, cancelled, has_file_links)?;
                 let show_empty_dir = sub_nodes.is_empty()
                     && name != "assets"
                     && is_truly_empty_dir(&path);
@@ -710,7 +717,7 @@ struct SearchJob {
     live_overrides: HashMap<PathBuf, ropey::Rope>,
     query: String,
     case_sensitive: bool,
-    max_total_matches: usize,
+    refresh: Option<(WorkspaceSearchResults, HashSet<PathBuf>)>,
 }
 
 struct SearchShared {
@@ -795,7 +802,7 @@ impl WorkspaceSearchEngine {
         live_overrides: HashMap<PathBuf, ropey::Rope>,
         query: String,
         case_sensitive: bool,
-        max_total_matches: usize,
+        refresh: Option<(WorkspaceSearchResults, HashSet<PathBuf>)>,
     ) {
         if !self.started {
             self.started = true;
@@ -831,7 +838,8 @@ impl WorkspaceSearchEngine {
                     &job.live_overrides,
                     &job.query,
                     job.case_sensitive,
-                    job.max_total_matches,
+                    300,
+                    job.refresh,
                     Some((&shared.latest_gen, job.generation)),
                 );
                 if let Some(results) = res
@@ -853,7 +861,7 @@ impl WorkspaceSearchEngine {
                 live_overrides,
                 query,
                 case_sensitive,
-                max_total_matches,
+                refresh,
             });
             self.shared.cv.notify_one();
         }
@@ -889,6 +897,7 @@ pub fn search_workspace_files(
         case_sensitive,
         max_total_matches,
         None,
+        None,
     )
     .unwrap_or_default()
 }
@@ -899,6 +908,7 @@ fn search_workspace_files_cancellable(
     query: &str,
     case_sensitive: bool,
     max_total_matches: usize,
+    refresh: Option<(WorkspaceSearchResults, HashSet<PathBuf>)>,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Option<WorkspaceSearchResults> {
     let q = query.trim();
@@ -914,6 +924,8 @@ fn search_workspace_files_cancellable(
         !case_sensitive && !q_lower.is_ascii() && q.chars().all(|c| !c.is_uppercase() && !c.is_lowercase());
     let mut out = WorkspaceSearchResults::default();
     const MAX_PER_FILE: usize = 30;
+    // 目录与查询条件相同时，按目录顺序消耗上次命中，不需要维护第二份文件索引。
+    let mut cached = refresh.map(|(base, changed)| (base.files.into_iter().peekable(), changed, base.truncated));
 
     for file in files {
         if let Some((latest, my_gen)) = cancel
@@ -924,6 +936,24 @@ fn search_workspace_files_cancellable(
         if out.total_matches >= max_total_matches {
             out.truncated = true;
             break;
+        }
+        if let Some((previous, changed, truncated)) = &mut cached {
+            let hit = previous.next_if(|hit| hit.path == file.path);
+            let dirty = changed.contains(&file.path);
+            let remaining = max_total_matches - out.total_matches;
+            // 上次达到总上限时，末篇可能只查了一部分。前面的命中减少时从该篇继续查。
+            let at_cutoff = *truncated && previous.peek().is_none();
+            if at_cutoff && (dirty || hit.as_ref().is_none_or(|entry| entry.matches.len() < remaining)) {
+                cached = None;
+            } else if !dirty {
+                if let Some(mut hit) = hit {
+                    hit.matches.truncate(remaining);
+                    out.total_matches += hit.matches.len();
+                    out.truncated = out.total_matches == max_total_matches;
+                    out.files.push(hit);
+                }
+                continue;
+            }
         }
         let content;
         if let Some(live) = live_overrides.get(&file.path) {
@@ -942,6 +972,9 @@ fn search_workspace_files_cancellable(
         }
         let mut file_matches = Vec::new();
         for (line_idx, raw_line) in content.split('\n').enumerate() {
+            if line_idx % 1024 == 0 && let Some((latest, my_gen)) = cancel && latest.load(Ordering::Relaxed) != my_gen {
+                return None;
+            }
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             if line.is_empty() {
                 continue;
@@ -1039,28 +1072,26 @@ fn find_first_in_line(
 }
 
 fn build_match_snippet(line: &str, byte_start: usize, max_chars: usize) -> String {
-    let trimmed = line.trim();
-    if trimmed.chars().count() <= max_chars {
+    let left_trimmed = line.trim_start();
+    let trimmed = left_trimmed.trim_end();
+    if trimmed.len() <= max_chars {
         return trimmed.to_owned();
     }
-    let leading_ws = line.len().saturating_sub(line.trim_start().len());
+    let leading_ws = line.len() - left_trimmed.len();
     let rel_byte = byte_start.saturating_sub(leading_ws).min(trimmed.len());
-    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
-    let match_ci = chars
-        .binary_search_by_key(&rel_byte, |(b, _)| *b)
-        .unwrap_or_else(|i| i.min(chars.len().saturating_sub(1)));
+    // 只向命中两侧读取摘要需要的字符，避免给整条长行构建字符索引。
     let half = max_chars / 2;
-    let start_ci = match_ci.saturating_sub(half);
-    let end_ci = (start_ci + max_chars).min(chars.len());
-    let start_ci = end_ci.saturating_sub(max_chars);
-    let mut out = String::new();
-    if start_ci > 0 {
+    let mut start = trimmed[..rel_byte].char_indices().rev().take(half).last().map_or(rel_byte, |(i, _)| i);
+    let end = trimmed[start..].char_indices().nth(max_chars).map_or(trimmed.len(), |(i, _)| start + i);
+    if end == trimmed.len() && start > 0 {
+        start = trimmed.char_indices().rev().take(max_chars).last().map_or(end, |(i, _)| i);
+    }
+    let mut out = String::with_capacity(end - start + 6);
+    if start > 0 {
         out.push('…');
     }
-    for &(_, ch) in &chars[start_ci..end_ci] {
-        out.push(ch);
-    }
-    if end_ci < chars.len() {
+    out.push_str(&trimmed[start..end]);
+    if end < trimmed.len() {
         out.push('…');
     }
     out
@@ -1346,6 +1377,7 @@ mod tests {
         assert_eq!(ws.revision, revision + 1);
         assert!(!ws.is_scanning());
         assert!(ws.expanded_dirs.contains(&deep));
+        assert_eq!(ws.has_file_links, cfg!(unix));
         let names: Vec<_> = ws.flat_files.iter().map(|f| f.name.as_str()).collect();
         #[cfg(unix)]
         assert_eq!(names, ["文档.md", "link.md", "z.md"]);
@@ -1422,5 +1454,68 @@ mod tests {
         assert_eq!(read_document(&link).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(search_workspace_files(&ws.flat_files, &HashMap::new(), "插图", true, 10).total_matches, 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 两篇改稿分别新增和移除命中，未改稿件沿用旧结果，仍按工作区原顺序合并。
+    #[test]
+    fn incremental_search_reuses_only_unchanged_files() {
+        let files = ["z.md", "b.md", "c.md", "a.md"].map(|name| FlatFile {
+            name: name.to_owned(),
+            rel_path: name.to_owned(),
+            path: PathBuf::from(name),
+        });
+        let initial = HashMap::from([
+            (files[0].path.clone(), ropey::Rope::from_str("空")),
+            (files[1].path.clone(), ropey::Rope::from_str("旧命中")),
+            (files[2].path.clone(), ropey::Rope::from_str("原文")),
+            (files[3].path.clone(), ropey::Rope::from_str("标题\r\n保留命中\n末行命中")),
+        ]);
+        let base = search_workspace_files(&files, &initial, "命中", true, 4);
+        assert_eq!(base.total_matches, 3);
+        let mut live = HashMap::from([
+            (files[0].path.clone(), ropey::Rope::from_str("新增命中")),
+            (files[1].path.clone(), ropey::Rope::from_str("删除")),
+        ]);
+        let changed = live.keys().cloned().collect();
+        let refreshed = search_workspace_files_cancellable(&files, &live, "命中", true, 4, Some((base, changed)), None).unwrap();
+        assert_eq!(refreshed.total_matches, 3);
+        assert!(!refreshed.truncated);
+        assert_eq!(refreshed.files.len(), 2);
+        assert_eq!(refreshed.files[0].path, files[0].path);
+        assert_eq!(refreshed.files[1].path, files[3].path);
+        assert_eq!(refreshed.files[1].matches[0].line_idx, 1);
+        assert_eq!(refreshed.files[1].matches[1].preview, "末行命中");
+
+        live.insert(files[1].path.clone(), ropey::Rope::from_str("命中\n命中"));
+        let changed = HashSet::from([files[1].path.clone()]);
+        let limited = search_workspace_files_cancellable(&files, &live, "命中", true, 4, Some((refreshed, changed)), None).unwrap();
+        assert_eq!(limited.total_matches, 4);
+        assert!(limited.truncated);
+        assert_eq!(limited.files.len(), 3);
+        assert_eq!(limited.files[2].matches.len(), 1);
+        assert_eq!(limited.files[2].matches[0].preview, "保留命中");
+
+        // 截断前的首篇不再提供快照，必须复用；尾篇需要恢复上次未查到的行。
+        live.remove(&files[0].path);
+        live.insert(files[1].path.clone(), ropey::Rope::from_str("无"));
+        live.insert(files[3].path.clone(), initial[&files[3].path].clone());
+        let changed = HashSet::from([files[1].path.clone()]);
+        let recovered = search_workspace_files_cancellable(&files, &live, "命中", true, 4, Some((limited, changed)), None).unwrap();
+        assert_eq!(recovered.total_matches, 3);
+        assert!(!recovered.truncated);
+        assert_eq!(recovered.files[0].matches[0].preview, "新增命中");
+        assert_eq!(recovered.files[1].matches[1].preview, "末行命中");
+    }
+
+    /// 摘要在多字节字符、首尾截断与单行长文中保留原有的字符边界。
+    #[test]
+    fn snippets_keep_the_match_and_utf8_boundaries() {
+        let text = "  甲乙丙丁😊戊己庚辛壬癸  ";
+        assert_eq!(build_match_snippet(text, 2, 6), "甲乙丙丁😊戊…");
+        assert_eq!(build_match_snippet(text, text.find('😊').unwrap(), 6), "…乙丙丁😊戊己…");
+        assert_eq!(build_match_snippet(text, text.find('癸').unwrap(), 6), "…戊己庚辛壬癸");
+        assert_eq!(build_match_snippet(text, 2, 72), text.trim());
+        let long = format!("{}目标{}", "甲".repeat(100_000), "乙".repeat(100_000));
+        assert_eq!(build_match_snippet(&long, 300_000, 6), "…甲甲甲目标乙…");
     }
 }
