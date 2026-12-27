@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Vellir — 纯 Rust 轻量本地 Markdown 编辑器</title>
+  <meta name="description" content="零 WebView、约 5 MB，兼顾即时预览与 Obsidian 本地库的纯 Rust 跨平台 Markdown 编辑器。">
+  <meta property="og:title" content="Vellir — 纯 Rust 轻量本地 Markdown 编辑器">
+  <meta property="og:description" content="零 WebView · 约 5 MB · macOS &amp; Windows 本地优先写作工具。">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="./assets/preview-light.png">
+  <link rel="icon" type="image/png" href="./assets/logo.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Subtle Blue-Violet Ambient Backdrop -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-glow"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <!-- Floating Glass Island Header -->
+  <header class="site-header" id="top">
+    <div class="header-island">
+      <a class="brand" href="#top" aria-label="Vellir Home">
+        <img class="brand-icon" src="./assets/logo.png" width="26" height="26" alt="Vellir Logo">
+        <span class="brand-name">Vellir</span>
+      </a>
+
+      <nav class="main-nav" aria-label="Primary Navigation">
+        <a href="#experience" data-i18n="nav_experience">体验</a>
+        <a href="#highlights" data-i18n="nav_highlights">特性</a>
+        <a href="#download" data-i18n="nav_download">下载</a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="tool-pill-group">
+          <button type="button" class="nav-tool" id="theme-toggle" aria-label="Toggle Light/Dark Theme" title="切换亮暗模式">
+            <svg class="icon-moon" viewBox="0 0 24 24" width="14.5" height="14.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            <svg class="icon-sun" viewBox="0 0 24 24" width="14.5" height="14.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </button>
+          <span class="tool-sep" aria-hidden="true"></span>
+          <button type="button" class="nav-tool nav-lang" id="lang-toggle" aria-label="Switch Language">EN</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero + Clean Framed Software Stage -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <a class="release-pill reveal-hero" href="https://github.com/ppdxzz/Vellir/releases/latest" target="_blank" rel="noopener noreferrer">
+            <span class="release-pulse"></span>
+            <span id="release-pill-text">v0.13.0 · macOS &amp; Windows</span>
+            <span class="arrow">→</span>
+          </a>
+
+          <h1 class="hero-title reveal-hero delay-1" data-i18n="hero_title">
+            纯粹写作，轻盈如纸<br><span class="title-accent">纯 Rust 本地 Markdown</span>
+          </h1>
+
+          <p class="hero-subtitle reveal-hero delay-2" data-i18n="hero_subtitle">
+            零 WebView、约 5 MB，兼顾即时预览与 Obsidian 本地库。
+          </p>
+
+          <div class="hero-cta reveal-hero delay-3">
+            <a class="btn btn-ink btn-sheen" id="hero-primary-download" href="#download">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span id="hero-primary-label">下载 Vellir</span>
+            </a>
+            <a class="btn btn-subtle" href="#download" data-i18n="hero_all_downloads">全部版本</a>
+          </div>
+        </div>
+
+        <!-- Clean Stage: No Fake Top Bar Crowding the Real App UI -->
+        <div class="hero-stage-wrap reveal-hero delay-4">
+          <div class="stage-aura" aria-hidden="true"></div>
+          <div class="hero-stage" id="hero-stage">
+            <div class="stage-bezel">
+              <div class="stage-viewport">
+                <img id="showcase-img" src="./assets/preview-light.png" alt="Vellir Markdown 编辑器实机界面" loading="eager">
+              </div>
+            </div>
+          </div>
+
+          <div class="stage-controls">
+            <div class="stage-switcher" role="tablist" aria-label="Interface Previews">
+              <button type="button" class="stage-tab is-active" data-preview="light" role="tab" aria-selected="true" data-i18n="tab_preview_tabs">多标签与表格</button>
+              <button type="button" class="stage-tab" data-preview="guide" role="tab" aria-selected="false" data-i18n="tab_preview_guide">属性卡与提示块</button>
+              <button type="button" class="stage-tab" data-preview="dark" role="tab" aria-selected="false" data-i18n="tab_preview_dark">深色模式</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Experience -->
+    <section class="section" id="experience">
+      <div class="container">
+        <div class="split-showcase reveal">
+          <div class="split-copy">
+            <span class="eyebrow" data-i18n="exp_eyebrow">LIVE PREVIEW</span>
+            <h2 class="section-title align-left" data-i18n="exp_title">所见即所得，<br>始终纯文本</h2>
+            <p class="section-desc align-left" data-i18n="exp_desc">
+              点击切换场景或右上角模式，体验无跳动的编辑手感。
+            </p>
+
+            <div class="exp-tabs" role="tablist">
+              <button type="button" class="exp-tab is-active" data-exp="preview" role="tab" aria-selected="true">
+                <strong data-i18n="exp_t1_title">零跳动即时预览</strong>
+                <span data-i18n="exp_t1_desc">仅在光标处展开标记，排版稳定不闪烁。</span>
+              </button>
+              <button type="button" class="exp-tab" data-exp="table" role="tab" aria-selected="false">
+                <strong data-i18n="exp_t2_title">原位编辑表格</strong>
+                <span data-i18n="exp_t2_desc">点击单元格原位编辑，支持宽表换行与 TSV。</span>
+              </button>
+              <button type="button" class="exp-tab" data-exp="obsidian" role="tab" aria-selected="false">
+                <strong data-i18n="exp_t3_title">Obsidian 与离线公式</strong>
+                <span data-i18n="exp_t3_desc">Frontmatter、Callouts、双链与 LaTeX 原生渲染。</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="playground-card spotlight-card">
+            <div class="playground-bar">
+              <div class="playground-file">
+                <span class="file-dot"></span>
+                <span id="playground-filename">写作体验.md</span>
+              </div>
+              <div class="mode-toggle" role="group" aria-label="Editor Mode">
+                <button type="button" class="mode-btn is-active" data-mode="preview" data-i18n="mode_preview">即时预览</button>
+                <button type="button" class="mode-btn" data-mode="source" data-i18n="mode_source">源码</button>
+              </div>
+            </div>
+
+            <div class="playground-body" id="playground-body" data-scene="preview" data-mode="preview">
+              <div class="pg-scene is-active" data-scene-panel="preview">
+                <div class="pg-h1">轻盈写作，专注思考</div>
+                <div class="pg-preview">
+                  <p class="pg-p">
+                    底层由单一 <code>ropey::Rope</code> 驱动，
+                    <span class="pg-caret-token"><span class="pg-syn">**</span><strong>仅在光标处展开语法</strong><span class="pg-syn">**</span><span class="pg-cursor"></span></span>
+                    ，其余段落保持纸面成稿。
+                  </p>
+                  <div class="pg-check is-done"><span class="pg-box">✓</span><span>原生中文 IME 候选框精准跟随</span></div>
+                  <div class="pg-check"><span class="pg-box"></span><span>无损切换源码并保留阅读位置</span></div>
+                  <blockquote class="pg-quote">好工具应当隐入背景，让文字成为主角。</blockquote>
+                </div>
+                <pre class="pg-source"><code><span class="tk-kw">#</span> 轻盈写作，专注思考
+
+底层由单一 <span class="tk-str">`ropey::Rope`</span> 驱动，
+<span class="tk-kw">**</span>仅在光标处展开语法<span class="tk-kw">**</span>，其余段落保持纸面成稿。
+
+- [x] 原生中文 IME 候选框精准跟随
+- [ ] 无损切换源码并保留阅读位置
+
+<span class="tk-cm">&gt; 好工具应当隐入背景，让文字成为主角。</span></code></pre>
+              </div>
+
+              <div class="pg-scene" data-scene-panel="table">
+                <div class="pg-preview">
+                  <div class="pg-table-tools">
+                    <span class="tt-pill is-on">左对齐</span>
+                    <span class="tt-pill">居中</span>
+                    <span class="tt-pill">+ 行</span>
+                    <span class="tt-pill">+ 列</span>
+                    <span class="tt-pill">TSV</span>
+                  </div>
+                  <table class="pg-table">
+                    <thead>
+                      <tr><th>能力</th><th>传统方式</th><th>Vellir</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>修改表格</td>
+                        <td>切回竖线源码</td>
+                        <td class="is-editing">点击单元格直接编辑<span class="pg-cursor"></span></td>
+                      </tr>
+                      <tr>
+                        <td>多列宽表</td>
+                        <td>挤压变形</td>
+                        <td>弹性列宽 + 智能换行</td>
+                      </tr>
+                      <tr>
+                        <td>批量复制</td>
+                        <td>手动拼格式</td>
+                        <td>矩形选区 + TSV 粘贴</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <pre class="pg-source"><code>| 能力 | 传统方式 | Vellir |
+| :--- | :--- | :--- |
+| 修改表格 | 切回竖线源码 | 点击单元格直接编辑 |
+| 多列宽表 | 挤压变形 | 弹性列宽 + 智能换行 |
+| 批量复制 | 手动拼格式 | 矩形选区 + TSV 粘贴 |</code></pre>
+              </div>
+
+              <div class="pg-scene" data-scene-panel="obsidian">
+                <div class="pg-preview">
+                  <div class="pg-fm">
+                    <div class="pg-fm-row"><span>title</span><strong>知识库工作流</strong></div>
+                    <div class="pg-fm-row">
+                      <span>tags</span>
+                      <div class="pg-tags">
+                        <span class="pg-tag">rust</span>
+                        <span class="pg-tag">obsidian</span>
+                        <span class="pg-tag">local-first</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="pg-callout">
+                    <div class="pg-callout-title">✦ TIP · 离线公式与双链</div>
+                    <div class="pg-callout-body">
+                      支持 <span class="pg-hl">荧光高亮</span> 与 <span class="pg-wiki">[[架构笔记]]</span> 跳转：
+                    </div>
+                  </div>
+                  <div class="pg-math">
+                    <span class="m-it">x</span>
+                    <span>=</span>
+                    <span class="m-frac">
+                      <span>-b ± √(b² - 4ac)</span>
+                      <span class="m-bar"></span>
+                      <span>2a</span>
+                    </span>
+                  </div>
+                </div>
+                <pre class="pg-source"><code><span class="tk-cm">---</span>
+<span class="tk-kw">title:</span> 知识库工作流
+<span class="tk-kw">tags:</span> [rust, obsidian, local-first]
+<span class="tk-cm">---</span>
+
+&gt; [!TIP] 离线公式与双链
+&gt; 支持 <span class="tk-str">==荧光高亮==</span> 与 <span class="tk-kw">[[架构笔记]]</span> 跳转：
+
+<span class="tk-kw">$$</span>x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}<span class="tk-kw">$$</span></code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Concise 2x2 Core Highlights -->
+    <section class="section section-compact" id="highlights">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow" data-i18n="hi_eyebrow">BUILT DIFFERENT</span>
+          <h2 class="section-title" data-i18n="hi_title">极致轻盈，核心完备</h2>
+        </div>
+
+        <div class="highlights-grid">
+          <article class="hi-card spotlight-card reveal">
+            <div class="hi-top">
+              <span class="hi-kicker" data-i18n="h1_kicker">LIGHTWEIGHT</span>
+              <span class="hi-metric">~5 MB</span>
+            </div>
+            <h3 data-i18n="h1_title">不启动浏览器</h3>
+            <p data-i18n="h1_desc">纯 Rust + CPUI 原生绘制，无 Electron 内存负担。</p>
+            <div class="mini-compare" aria-hidden="true">
+              <div class="mc-row">
+                <div class="mc-label"><strong>Vellir</strong><span>~5 MB</span></div>
+                <div class="mc-track"><div class="mc-fill is-v" style="width: 8%;"></div></div>
+              </div>
+              <div class="mc-row">
+                <div class="mc-label"><span data-i18n="h1_electron">Electron 编辑器</span><span>120–180 MB</span></div>
+                <div class="mc-track"><div class="mc-fill is-e" style="width: 100%;"></div></div>
+              </div>
+            </div>
+          </article>
+
+          <article class="hi-card spotlight-card reveal delay-1">
+            <div class="hi-top">
+              <span class="hi-kicker" data-i18n="h2_kicker">OFFLINE ENGINE</span>
+              <span class="hi-metric">LaTeX · Mermaid</span>
+            </div>
+            <h3 data-i18n="h2_title">离线公式、流程图与高亮</h3>
+            <p data-i18n="h2_desc">零依赖绘制 LaTeX、Mermaid 流程图/时序图与常见语言代码。</p>
+            <svg class="mini-flow" viewBox="0 0 380 56" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="flowGrad" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="var(--accent)"/>
+                  <stop offset="100%" stop-color="var(--accent-violet)"/>
+                </linearGradient>
+              </defs>
+              <path d="M98 28 H144 M236 28 H282" stroke="var(--border-strong)" stroke-width="1.4"/>
+              <path class="flow-beam" d="M98 28 H144 M236 28 H282" stroke="url(#flowGrad)" stroke-width="2.2" stroke-dasharray="10 22"/>
+              <rect x="6" y="10" width="92" height="36" rx="9" class="mf-node"/>
+              <text x="52" y="32" text-anchor="middle" class="mf-text">.md / Math</text>
+              <rect x="144" y="8" width="92" height="40" rx="10" class="mf-node-accent"/>
+              <text x="190" y="32" text-anchor="middle" class="mf-text-accent">Vellir</text>
+              <rect x="282" y="10" width="92" height="36" rx="9" class="mf-node"/>
+              <text x="328" y="32" text-anchor="middle" class="mf-text">CPU Vector</text>
+            </svg>
+          </article>
+
+          <article class="hi-card spotlight-card reveal">
+            <div class="hi-top">
+              <span class="hi-kicker" data-i18n="h3_kicker">WORKSPACE</span>
+              <span class="hi-metric">Multi-Tab</span>
+            </div>
+            <h3 data-i18n="h3_title">多标签与全库检索</h3>
+            <p data-i18n="h3_desc">单文稿收起标签栏；集大纲、文件树与全文搜索于一体。</p>
+            <div class="hi-chips" aria-hidden="true">
+              <span class="chip is-accent" data-i18n="c_search">全文搜索</span>
+              <span class="chip" data-i18n="c_outline">折叠大纲</span>
+              <span class="chip" data-i18n="c_quick">快速切换</span>
+              <span class="chip" data-i18n="c_history">跳转历史</span>
+            </div>
+          </article>
+
+          <article class="hi-card spotlight-card reveal delay-1">
+            <div class="hi-top">
+              <span class="hi-kicker" data-i18n="h4_kicker">LOCAL-FIRST</span>
+              <span class="hi-metric">HTML / PDF</span>
+            </div>
+            <h3 data-i18n="h4_title">异步贴图与单文件导出</h3>
+            <p data-i18n="h4_desc">截屏自动存本地并防外改冲突，支持导出 HTML 与打印保存 PDF。</p>
+            <div class="hi-chips" aria-hidden="true">
+              <span class="chip is-accent">64 MB LRU</span>
+              <span class="chip" data-i18n="c_atomic">原子写入</span>
+              <span class="chip" data-i18n="c_watch">外改监听</span>
+              <span class="chip" data-i18n="c_themes">4 套主题</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Unified Midnight Flagship Download Panel -->
+    <section class="section section-download" id="download">
+      <div class="container">
+        <div class="download-panel reveal">
+          <div class="download-aura" aria-hidden="true"></div>
+          <div class="dl-header">
+            <img class="dl-app-icon" src="./assets/logo.png" width="46" height="46" alt="Vellir">
+            <h2 class="dl-title" data-i18n="dl_title">立即下载 Vellir</h2>
+            <p class="dl-subtitle" id="download-subtitle">
+              最新版本 <strong>v0.13.0</strong> · 附带 SHA-256 校验
+            </p>
+          </div>
+
+          <div class="download-grid">
+            <article class="dl-card spotlight-card" data-platform="macos-arm64">
+              <div class="dl-head">
+                <div class="dl-os-wrap">
+                  <svg class="os-svg" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                    <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+                  </svg>
+                  <span class="dl-os">Apple Silicon</span>
+                </div>
+                <span class="dl-rec" data-i18n="dl_recommended">当前设备</span>
+              </div>
+              <p class="dl-spec" data-i18n="dl_arm64_spec">M1 – M4 芯片 Mac（macOS 12+）</p>
+              <a class="dl-cta dl-cta-primary" id="dl-macos-arm64" href="https://github.com/ppdxzz/Vellir/releases/download/v0.13.0/Vellir-v0.13.0-macos-arm64.dmg">
+                <span data-i18n="dl_btn_dmg">下载 .dmg</span>
+                <span class="dl-arrow" aria-hidden="true">↓</span>
+              </a>
+              <div class="dl-filename" id="file-macos-arm64">Vellir-v0.13.0-macos-arm64.dmg</div>
+            </article>
+
+            <article class="dl-card spotlight-card" data-platform="macos-x64">
+              <div class="dl-head">
+                <div class="dl-os-wrap">
+                  <svg class="os-svg" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                    <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+                  </svg>
+                  <span class="dl-os">macOS Intel</span>
+                </div>
+                <span class="dl-rec" data-i18n="dl_recommended">当前设备</span>
+              </div>
+              <p class="dl-spec" data-i18n="dl_x64_spec">Intel x86_64 Mac（macOS 12+）</p>
+              <a class="dl-cta dl-cta-glass" id="dl-macos-x64" href="https://github.com/ppdxzz/Vellir/releases/download/v0.13.0/Vellir-v0.13.0-macos-x64.dmg">
+                <span data-i18n="dl_btn_dmg">下载 .dmg</span>
+                <span class="dl-arrow" aria-hidden="true">↓</span>
+              </a>
+              <div class="dl-filename" id="file-macos-x64">Vellir-v0.13.0-macos-x64.dmg</div>
+            </article>
+
+            <article class="dl-card spotlight-card" data-platform="windows-x64">
+              <div class="dl-head">
+                <div class="dl-os-wrap">
+                  <svg class="os-svg" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                    <path d="M3 5.55 10.35 4.5v7.1H3V5.55zm8.25-1.18L21 3v8.6h-9.75V4.37zM3 12.4h7.35v7.1L3 18.45V12.4zm8.25 0H21V21l-9.75-1.37V12.4z"/>
+                  </svg>
+                  <span class="dl-os">Windows x64</span>
+                </div>
+                <span class="dl-rec" data-i18n="dl_recommended">当前设备</span>
+              </div>
+              <p class="dl-spec" data-i18n="dl_win_spec">免安装便携版，解压即用</p>
+              <a class="dl-cta dl-cta-glass" id="dl-windows-x64" href="https://github.com/ppdxzz/Vellir/releases/download/v0.13.0/Vellir-v0.13.0-windows-x64.zip">
+                <span data-i18n="dl_btn_zip">下载 .zip</span>
+                <span class="dl-arrow" aria-hidden="true">↓</span>
+              </a>
+              <div class="dl-filename" id="file-windows-x64">Vellir-v0.13.0-windows-x64.zip</div>
+            </article>
+          </div>
+
+          <div class="gatekeeper-box">
+            <div class="gatekeeper-text">
+              <strong data-i18n="gk_title">macOS 首次启动提示未验证？</strong>
+              <span data-i18n="gk_desc">右键打开一次，或运行命令放行：</span>
+            </div>
+            <div class="cmd-copy-row">
+              <span class="cmd-prompt" aria-hidden="true">$</span>
+              <code id="gatekeeper-cmd">xattr -cr /Applications/Vellir.app</code>
+              <button type="button" class="copy-btn" id="copy-cmd-btn" data-i18n="btn_copy">复制</button>
+            </div>
+          </div>
+
+          <div class="release-links">
+            <a class="release-link" id="dl-checksums" href="https://github.com/ppdxzz/Vellir/releases/download/v0.13.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <path d="m9 12 2 2 4-4"/>
+              </svg>
+              <span data-i18n="link_checksum">SHA256 校验</span>
+            </a>
+            <span class="release-sep" aria-hidden="true">·</span>
+            <a class="release-link" href="https://github.com/ppdxzz/Vellir/releases" target="_blank" rel="noopener noreferrer" data-i18n="link_all_releases">历史版本</a>
+            <span class="release-sep" aria-hidden="true">·</span>
+            <a class="release-link" href="https://github.com/ppdxzz/Vellir/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="link_changelog">更新日志</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="footer-logo" src="./assets/logo.png" width="22" height="22" alt="Vellir Logo">
+        <span class="brand-name">Vellir</span>
+        <span class="footer-sep" aria-hidden="true">/</span>
+        <span class="footer-tagline" data-i18n="footer_tagline">纯 Rust 本地优先 Markdown 编辑器 · MIT</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer Links">
+        <a href="https://github.com/ppdxzz/Vellir" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ppdxzz/Vellir/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer_releases">Releases</a>
+        <a href="https://github.com/ppdxzz/Vellir/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer_issues">Issues</a>
+        <a href="https://github.com/DEEIX-AI/cpui" target="_blank" rel="noopener noreferrer">CPUI</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
