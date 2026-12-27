@@ -758,10 +758,7 @@ impl ExportJob {
             let written = match destination {
                 Some(path) => atomic_write_file(&path, html.as_bytes()).map(|()| None),
                 None => PrintPreview::create(html.as_bytes()).and_then(|preview| {
-                    let status = std::process::Command::new("/usr/bin/open").arg(preview.path()).status()?;
-                    if !status.success() {
-                        return Err(io::Error::other(format!("打开打印预览失败（{status}）")));
-                    }
+                    crate::desktop::open(crate::desktop::Target::PrintPreview(preview.path()))?;
                     Ok(Some(preview))
                 }),
             };

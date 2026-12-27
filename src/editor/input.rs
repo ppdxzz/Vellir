@@ -821,7 +821,8 @@ impl EditorView {
                 edited = true;
             }
         }
-        if ui.key_pressed_on(response, Key::Tab) {
+        // CPUI 还会把 Windows 切换标签的组合键投递为普通 Tab。
+        if ui.key_pressed_on(response, Key::Tab) && !(cfg!(windows) && ui.input().shortcuts.iter().any(|key| *key == cpui::Shortcut::new(Key::Tab).ctrl() || *key == cpui::Shortcut::new(Key::Tab).ctrl().shift())) {
             if table_sel.is_some() || in_live_table.is_some() {
                 self.table_selection = None;
                 self.navigate_table_tab(shift, true, true);
@@ -1021,7 +1022,8 @@ impl EditorView {
                 ui.copy_text(self.buffer.selected_text());
             }
         }
-        if ui.key_pressed_on(response, Key::Cut) {
+        // Windows 的删除线快捷键同时映射到剪切，保留原选区给格式命令。
+        if ui.key_pressed_on(response, Key::Cut) && !(cfg!(windows) && ui.input().shortcuts.contains(&cpui::Shortcut::command('x').shift())) {
             if let Some(sel) = table_sel {
                 ui.copy_text(self.serialize_table_range_tsv(sel));
                 self.pending_notice =

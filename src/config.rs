@@ -1,7 +1,6 @@
 //! Zero-dependency local preferences & recent-files persistence.
 //!
-//! Stored as a clean, human-readable `key = value` file under
-//! `~/Library/Application Support/Vellir/config` (macOS) via atomic writes.
+//! 以可读的键值格式原子写入配置。macOS 保存在应用支持目录，Windows 保存在本地应用数据目录。
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,12 +50,18 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn app_data_dir() -> Option<PathBuf> {
+        #[cfg(not(windows))]
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         #[cfg(target_os = "macos")]
         {
             Some(home.join("Library").join("Application Support").join("Vellir"))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+            (base.is_absolute() && crate::workspace::is_local_path(&base)).then(|| base.join("Vellir"))
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let base = std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
@@ -234,6 +239,10 @@ impl AppConfig {
                         && !path_str.is_empty()
                     {
                         let p = PathBuf::from(path_str);
+                        #[cfg(windows)]
+                        if !crate::workspace::is_local_path(&p) {
+                            continue;
+                        }
                         if !cfg.recent_files.iter().any(|r| r.path == p) {
                             cfg.recent_files.push(RecentFile {
                                 path: p,
@@ -310,9 +319,10 @@ mod tests {
             font_scale: 1.2,
             ..AppConfig::default()
         };
-        cfg.record_recent_file(PathBuf::from("/tmp/alpha.md"));
-        cfg.record_recent_file(PathBuf::from("/tmp/beta.md"));
-        cfg.record_recent_file(PathBuf::from("/tmp/alpha.md"));
+        let first = std::env::temp_dir().join("alpha.md");
+        cfg.record_recent_file(first.clone());
+        cfg.record_recent_file(std::env::temp_dir().join("beta.md"));
+        cfg.record_recent_file(first.clone());
 
         let mut text = cfg.serialize();
         text.push_str("corrupted line without equals\nfont_scale = nope\n");
@@ -326,6 +336,6 @@ mod tests {
         assert_eq!(parsed.typography.line_spacing, LineSpacing::Relaxed);
         assert!(parsed.typography.focus_mode);
         assert_eq!(parsed.recent_files.len(), 2);
-        assert_eq!(parsed.recent_files[0].path, PathBuf::from("/tmp/alpha.md"));
+        assert_eq!(parsed.recent_files[0].path, first);
     }
 }

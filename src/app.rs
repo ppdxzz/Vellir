@@ -11,10 +11,12 @@ use cpui::{App, FileDialog, FileDialogOutcome, Frame, Key, KeyCode, Rect, Shortc
 use crate::buffer::DocumentBuffer;
 use crate::command::Command;
 use crate::config::AppConfig;
+use crate::desktop::{self, Target};
 use crate::editor::{EDITOR_AREA_TAG, EditorView, LinkTarget};
 use crate::export::{ExportJob, PrintPreview};
 use crate::i18n::{format_replaced_count, format_zoom_notice};
 use crate::images::percent_decode;
+#[cfg(target_os = "macos")]
 use crate::macos_menu::{NativeMenu, NativeMenuState};
 use crate::session::{AppView, DocumentSession, TabItemView, TabManager, TabSession};
 use crate::theme::{AppearanceMode, ThemeRegistry, ThemeSpec};
@@ -137,9 +139,11 @@ struct JumpLocation {
 pub struct VellirApp {
     config: AppConfig,
     themes: ThemeRegistry,
+    #[cfg(target_os = "macos")]
     themes_rev: u64,
     active_spec: ThemeSpec,
     theme_rev: u64,
+    #[cfg(target_os = "macos")]
     native_menu: NativeMenu,
 
     view: AppView,
@@ -197,9 +201,11 @@ impl VellirApp {
         let mut app = Self {
             config,
             themes,
+            #[cfg(target_os = "macos")]
             themes_rev: 1,
             active_spec: initial_spec,
             theme_rev: 1,
+            #[cfg(target_os = "macos")]
             native_menu: NativeMenu::default(),
             view: AppView::Welcome,
             tabs: TabManager::default(),
@@ -228,6 +234,8 @@ impl VellirApp {
             find_origin: None,
         };
 
+        #[cfg(windows)]
+        let initial_path = initial_path.filter(|p| app.allow_local_path(p));
         if let Some(p) = initial_path {
             if p.is_dir() {
                 app.set_workspace_dir(p);
@@ -490,7 +498,12 @@ impl VellirApp {
             self.stash_active_tab();
             self.tabs.push_active(TabSession::new_active_guide(guide_title));
         }
+        #[cfg(windows)]
+        let guide = GUIDE_DOC.replace("Cmd + Option + F", "Ctrl + H").replace("Cmd", "Ctrl").replace("macOS", "Windows").replace("Retina", "高分屏").replace("格式 → 快速插入", "主菜单 → 插入").replace("~5MB 单文件", "单文件");
+        #[cfg(not(windows))]
         self.editor.load_text(GUIDE_DOC);
+        #[cfg(windows)]
+        self.editor.load_text(&guide);
         self.last_edit_version = self.editor.buffer.version();
         self.view = AppView::Editor;
         self.sync_editor_paths();
@@ -501,6 +514,10 @@ impl VellirApp {
     }
 
     fn open_file_path(&mut self, path: PathBuf) -> bool {
+        #[cfg(windows)]
+        if !self.allow_local_path(&path) {
+            return false;
+        }
         if let Some(existing) = self.tabs.index_by_path(&path) {
             self.mount_tab(existing);
             return true;
@@ -627,6 +644,10 @@ impl VellirApp {
     }
 
     fn set_workspace_dir(&mut self, dir: PathBuf) {
+        #[cfg(windows)]
+        if !self.allow_local_path(&dir) {
+            return;
+        }
         self.workspace.set_root(dir);
         self.sidebar.invalidate_search_cache();
         if let Some(active_path) = self.active_file_path().cloned() {
@@ -718,7 +739,7 @@ impl VellirApp {
             || trimmed.starts_with("https://")
             || trimmed.starts_with("mailto:")
         {
-            let _ = std::process::Command::new("open").arg(trimmed).spawn();
+            self.open_external(Target::Url(trimmed));
             return;
         }
         if let Some(anchor) = trimmed.strip_prefix('#') {
@@ -733,6 +754,10 @@ impl VellirApp {
                 (p, (!decoded.is_empty()).then_some(decoded))
             });
         let path_part = percent_decode(raw_path_part);
+        #[cfg(windows)]
+        if !self.allow_local_path(Path::new(&path_part)) {
+            return;
+        }
         let current = self.active_file_path().cloned();
         let resolved = current
             .as_deref()
@@ -755,7 +780,7 @@ impl VellirApp {
                     self.jump_to_heading_title(&h);
                 }
             } else {
-                let _ = std::process::Command::new("open").arg(&path).spawn();
+                self.open_external(Target::Attachment(&path));
             }
         } else {
             let prefix = self.config.locale.strings().err_note_not_found;
@@ -1072,10 +1097,7 @@ impl VellirApp {
                 self.delete_confirm.open(path);
             }
             Command::RevealInFinder(path) => {
-                let _ = std::process::Command::new("open")
-                    .arg("-R")
-                    .arg(&path)
-                    .spawn();
+                self.open_external(Target::Reveal(&path));
             }
             Command::CopyPath(path) => {
                 let display = self
@@ -1103,18 +1125,24 @@ impl VellirApp {
 
             // Format & Paragraph
             Command::FormatWrap(marker) => {
-                if self.view == AppView::Editor && self.editor.is_focused() {
+                if self.view == AppView::Editor && (cfg!(windows) || self.editor.is_focused()) {
                     self.editor.toggle_inline_wrap(marker);
+                    #[cfg(windows)]
+                    self.editor.request_focus();
                 }
             }
             Command::InsertLink => {
-                if self.view == AppView::Editor && self.editor.is_focused() {
+                if self.view == AppView::Editor && (cfg!(windows) || self.editor.is_focused()) {
                     self.editor.insert_link();
+                    #[cfg(windows)]
+                    self.editor.request_focus();
                 }
             }
             Command::SetHeading(level) => {
-                if self.view == AppView::Editor && self.editor.is_focused() {
+                if self.view == AppView::Editor && (cfg!(windows) || self.editor.is_focused()) {
                     self.editor.set_heading_level(level);
+                    #[cfg(windows)]
+                    self.editor.request_focus();
                 }
             }
 
@@ -1219,16 +1247,22 @@ impl VellirApp {
             }
             Command::OpenThemesFolder => {
                 if let Some(dir) = AppConfig::themes_dir() {
-                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                        self.set_notice(format!("{}{err}", self.config.locale.strings().err_fs_op_failed), NoticeKind::Error);
+                        return;
+                    }
                     crate::theme::ensure_themes_readme(&dir);
-                    let _ = std::process::Command::new("open").arg(&dir).spawn();
+                    self.open_external(Target::Folder(&dir));
                 }
             }
             Command::RefreshCustomThemes => {
                 if let Some(dir) = AppConfig::themes_dir() {
                     self.themes.reload_custom_themes(&dir);
                 }
-                self.themes_rev = self.themes_rev.wrapping_add(1);
+                #[cfg(target_os = "macos")]
+                {
+                    self.themes_rev = self.themes_rev.wrapping_add(1);
+                }
                 self.theme_rev = self.theme_rev.wrapping_add(1);
                 self.sync_theme(ui);
                 self.set_notice(
@@ -1291,22 +1325,33 @@ impl VellirApp {
                 }
             }
             Command::InsertBlock(template) => {
-                if self.view == AppView::Editor && self.editor.is_focused() {
+                if self.view == AppView::Editor && (cfg!(windows) || self.editor.is_focused()) {
                     self.editor.insert_block(template);
+                    #[cfg(windows)]
+                    self.editor.request_focus();
                 }
             }
         }
     }
 
     fn collect_global_shortcuts(&self, ui: &Ui<'_>, out: &mut Vec<Command>) {
+        #[cfg(windows)]
+        if ui.input().shortcuts.is_empty() && !ui.input().back && !ui.input().forward && !(self.find.open && ui.key_pressed(Key::Escape)) {
+            return;
+        }
+        #[cfg(windows)]
+        if !ui.input().preedit.is_empty() || ui.is_dialog_open("quick_open") || ui.is_dialog_open("all_tabs") || ui.is_dialog_open("path_prompt") || ui.is_dialog_open("delete_confirm") || ui.is_dialog_open("appearance") {
+            return;
+        }
         if self.find.open && ui.key_pressed(Key::Escape) {
             out.push(Command::CloseFind);
         }
 
-        // Ctrl+Tab / Ctrl+Shift+Tab tab cycling works across all platforms (not bound in NSMenu).
-        if ui.shortcut_pressed(Shortcut::new(KeyCode::Named(Key::Tab)).ctrl().shift()) {
+        // Windows 编辑区会认领 Tab，切换标签仍需读取完整的组合键。
+        let cycle = Shortcut::new(KeyCode::Named(Key::Tab)).ctrl();
+        if ui.shortcut_pressed(cycle.shift()) || (cfg!(windows) && self.editor.is_focused() && ui.input().shortcuts.contains(&cycle.shift())) {
             out.push(Command::PrevTab);
-        } else if ui.shortcut_pressed(Shortcut::new(KeyCode::Named(Key::Tab)).ctrl()) {
+        } else if ui.shortcut_pressed(cycle) || (cfg!(windows) && self.editor.is_focused() && ui.input().shortcuts.contains(&cycle)) {
             out.push(Command::NextTab);
         }
 
@@ -1332,6 +1377,7 @@ impl VellirApp {
             }
             if ui.shortcut_pressed(Shortcut::command('='))
                 || ui.shortcut_pressed(Shortcut::command('+'))
+                || (cfg!(windows) && ui.shortcut_pressed(Shortcut::command('=').shift()))
             {
                 out.push(Command::ZoomIn);
             }
@@ -1354,7 +1400,7 @@ impl VellirApp {
             }
             if ui.shortcut_pressed(Shortcut::command('f').shift()) {
                 out.push(Command::ToggleFocusMode);
-            } else if ui.shortcut_pressed(Shortcut::command('f').alt()) {
+            } else if ui.shortcut_pressed(Shortcut::command('f').alt()) || (cfg!(windows) && ui.shortcut_pressed(Shortcut::command('h'))) {
                 out.push(Command::OpenFind { replace: true });
             } else if ui.shortcut_pressed(Shortcut::command('f')) {
                 out.push(Command::OpenFind { replace: false });
@@ -1395,6 +1441,13 @@ impl VellirApp {
                 out.push(Command::NewDocument);
             }
 
+            #[cfg(windows)]
+            if ui.shortcut_pressed(Shortcut::command('[')) {
+                out.push(Command::NavigateBack);
+            } else if ui.shortcut_pressed(Shortcut::command(']')) {
+                out.push(Command::NavigateForward);
+            }
+
             // Formatting shortcuts active ONLY when the document editor has focus.
             if self.view == AppView::Editor && self.editor.is_focused() {
                 if ui.shortcut_pressed(Shortcut::command('b')) {
@@ -1406,7 +1459,7 @@ impl VellirApp {
                 if ui.shortcut_pressed(Shortcut::command('e')) {
                     out.push(Command::FormatWrap("`"));
                 }
-                if ui.shortcut_pressed(Shortcut::command('x').shift()) {
+                if ui.shortcut_pressed(Shortcut::command('x').shift()) || (cfg!(windows) && ui.input().shortcuts.contains(&Shortcut::command('x').shift())) {
                     out.push(Command::FormatWrap("~~"));
                 }
                 if ui.shortcut_pressed(Shortcut::command('k')) {
@@ -1596,9 +1649,12 @@ impl VellirApp {
 
     fn trigger_save_as(&mut self, ui: &mut Ui<'_>) {
         self.save_dialog_tab = self.tabs.active_tab().map(|t| t.id);
+        let name = self.active_doc_label();
+        #[cfg(windows)]
+        let name = if self.active_file_path().is_none() && Path::new(&name).extension().is_none() { format!("{name}.md") } else { name };
         let mut dialog = FileDialog::save_file()
             .title(self.config.locale.strings().dlg_save_file)
-            .file_name(self.active_doc_label())
+            .file_name(name)
             .filter("Markdown", &["md", "markdown"]);
         if let Some(dir) = &self.workspace.root {
             dialog = dialog.directory(dir);
@@ -1629,15 +1685,28 @@ impl VellirApp {
     }
 
     fn handle_file_dialogs_and_drops(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
-        if let Some(paths) = ui.file_dialog_result("open_file") {
+        let open = ui.file_dialog_outcome("open_file");
+        let folder = ui.file_dialog_outcome("open_folder");
+        let save = ui.file_dialog_outcome("save_file");
+        let export = ui.file_dialog_outcome("export_html");
+        if [open, folder, save, export].contains(&Some(FileDialogOutcome::Unavailable)) {
+            let message = if self.config.locale == crate::i18n::Locale::ZhCn { "无法打开系统文件对话框" } else { "The system file dialog is unavailable" };
+            self.set_notice(message.to_owned(), NoticeKind::Error);
+        }
+        if let Some(FileDialogOutcome::Chosen(paths)) = open {
             out.extend(paths.iter().cloned().map(Command::OpenFile));
         }
-        if let Some(paths) = ui.file_dialog_result("open_folder")
+        if let Some(FileDialogOutcome::Chosen(paths)) = folder
             && let Some(dir) = paths.first().cloned()
         {
             out.push(Command::OpenFolder(dir));
         }
-        if let Some(outcome) = ui.file_dialog_outcome("save_file") {
+        // 保存确认可能再次打开系统对话框，先取出同帧导出的目标路径。
+        let export_path = export.map(|outcome| match outcome {
+            FileDialogOutcome::Chosen(paths) => paths.first().cloned(),
+            _ => None,
+        });
+        if let Some(outcome) = save {
             let target = self.save_dialog_tab.take();
             match outcome {
                 FileDialogOutcome::Chosen(paths) if target.is_some() && target == self.tabs.active_tab().map(|t| t.id) => {
@@ -1658,16 +1727,18 @@ impl VellirApp {
                 }
             }
         }
-        if let Some(outcome) = ui.file_dialog_outcome("export_html")
+        if let Some(chosen) = export_path
             && let Some(snapshot) = self.pending_export.take()
-            && let FileDialogOutcome::Chosen(paths) = outcome
-            && let Some(path) = paths.first().cloned()
+            && let Some(path) = chosen
         {
             self.start_export(snapshot, Some(path), ui.waker());
         }
 
-        let dropped_all: Vec<PathBuf> = ui.dropped_files().to_vec();
-        for dropped in dropped_all {
+        for dropped in ui.dropped_files().iter().cloned() {
+            #[cfg(windows)]
+            if !self.allow_local_path(&dropped) {
+                continue;
+            }
             if dropped.is_dir() {
                 out.push(Command::OpenFolder(dropped));
             } else {
@@ -1788,6 +1859,24 @@ impl VellirApp {
             }
         }
     }
+
+    /// 系统启动失败只展示操作错误，避免在提示里回显带有隐私参数的链接。
+    fn open_external(&mut self, target: Target<'_>) {
+        if let Err(err) = desktop::open(target) {
+            self.set_notice(format!("{}{err}", self.config.locale.strings().err_open_failed), NoticeKind::Error);
+        }
+    }
+
+    /// 访问文件系统前排除 Windows 网络、设备和数据流路径。
+    #[cfg(windows)]
+    fn allow_local_path(&mut self, path: &Path) -> bool {
+        if crate::workspace::is_local_path(path) {
+            return true;
+        }
+        let message = if self.config.locale == crate::i18n::Locale::ZhCn { "仅支持本地文件和文件夹" } else { "Only local files and folders are supported" };
+        self.set_notice(message.to_owned(), NoticeKind::Warning);
+        false
+    }
 }
 
 impl App for VellirApp {
@@ -1795,6 +1884,7 @@ impl App for VellirApp {
         self.sync_theme(ui);
 
         self.watcher.ensure_started(ui.waker());
+        #[cfg(target_os = "macos")]
         self.native_menu.ensure_waker(ui.waker());
         if self.watcher.take_changed() {
             self.handle_external_file_change();
@@ -1815,6 +1905,7 @@ impl App for VellirApp {
         }
 
         let mut commands = Vec::new();
+        #[cfg(target_os = "macos")]
         self.native_menu.drain_commands(&mut commands);
         let confirming = self.open_unsaved_dialog || self.open_conflict_dialog || ui.is_dialog_open("unsaved_changes") || ui.is_dialog_open("external_conflict");
         if !confirming {
@@ -1900,6 +1991,10 @@ impl App for VellirApp {
                         mode: self.editor.mode,
                         scrolled: self.editor.scroll_y > 2.0,
                         appearance: &appearance_props,
+                        #[cfg(windows)]
+                        can_go_back: !self.back.is_empty(),
+                        #[cfg(windows)]
+                        can_go_forward: !self.forward.is_empty(),
                     },
                     &mut commands,
                 );
@@ -2187,12 +2282,13 @@ impl App for VellirApp {
             ui.request_repaint();
         }
 
-        // Dirty-flag sync for macOS native top menu bar (short-circuits in ~2ns when unchanged).
+        #[cfg(target_os = "macos")]
         let active_key = if self.active_spec.ui.is_dark() {
             &self.config.dark_theme
         } else {
             &self.config.light_theme
         };
+        #[cfg(target_os = "macos")]
         self.native_menu.sync(
             NativeMenuState {
                 locale: self.config.locale,
@@ -2822,5 +2918,75 @@ mod tests {
             assert_eq!(app.0.editor.buffer.selected_text(), if line_idx == 0 { "" } else { "Target" });
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows 组合键只执行一次操作，不额外剪切选区或往正文插入制表空格。
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_shortcuts_preserve_text() {
+        let mut app = test_app();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(960.0, 600.0, 1.0).unwrap();
+        app.new_document_now();
+        app.editor.buffer.insert_text("甲");
+        app.new_document_now();
+        app.editor.buffer.insert_text("乙");
+        app.editor.buffer.set_selection(0, "乙".len());
+        for _ in 0..3 {
+            ctx.frame(&mut screen, &mut app);
+        }
+        ctx.input.push_shortcut(Shortcut::command('x').shift());
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.buffer.text(), "~~乙~~");
+        let cycle = Shortcut::new(Key::Tab).ctrl();
+        for (shortcut, expected) in [(cycle, "甲"), (cycle.shift(), "~~乙~~")] {
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.push_shortcut(shortcut);
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.editor.buffer.text(), expected);
+        }
+        ctx.input.push_shortcut(Shortcut::command('h'));
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.find.open && app.find.replace_open);
+    }
+
+    /// 在最小窗口中点击实际菜单，检查切换语言及失焦后的格式、插入命令。
+    #[cfg(windows)]
+    #[test]
+    fn windows_menu_edits_the_current_document() {
+        use cpui::accesskit::Role;
+        use crate::i18n::Locale;
+
+        let mut app = test_app();
+        app.config.locale = Locale::ZhCn;
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        for label in ["主菜单", "English", "Main Menu", "New Document", "Main Menu", "Format", "Bold", "Main Menu", "Insert", "Table", "Main Menu", "Help", "Welcome Screen"] {
+            let tree = ctx.accessibility();
+            let role = if matches!(label, "主菜单" | "Main Menu") { Role::Button } else { Role::MenuItem };
+            let node = tree.nodes.iter().find(|(_, node)| node.label() == Some(label) && node.role() == role).unwrap_or_else(|| panic!("未找到菜单项 {label}"));
+            let bounds = node.1.bounds().unwrap();
+            assert!(bounds.x0 >= 0.0 && bounds.y0 >= 0.0 && bounds.x1 <= 680.0 && bounds.y1 <= 460.0, "{label}");
+            ctx.input.pointer = Some((((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            if matches!(label, "Bold" | "Table") {
+                assert!(app.editor.is_focused());
+            }
+            match label {
+                "English" => assert_eq!(app.config.locale, Locale::En),
+                "New Document" => assert_eq!(app.view, AppView::Editor),
+                "Bold" => assert!(app.editor.buffer.text().contains("**")),
+                "Table" => assert!(app.editor.buffer.text().contains("Item")),
+                "Welcome Screen" => assert_eq!(app.view, AppView::Welcome),
+                _ => {}
+            }
+        }
     }
 }

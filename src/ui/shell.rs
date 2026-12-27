@@ -22,6 +22,10 @@ pub struct ToolbarProps<'a> {
     pub scrolled: bool,
     pub appearance: &'a AppearanceDialogProps<'a>,
     pub tabs: &'a [TabItemView],
+    #[cfg(windows)]
+    pub can_go_back: bool,
+    #[cfg(windows)]
+    pub can_go_forward: bool,
 }
 
 pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Command>) {
@@ -52,6 +56,9 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
         .bg(theme.background)
         .drag_window()
         .children(|ui| {
+            #[cfg(windows)]
+            super::windows_menu::show(ui, props, out);
+
             if props.can_show_sidebar {
                 let sidebar_icon = if props.show_sidebar {
                     IconName::Sidebar

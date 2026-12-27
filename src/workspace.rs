@@ -153,6 +153,10 @@ impl Workspace {
     }
 
     pub fn resolve_wikilink(&self, current_file: Option<&Path>, note: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        if !is_local_path(Path::new(note)) {
+            return None;
+        }
         let normalized = note.strip_suffix(".md").unwrap_or(note);
         let with_md = format!("{normalized}.md");
 
@@ -315,11 +319,16 @@ impl FileWatcher {
     }
 }
 
-/// Atomically writes `bytes` to `path` via an exclusively created short temp file in the
-/// target directory + `rename`. Resolves symlinks so saving updates the real target without
-/// replacing the link; returns an explicit error on broken symlinks.
+/// 在同一目录独占创建临时文件后原子替换。Windows 拒绝文件链接，其他平台保留链接并写入其目标。
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if !is_local_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "仅支持本地文件路径"));
+    }
     let target = match std::fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        Ok(meta) if meta.is_symlink() => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "不能通过链接保存文件")),
+        #[cfg(not(windows))]
         Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
@@ -330,6 +339,11 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     };
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let prev_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    // Windows 只读目标无法正常替换，提前退出，避免临时副本继承只读标志后无法清理。
+    #[cfg(windows)]
+    if prev_perms.as_ref().is_some_and(std::fs::Permissions::readonly) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
 
     let pid = std::process::id();
     let mut allocated = None;
@@ -388,6 +402,10 @@ fn scan_markdown_tree(
     cancelled: &dyn Fn() -> bool,
     has_file_links: &mut bool,
 ) -> std::io::Result<Vec<FileTreeNode>> {
+    #[cfg(windows)]
+    if depth == 0 && (!is_local_path(dir) || std::fs::symlink_metadata(dir)?.is_symlink()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "仅支持本地工作区目录"));
+    }
     let read_dir = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) if depth > 0 => return Ok(Vec::new()),
@@ -410,6 +428,11 @@ fn scan_markdown_tree(
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        // Windows 的目录联接和文件链接都可能指向其他卷或网络共享，扫描时不跟随。
+        #[cfg(windows)]
+        if kind.is_symlink() || name.to_str().is_none_or(invalid_windows_name) {
+            continue;
+        }
         if !kind.is_dir() {
             if !is_markdown_file(&path) {
                 continue;
@@ -554,6 +577,10 @@ fn validate_entry_name(raw: &str) -> Result<&str, FsOpError> {
     {
         return Err(FsOpError::InvalidChars);
     }
+    #[cfg(windows)]
+    if invalid_windows_name(trimmed) {
+        return Err(FsOpError::InvalidChars);
+    }
     Ok(trimmed)
 }
 
@@ -625,6 +652,17 @@ pub fn rename_entry(old_path: &Path, raw_new_name: &str) -> Result<PathBuf, FsOp
             use std::os::unix::fs::MetadataExt;
             let source = std::fs::symlink_metadata(old_path).map_err(|e| FsOpError::Io(e.to_string()))?;
             if source.dev() != target.dev() || source.ino() != target.ino() {
+                return Err(FsOpError::AlreadyExists);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if target.is_symlink() {
+                return Err(FsOpError::AlreadyExists);
+            }
+            let source_path = std::fs::canonicalize(old_path).map_err(|e| FsOpError::Io(e.to_string()))?;
+            let target_path = std::fs::canonicalize(&new_path).map_err(|e| FsOpError::Io(e.to_string()))?;
+            if source_path != target_path {
                 return Err(FsOpError::AlreadyExists);
             }
         }
@@ -1042,7 +1080,7 @@ fn build_match_snippet(line: &str, byte_start: usize, max_chars: usize) -> Strin
 /// leaf folder name is always preserved without repeated env lookups per frame.
 pub fn format_display_dir(path: &Path, max_chars: usize) -> String {
     static HOME_DIR: OnceLock<Option<String>> = OnceLock::new();
-    let home = HOME_DIR.get_or_init(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()));
+    let home = HOME_DIR.get_or_init(|| std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok().filter(|h| !h.is_empty()));
     let parent = path.parent().unwrap_or(path);
     let raw = parent.display().to_string();
     let home_short = if let Some(home) = home.as_deref()
@@ -1088,7 +1126,7 @@ pub(crate) fn fuzzy_score_lowered(query: &[char], candidate: &str) -> Option<i32
     let mut consecutive = false;
     let mut boundary = true;
     for ch in candidate.chars().flat_map(char::to_lowercase) {
-        let hit = query.get(matched) == Some(&ch);
+        let hit = query.get(matched) == Some(&ch) || (cfg!(windows) && ch == '\\' && query.get(matched) == Some(&'/'));
         if hit {
             score += 10;
             if consecutive {
@@ -1100,7 +1138,7 @@ pub(crate) fn fuzzy_score_lowered(query: &[char], candidate: &str) -> Option<i32
             matched += 1;
         }
         consecutive = hit;
-        boundary = matches!(ch, '/' | '_' | '-' | ' ' | '.');
+        boundary = matches!(ch, '/' | '_' | '-' | ' ' | '.') || (cfg!(windows) && ch == '\\');
         length += 1;
     }
     (matched == query.len()).then_some(score - length / 4)
@@ -1127,6 +1165,10 @@ fn open_document_file(path: &Path, max_bytes: Option<u64>) -> std::io::Result<(s
         }
         Ok(meta.len())
     };
+    // Windows 工作区不跟随文件链接，避免目录扫描后被替换的条目指向共享目录。
+    #[cfg(windows)]
+    check(std::fs::symlink_metadata(path)?)?;
+    #[cfg(not(windows))]
     check(std::fs::metadata(path)?)?;
     let file = std::fs::File::open(path)?;
     let size = check(file.metadata()?)?;
@@ -1308,6 +1350,36 @@ impl<'a> LineSearch<'a> {
     }
 }
 
+/// 在访问文件系统前排除 UNC、设备路径、盘符相对路径与 NTFS 备用数据流。
+#[cfg(windows)]
+pub(crate) fn is_local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    if path.as_os_str().is_empty() || (path.has_root() && !path.is_absolute()) {
+        return false;
+    }
+    path.components().all(|part| match part {
+        Component::Prefix(prefix) => path.is_absolute() && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        Component::Normal(name) => name.to_str().is_some_and(|s| !invalid_windows_name(s)),
+        _ => true,
+    })
+}
+
+/// Windows 设备名带扩展名后仍然保留，串口与打印端口还识别上标数字。
+#[cfg(any(windows, test))]
+fn invalid_windows_name(name: &str) -> bool {
+    if name.ends_with([' ', '.']) || name.bytes().any(|b| matches!(b, 0..=31 | b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*')) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap().trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|reserved| stem.eq_ignore_ascii_case(reserved)) {
+        return true;
+    }
+    stem.split_at_checked(3).is_some_and(|(port, number)| {
+        (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT")) && matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,6 +1407,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let real = dir.join("real.md");
+        #[cfg(unix)]
         let link = dir.join("alias.md");
         let pre_tmp = dir.join(".real.md.vellir.tmp");
         std::fs::write(&real, "old").unwrap();
@@ -1720,5 +1793,50 @@ mod tests {
             }
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// 工作区新建、重命名和保存均不应使用设备名或引入额外路径。
+    #[test]
+    fn windows_names_reject_devices_and_streams() {
+        for name in ["a:b", "a|b", "a?", "a.", "a ", "a\u{1}b", "cON.md", "PRN .txt", "COM1", "Lpt³.md", "nul.tar.gz", "CONOUT$"] {
+            assert!(invalid_windows_name(name), "{name}");
+        }
+        for name in ["笔记.md", "COM10.md", "contact.md", "LPT.md", "a.b.c", ".hidden", "计划 1"] {
+            assert!(!invalid_windows_name(name), "{name}");
+        }
+    }
+
+    /// 检查本地盘符与相对路径，同时排除系统设备和网络共享。
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_paths_exclude_shares_and_devices() {
+        assert_eq!(fuzzy_score("dir/note", r"dir\note.md"), fuzzy_score("dir/note", "dir/note.md"));
+        for path in [r"C:\notes\笔记.md", "D:/docs/a.md", r"\\?\C:\notes\a.md", "../assets/a.png", r".\assets\b.png"] {
+            assert!(is_local_path(Path::new(path)), "{path}");
+        }
+        for path in [r"\\host\share\a.md", "//host/share", r"\\?\UNC\host\share", r"\\.\C:\notes", r"C:note.md", r"\note.md", "file.md:stream", "nul.md", ""] {
+            assert!(!is_local_path(Path::new(path)), "{path}");
+        }
+    }
+
+    /// 只读保存失败后，原文件内容完整且目录中没有残留的临时稿。
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_save_keeps_original() {
+        let dir = std::env::temp_dir().join(format!("vellir-readonly-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("只读.md");
+        atomic_write_file(&path, b"original").unwrap();
+        let previous = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = previous.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert_eq!(atomic_write_file(&path, b"changes").unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::set_permissions(&path, previous).unwrap();
+        atomic_write_file(&path, b"changes").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"changes");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

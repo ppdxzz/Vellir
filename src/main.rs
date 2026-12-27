@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod buffer;
 mod command;
@@ -6,6 +8,7 @@ mod editor;
 mod export;
 mod i18n;
 mod images;
+#[cfg(target_os = "macos")]
 mod macos_menu;
 mod markdown;
 mod math;
@@ -15,6 +18,7 @@ mod syntax;
 mod theme;
 mod ui;
 mod workspace;
+mod desktop;
 
 use cpui::Options;
 
@@ -42,9 +46,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .size(1200, 780)
         .min_size(680, 460)
         .centered()
-        .integrated_title_bar(true)
+        .integrated_title_bar(cfg!(target_os = "macos"))
         .appearance(config.appearance.to_cpui())
         .themes(light_spec.ui, dark_spec.ui);
+
+    #[cfg(windows)]
+    let options = options.app_id("io.github.vellir.app").icon(cpui::Bitmap::from_png(include_bytes!("../packaging/windows/window.png"))?);
 
     cpui::run(
         options,

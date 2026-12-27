@@ -7,6 +7,8 @@ pub mod overlays;
 pub mod shell;
 pub mod sidebar;
 pub mod welcome;
+#[cfg(windows)]
+mod windows_menu;
 
 pub const WELCOME_LOGO_TAG: u32 = 2;
 pub const THEME_SWATCH_BASE_TAG: u32 = 100;

@@ -1,4 +1,4 @@
-name: Release macOS DMG
+name: Release macOS and Windows
 
 on:
   push:
@@ -83,9 +83,14 @@ jobs:
           path: dist/Vellir-v${{ steps.meta.outputs.version }}-macos-${{ matrix.arch_label }}.dmg
           if-no-files-found: error
 
+  build-windows:
+    uses: ./.github/workflows/windows.yml
+    with:
+      version: ${{ inputs.version || '' }}
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-macos
+    needs: [build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -96,17 +101,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download all DMG artifacts
+      - name: Download desktop artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: vellir-macos-*
+          pattern: vellir-*
           path: release-assets
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          files=("Vellir-${GITHUB_REF_NAME}-macos-arm64.dmg" "Vellir-${GITHUB_REF_NAME}-macos-x64.dmg")
+          files=("Vellir-${GITHUB_REF_NAME}-macos-arm64.dmg" "Vellir-${GITHUB_REF_NAME}-macos-x64.dmg" "Vellir-${GITHUB_REF_NAME}-windows-x64.zip")
           for file in "${files[@]}"; do
             if [[ ! -s "$file" ]]; then
               echo "::error::缺少安装包或文件为空 $file"
@@ -136,4 +141,5 @@ jobs:
           files: |
             release-assets/Vellir-${{ github.ref_name }}-macos-arm64.dmg
             release-assets/Vellir-${{ github.ref_name }}-macos-x64.dmg
+            release-assets/Vellir-${{ github.ref_name }}-windows-x64.zip
             release-assets/SHA256SUMS.txt

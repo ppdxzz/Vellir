@@ -231,6 +231,7 @@ impl ThemeRegistry {
         self.entries.iter().find(|e| &e.key == key)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn index_of(&self, key: &ThemeKey) -> Option<usize> {
         self.entries.iter().position(|e| &e.key == key)
     }
@@ -718,6 +719,8 @@ pub fn ensure_themes_readme(dir: &Path) {
 #   table_border = #dce7e1
 #   table_grid = #e5efe9
 ";
+    #[cfg(windows)]
+    let sample = sample.replace("Cmd+,", "Ctrl+,");
     let _ = std::fs::write(readme, sample);
 }
 

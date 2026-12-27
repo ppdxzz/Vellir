@@ -10,6 +10,10 @@ impl Locale {
     /// Detects default UI locale from environment (`LANG` / `LC_ALL`), defaulting to Simplified
     /// Chinese on Chinese macOS environments (or when unset for Chinese-first UX).
     pub fn detect_default() -> Self {
+        #[cfg(windows)]
+        if let Some(tag) = cpui::preferred_languages().first() {
+            return if tag.starts_with("zh") { Self::ZhCn } else { Self::En };
+        }
         let env_lang = std::env::var("LC_ALL")
             .or_else(|_| std::env::var("LANG"))
             .unwrap_or_default()
@@ -238,11 +242,22 @@ pub struct Strings {
     pub typewriter_badge: &'static str,
 }
 
+// 编译时拼接平台快捷键提示，工具栏重绘时直接复用静态文字。
+macro_rules! shortcut_tip {
+    ($label:literal, $key:literal) => {
+        if cfg!(windows) {
+            concat!($label, " (Ctrl+", $key, ")")
+        } else {
+            concat!($label, " (Cmd+", $key, ")")
+        }
+    };
+}
+
 static ZH_CN: Strings = Strings {
-    toggle_sidebar_tip: "切换侧边栏 (Cmd+\\)",
+    toggle_sidebar_tip: shortcut_tip!("切换侧边栏", "\\"),
     reload_btn: "重载",
     reload_tip: "磁盘文件已更新 — 点击从磁盘重新加载",
-    find_tip: "文内查找 (Cmd+F)",
+    find_tip: shortcut_tip!("文内查找", "F"),
     mode_preview_full: "即时预览",
     mode_source_full: "源码模式",
 
@@ -260,7 +275,7 @@ static ZH_CN: Strings = Strings {
     files_filter_placeholder: "筛选文件…",
     open_folder_prompt: "打开本地目录或 Obsidian Vault 即可浏览与快速切换文件。",
     open_folder_btn: "打开目录…",
-    quick_open_tip: "快速打开 (Cmd+P)",
+    quick_open_tip: shortcut_tip!("快速打开", "P"),
     refresh_folder_tip: "刷新目录",
     new_file_tip: "新建笔记",
     new_folder_tip: "新建文件夹",
@@ -273,9 +288,9 @@ static ZH_CN: Strings = Strings {
     workspace_search_prompt: "输入关键词搜索当前目录内所有 .md 文件",
     workspace_searching: "正在搜索…",
 
-    new_tab_tip: "新建标签页 (Cmd+T)",
-    close_tab_tip: "关闭标签页 (Cmd+W)",
-    all_tabs_tip: "显示所有标签页 (Cmd+Shift+\\)",
+    new_tab_tip: shortcut_tip!("新建标签页", "T"),
+    close_tab_tip: shortcut_tip!("关闭标签页", "W"),
+    all_tabs_tip: shortcut_tip!("显示所有标签页", "Shift+\\"),
     all_tabs_title: "所有标签页",
     all_tabs_placeholder: "筛选已打开的标签页…",
     all_tabs_empty: "没有匹配的标签页",
@@ -288,7 +303,7 @@ static ZH_CN: Strings = Strings {
     ctx_new_note_here: "在此新建笔记…",
     ctx_new_folder_here: "在此新建文件夹…",
     ctx_duplicate: "创建副本",
-    ctx_reveal_finder: "在访达中显示",
+    ctx_reveal_finder: if cfg!(windows) { "在文件资源管理器中显示" } else { "在访达中显示" },
     ctx_copy_path: "复制路径",
     ctx_delete: "删除…",
 
@@ -312,11 +327,11 @@ static ZH_CN: Strings = Strings {
     notice_copied_path: "已复制路径",
     err_fs_op_failed: "操作失败：",
     err_name_empty: "名称不能为空",
-    err_name_invalid: "名称不能包含路径分隔符",
+    err_name_invalid: if cfg!(windows) { "名称包含无效字符或使用了系统保留名称" } else { "名称不能包含路径分隔符" },
     err_target_exists: "同名文件或文件夹已存在",
     guide_tab_title: "快速上手指南.md",
 
-    toggle_replace_tip: "展开/收起替换 (Cmd+Option+F)",
+    toggle_replace_tip: if cfg!(windows) { "展开/收起替换 (Ctrl+H)" } else { "展开/收起替换 (Cmd+Option+F)" },
     find_placeholder: "在文档中查找…",
     match_case_tip: "区分大小写",
     prev_match_tip: "上一个匹配 (Shift+Enter)",
@@ -326,7 +341,7 @@ static ZH_CN: Strings = Strings {
     replace_btn: "替换",
     replace_all_btn: "全部",
 
-    quick_open_title: "快速打开 (Cmd+P)",
+    quick_open_title: shortcut_tip!("快速打开", "P"),
     quick_open_placeholder: "搜索文件，或输入 # 跳转到当前文稿的标题…",
     quick_open_need_folder: "打开文稿或目录后，可在此快速切换。",
     quick_open_empty: "未找到匹配的文稿",
@@ -388,9 +403,9 @@ static ZH_CN: Strings = Strings {
     tbl_del_col: "-列",
     tbl_copy_md: "MD",
 
-    new_doc_tip: "新建文档 (Cmd+N)",
-    toggle_mode_tip: "切换即时预览 / 源码模式 (Cmd+/)",
-    appearance_tip: "外观与排版 (Cmd+,)",
+    new_doc_tip: shortcut_tip!("新建文档", "N"),
+    toggle_mode_tip: shortcut_tip!("切换即时预览 / 源码模式", "/"),
+    appearance_tip: shortcut_tip!("外观与排版", ","),
     welcome_subtitle: "本地优先 · 现代极简 Markdown 写作",
     welcome_new_doc: "新建空白文档",
     welcome_open_file: "打开文件…",
@@ -430,10 +445,10 @@ static ZH_CN: Strings = Strings {
 };
 
 static EN: Strings = Strings {
-    toggle_sidebar_tip: "Toggle Sidebar (Cmd+\\)",
+    toggle_sidebar_tip: shortcut_tip!("Toggle Sidebar", "\\"),
     reload_btn: "Reload",
     reload_tip: "File changed on disk — reload from disk",
-    find_tip: "Find in File (Cmd+F)",
+    find_tip: shortcut_tip!("Find in File", "F"),
     mode_preview_full: "Live Preview",
     mode_source_full: "Source",
 
@@ -451,7 +466,7 @@ static EN: Strings = Strings {
     files_filter_placeholder: "Filter files…",
     open_folder_prompt: "Open a local folder or Obsidian Vault to browse files.",
     open_folder_btn: "Open Folder…",
-    quick_open_tip: "Quick Open (Cmd+P)",
+    quick_open_tip: shortcut_tip!("Quick Open", "P"),
     refresh_folder_tip: "Refresh Folder",
     new_file_tip: "New Note",
     new_folder_tip: "New Folder",
@@ -464,9 +479,9 @@ static EN: Strings = Strings {
     workspace_search_prompt: "Type to search content across all .md files",
     workspace_searching: "Searching…",
 
-    new_tab_tip: "New Tab (Cmd+T)",
-    close_tab_tip: "Close Tab (Cmd+W)",
-    all_tabs_tip: "Show All Tabs (Cmd+Shift+\\)",
+    new_tab_tip: shortcut_tip!("New Tab", "T"),
+    close_tab_tip: shortcut_tip!("Close Tab", "W"),
+    all_tabs_tip: shortcut_tip!("Show All Tabs", "Shift+\\"),
     all_tabs_title: "All Tabs",
     all_tabs_placeholder: "Filter open tabs…",
     all_tabs_empty: "No matching tabs",
@@ -479,7 +494,7 @@ static EN: Strings = Strings {
     ctx_new_note_here: "New Note Here…",
     ctx_new_folder_here: "New Folder Here…",
     ctx_duplicate: "Duplicate",
-    ctx_reveal_finder: "Reveal in Finder",
+    ctx_reveal_finder: if cfg!(windows) { "Show in File Explorer" } else { "Reveal in Finder" },
     ctx_copy_path: "Copy Path",
     ctx_delete: "Delete…",
 
@@ -503,11 +518,11 @@ static EN: Strings = Strings {
     notice_copied_path: "Copied path",
     err_fs_op_failed: "Operation failed: ",
     err_name_empty: "Name cannot be empty",
-    err_name_invalid: "Name cannot contain path separators",
+    err_name_invalid: if cfg!(windows) { "Invalid characters or reserved Windows name" } else { "Name cannot contain path separators" },
     err_target_exists: "A file or folder with that name already exists",
     guide_tab_title: "Quick Start Guide.md",
 
-    toggle_replace_tip: "Toggle Replace (Cmd+Option+F)",
+    toggle_replace_tip: if cfg!(windows) { "Toggle Replace (Ctrl+H)" } else { "Toggle Replace (Cmd+Option+F)" },
     find_placeholder: "Find in document…",
     match_case_tip: "Match Case",
     prev_match_tip: "Previous Match (Shift+Enter)",
@@ -517,7 +532,7 @@ static EN: Strings = Strings {
     replace_btn: "Replace",
     replace_all_btn: "All",
 
-    quick_open_title: "Quick Open (Cmd+P)",
+    quick_open_title: shortcut_tip!("Quick Open", "P"),
     quick_open_placeholder: "Search files, or type # for headings in this document…",
     quick_open_need_folder: "Open a document or folder to switch files here.",
     quick_open_empty: "No matching documents",
@@ -579,9 +594,9 @@ static EN: Strings = Strings {
     tbl_del_col: "-Col",
     tbl_copy_md: "MD",
 
-    new_doc_tip: "New Document (Cmd+N)",
-    toggle_mode_tip: "Toggle Preview / Source (Cmd+/)",
-    appearance_tip: "Appearance & Typography (Cmd+,)",
+    new_doc_tip: shortcut_tip!("New Document", "N"),
+    toggle_mode_tip: shortcut_tip!("Toggle Preview / Source", "/"),
+    appearance_tip: shortcut_tip!("Appearance & Typography", ","),
     welcome_subtitle: "Local-first, minimalist Markdown writing",
     welcome_new_doc: "New Document",
     welcome_open_file: "Open File…",

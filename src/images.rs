@@ -294,6 +294,10 @@ impl ImageStore {
             return None;
         }
         let decoded_target = percent_decode(target);
+        #[cfg(windows)]
+        if !crate::workspace::is_local_path(Path::new(&decoded_target)) {
+            return None;
+        }
         if let Some(cached) = self.resolved_cache.get(&decoded_target)
             && cached.as_ref().is_none_or(|p| p.exists())
         {
@@ -388,7 +392,7 @@ pub fn save_pasted_png(
         .map(Path::to_path_buf)
         .or_else(|| workspace_dir.map(Path::to_path_buf))
         .unwrap_or_else(|| {
-            std::env::var_os("HOME")
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(|h| PathBuf::from(h).join("Pictures").join("Vellir"))
                 .unwrap_or_else(std::env::temp_dir)
         });
@@ -409,7 +413,14 @@ pub fn save_pasted_png(
     let link_target = if current_file.is_some() || workspace_dir.is_some() {
         format!("assets/{file_name}")
     } else {
-        full_path.to_string_lossy().into_owned()
+        #[cfg(windows)]
+        {
+            windows_image_link(&full_path)
+        }
+        #[cfg(not(windows))]
+        {
+            full_path.to_string_lossy().into_owned()
+        }
     };
 
     Ok((full_path, link_target))
@@ -426,6 +437,10 @@ pub fn resolve_image_path(
         return None;
     }
     let decoded = percent_decode(target);
+    #[cfg(windows)]
+    if !crate::workspace::is_local_path(Path::new(&decoded)) {
+        return None;
+    }
     if let Some(path) = find_image_path(&decoded, current_file, workspace_dir) {
         return Some(path);
     }
@@ -498,6 +513,10 @@ fn search_by_filename(
         if name.as_encoded_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
             continue;
         }
+        #[cfg(windows)]
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            continue;
+        }
         if visit(name, &entry) {
             return true;
         }
@@ -537,6 +556,12 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// 未保存文稿使用绝对路径，转义 Markdown 链接中的空白、括号及片段分隔符。
+#[cfg(windows)]
+fn windows_image_link(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('(', "%28").replace(')', "%29")
 }
 
 #[cfg(test)]
@@ -609,5 +634,21 @@ mod tests {
         store.request_for_path(&path, 4, 3, &waker);
         assert!(store.in_flight.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 本地图片路径可在预览和导出中还原，网络路径不进入查找队列。
+    #[cfg(windows)]
+    #[test]
+    fn windows_image_paths_are_local_and_markdown_safe() {
+        let path = Path::new(r"C:\测试 路径\100% (#1)\图片.png");
+        let link = windows_image_link(path);
+        assert_eq!(link, "C:/测试%20路径/100%25%20%28%231%29/图片.png");
+        assert_eq!(Path::new(&percent_decode(&link)), path);
+        let mut store = ImageStore::default();
+        for url in ["//host/share/pic.png", "%5C%5Chost%5Cshare%5Cpic.png", "file.png:stream", "NUL.png"] {
+            assert_eq!(store.resolve_path(url, None, Some(Path::new("."))), None);
+            assert_eq!(resolve_image_path(url, None, Some(Path::new("."))), None);
+        }
+        assert!(store.pending.is_empty());
     }
 }
