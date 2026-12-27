@@ -891,9 +891,26 @@ impl VellirApp {
                 byte_len,
             } => {
                 let from = self.jump_location();
-                if self.open_file_path(path) {
-                    self.editor.jump_to_line_and_select(line_idx, byte_start, byte_len);
+                if self.open_file_path(path.clone()) {
+                    // 非活动文件可能在后台被改写。只核对目标片段，不能按旧坐标选中无关内容。
+                    let snapshot = self.editor.buffer.text_snapshot();
+                    let query = self.sidebar.search_query.trim();
+                    let selected = snapshot.get_line(line_idx).and_then(|line| line.get_byte_slice(byte_start..byte_start + byte_len));
+                    let valid = selected.is_some_and(|text| {
+                        if self.sidebar.search_case_sensitive {
+                            text == query
+                        } else {
+                            text.chars().flat_map(char::to_lowercase).eq(query.chars().flat_map(char::to_lowercase))
+                        }
+                    });
+                    if valid {
+                        self.editor.jump_to_line_and_select(line_idx, byte_start, byte_len);
+                    } else {
+                        self.sidebar.note_disk_change(&self.workspace, &path);
+                    }
                     self.record_jump(from);
+                } else {
+                    self.sidebar.note_disk_change(&self.workspace, &path);
                 }
             }
             Command::OpenFolder(dir) => {
@@ -2761,5 +2778,49 @@ mod tests {
             ctx.frame(&mut screen, &mut app);
         }
         assert_eq!(app.0.editor.buffer.text(), "收展");
+    }
+
+    /// 未打开的文稿被替换后，旧命中即使长度相同也不能选中无关内容。
+    #[test]
+    fn stale_workspace_hit_never_selects_replaced_text() {
+        struct Jump(VellirApp, Option<Command>);
+        impl App for Jump {
+            // 模拟点击实际工作区搜索结果。
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.ui(ui);
+                if let Some(command) = self.1.take() {
+                    self.0.dispatch(command, ui);
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vellir-stale-match-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("b.md");
+        std::fs::write(&path, "target").unwrap();
+        let mut app = Jump(test_app(), None);
+        app.0.set_workspace_dir(dir.clone());
+        app.0.config.sidebar_visible = true;
+        app.0.sidebar.open_workspace_search();
+        app.0.sidebar.search_query = "target".into();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(960.0, 600.0, 1.0).unwrap();
+        for line_idx in [0, 1] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                ctx.frame(&mut screen, &mut app);
+                if let Some(hit) = app.0.sidebar.search_results.files.first().and_then(|file| file.matches.first()) && hit.line_idx == line_idx {
+                    app.1 = Some(Command::OpenFileAtLine { path: path.clone(), line_idx, byte_start: hit.byte_start, byte_len: hit.byte_len });
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "未刷新过期的搜索结果");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if line_idx == 0 {
+                std::fs::write(&path, "xxxxxx\nTarget").unwrap();
+            }
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.0.editor.buffer.selected_text(), if line_idx == 0 { "" } else { "Target" });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -915,13 +915,7 @@ fn search_workspace_files_cancellable(
     if q.is_empty() || max_total_matches == 0 {
         return Some(WorkspaceSearchResults::default());
     }
-    let q_lower = if case_sensitive {
-        String::new()
-    } else {
-        q.to_lowercase()
-    };
-    let q_is_caseless_unicode =
-        !case_sensitive && !q_lower.is_ascii() && q.chars().all(|c| !c.is_uppercase() && !c.is_lowercase());
+    let mut search = LineSearch::new(q, case_sensitive);
     let mut out = WorkspaceSearchResults::default();
     const MAX_PER_FILE: usize = 30;
     // 目录与查询条件相同时，按目录顺序消耗上次命中，不需要维护第二份文件索引。
@@ -955,9 +949,10 @@ fn search_workspace_files_cancellable(
                 continue;
             }
         }
-        let content;
+        let mut file_matches = Vec::new();
+        let limit = MAX_PER_FILE.min(max_total_matches - out.total_matches);
         if let Some(live) = live_overrides.get(&file.path) {
-            content = live.to_string();
+            search_draft_lines(live, cancel, &mut search, limit, &mut file_matches)?;
         } else {
             let Ok((source, size)) = open_document_file(&file.path, Some(MAX_SEARCH_FILE_BYTES)) else {
                 continue;
@@ -968,40 +963,16 @@ fn search_workspace_files_cancellable(
             if limited.read_to_string(&mut text).is_err() || text.len() as u64 > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
-            content = text;
-        }
-        let mut file_matches = Vec::new();
-        for (line_idx, raw_line) in content.split('\n').enumerate() {
-            if line_idx % 1024 == 0 && let Some((latest, my_gen)) = cancel && latest.load(Ordering::Relaxed) != my_gen {
-                return None;
-            }
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if line.is_empty() {
-                continue;
-            }
-            if let Some((byte_start, byte_len)) = find_first_in_line(
-                line,
-                q,
-                &q_lower,
-                case_sensitive,
-                q_is_caseless_unicode,
-            ) {
-                let preview = build_match_snippet(line, byte_start, 72);
-                file_matches.push(WorkspaceSearchMatch {
-                    line_idx,
-                    byte_start,
-                    byte_len,
-                    preview,
-                });
-                out.total_matches += 1;
-                if file_matches.len() >= MAX_PER_FILE || out.total_matches >= max_total_matches {
-                    if out.total_matches >= max_total_matches {
-                        out.truncated = true;
-                    }
-                    break;
-                }
+            let (lines, scanned) = search_text_lines(&text, 0, cancel, &mut search, limit, &mut file_matches)?;
+            // 只核对有命中的已扫描部分。独立 CR 和 Unicode 换行符会让编辑器行号与按 LF 切分的结果不同。
+            if !file_matches.is_empty() && ropey::RopeSlice::from(&text[..scanned]).len_lines() != lines {
+                file_matches.clear();
+                let normalized = crate::buffer::normalize_newlines(&text);
+                search_text_lines(&normalized, 0, cancel, &mut search, limit, &mut file_matches)?;
             }
         }
+        out.total_matches += file_matches.len();
+        out.truncated = out.total_matches == max_total_matches;
         if !file_matches.is_empty() {
             out.files.push(WorkspaceSearchFile {
                 path: file.path.clone(),
@@ -1015,6 +986,7 @@ fn search_workspace_files_cancellable(
 
 /// Zero-allocation ASCII case-insensitive substring search on UTF-8 bytes.
 /// Safe on arbitrary UTF-8 because ASCII bytes (`0x00..=0x7F`) never appear as continuation bytes.
+#[inline]
 fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let n = needle_lower.len();
     if n == 0 || n > haystack.len() {
@@ -1022,6 +994,11 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<u
     }
     let first = needle_lower[0];
     let limit = haystack.len() - n;
+    // 短行直接比较。候选较多时，先批量定位大小写首字节，只核对可能的起点。
+    if limit >= 16 {
+        return memchr::memchr2_iter(first, first.to_ascii_uppercase(), &haystack[..=limit])
+            .find(|&i| haystack[i + 1..i + n].eq_ignore_ascii_case(&needle_lower[1..]));
+    }
     for i in 0..=limit {
         if haystack[i].to_ascii_lowercase() == first
             && haystack[i + 1..i + n]
@@ -1033,61 +1010,6 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<u
         }
     }
     None
-}
-
-fn find_first_in_line(
-    line: &str,
-    query: &str,
-    query_lower: &str,
-    case_sensitive: bool,
-    q_is_caseless_unicode: bool,
-) -> Option<(usize, usize)> {
-    if case_sensitive || q_is_caseless_unicode {
-        let pos = line.find(query)?;
-        return Some((pos, query.len()));
-    }
-    if query_lower.is_ascii() {
-        let pos = find_ascii_case_insensitive(line.as_bytes(), query_lower.as_bytes())?;
-        return Some((pos, query_lower.len()));
-    }
-    if line.is_ascii() {
-        return None;
-    }
-    // 仅在小写转换改变字节位置且实际命中时回查原文，避免逐字节分配下标表。
-    let mut lowered = String::with_capacity(line.len());
-    let mut checkpoints = Vec::new();
-    let mut next = 0;
-    for (idx, ch) in line.char_indices() {
-        let before = lowered.len();
-        for lc in ch.to_lowercase() {
-            lowered.push(lc);
-        }
-        // 从首次长度变化处开始，每隔约 1 KiB 记录一对位置，长行命中无需从头回查。
-        if idx >= next && (next != 0 || lowered.len() != idx + ch.len_utf8()) {
-            checkpoints.push((before, idx));
-            next = idx + 1024;
-        }
-    }
-    let pos = lowered.find(query_lower)?;
-    if checkpoints.first().is_none_or(|&(at, _)| pos + query_lower.len() <= at) {
-        return Some((pos, query_lower.len()));
-    }
-    let index = checkpoints.partition_point(|&(at, _)| at <= pos);
-    let (mut offset, original) = checkpoints[index.saturating_sub(1)];
-    let mut start = pos;
-    let mut end = line.len();
-    for (relative, ch) in line[original..].char_indices() {
-        let idx = original + relative;
-        if offset <= pos {
-            start = idx;
-        }
-        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if offset > pos + query_lower.len() {
-            end = idx;
-            break;
-        }
-    }
-    (end > start).then_some((start, end - start))
 }
 
 fn build_match_snippet(line: &str, byte_start: usize, max_chars: usize) -> String {
@@ -1209,6 +1131,181 @@ fn open_document_file(path: &Path, max_bytes: Option<u64>) -> std::io::Result<(s
     let file = std::fs::File::open(path)?;
     let size = check(file.metadata()?)?;
     Ok((file, size))
+}
+
+/// 按块查询未保存的快照，完整短行直接借用。超长行保留可能跨窗口的末尾，命中后跳过该行余下部分。
+fn search_draft_lines(
+    live: &ropey::Rope,
+    cancel: Option<(&AtomicU64, u64)>,
+    search: &mut LineSearch<'_>,
+    limit: usize,
+    matches: &mut Vec<WorkspaceSearchMatch>,
+) -> Option<()> {
+    let overlap = search.overlap();
+    let window = (32 * 1024).max(overlap * 2);
+    let mut partial = String::new();
+    let mut line_idx = 0;
+    let mut cursor = 0;
+    let mut start = 0;
+    let mut offset = 0;
+    let mut hit = None;
+    // 虚拟换行让没有行尾换行的末段同样走跨块收尾逻辑。
+    for chunk in live.chunks().chain(std::iter::once("\n")) {
+        if let Some((latest, my_gen)) = cancel && latest.load(Ordering::Relaxed) != my_gen {
+            return None;
+        }
+        cursor += chunk.len();
+        let mut body = chunk;
+        if !partial.is_empty() {
+            let Some((end, rest)) = chunk.split_once('\n') else {
+                if hit.is_some() {
+                    continue;
+                }
+                partial.push_str(chunk);
+                if partial.len() < window {
+                    continue;
+                }
+                hit = search.find(&partial);
+                if hit.is_none() {
+                    let drop_bytes = partial.floor_char_boundary(partial.len() - overlap);
+                    partial.drain(..drop_bytes);
+                    offset += drop_bytes;
+                }
+                continue;
+            };
+            partial.push_str(end);
+            let text = partial.strip_suffix('\r').unwrap_or(&partial);
+            if let Some((pos, byte_len)) = hit.or_else(|| search.find(text)) {
+                let byte_start = offset + pos;
+                let preview = if offset == 0 && hit.is_none() {
+                    build_match_snippet(text, byte_start, 72)
+                } else {
+                    draft_match_snippet(live.byte_slice(start..cursor - rest.len() - 1), byte_start, 72)
+                };
+                matches.push(WorkspaceSearchMatch { line_idx, byte_start, byte_len, preview });
+                if matches.len() == limit {
+                    return Some(());
+                }
+            }
+            partial.clear();
+            offset = 0;
+            hit = None;
+            line_idx += 1;
+            body = rest;
+        }
+
+        // 块内的完整行直接按字符串切分，不为每一行分配或定位 Rope。
+        if let Some((lines, tail)) = body.rsplit_once('\n') {
+            (line_idx, _) = search_text_lines(lines, line_idx, None, search, limit, matches)?;
+            if matches.len() == limit {
+                return Some(());
+            }
+            body = tail;
+        }
+        start = cursor - body.len();
+        partial.push_str(body);
+    }
+    Some(())
+}
+
+/// 仅复制超长行中命中附近的摘要，计算首尾时沿用普通行的空白和省略号规则。
+fn draft_match_snippet(line: ropey::RopeSlice<'_>, byte_start: usize, max_chars: usize) -> String {
+    let left = line.chars().take_while(|ch| ch.is_whitespace()).count();
+    let right = line.len_chars() - line.chars_at(line.len_chars()).reversed().take_while(|ch| ch.is_whitespace()).count();
+    let center = line.byte_to_char(byte_start);
+    let end = (center.saturating_sub(max_chars / 2).max(left) + max_chars).min(right);
+    let start = end.saturating_sub(max_chars).max(left);
+    let mut text = String::new();
+    if start > left {
+        text.push('…');
+    }
+    for chunk in line.slice(start..end).chunks() {
+        text.push_str(chunk);
+    }
+    if end < right {
+        text.push('…');
+    }
+    text
+}
+
+/// 处理磁盘文件或单个文本块中的完整行，返回下一行编号与已扫描的字节数。
+fn search_text_lines(
+    text: &str,
+    mut line_idx: usize,
+    cancel: Option<(&AtomicU64, u64)>,
+    search: &mut LineSearch<'_>,
+    limit: usize,
+    matches: &mut Vec<WorkspaceSearchMatch>,
+) -> Option<(usize, usize)> {
+    let mut scanned = 0;
+    for raw in text.split('\n') {
+        if let Some((latest, my_gen)) = cancel && line_idx.is_multiple_of(1024) && latest.load(Ordering::Relaxed) != my_gen {
+            return None;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((byte_start, byte_len)) = search.find(line) {
+            let preview = build_match_snippet(line, byte_start, 72);
+            matches.push(WorkspaceSearchMatch { line_idx, byte_start, byte_len, preview });
+            if matches.len() == limit {
+                return Some((line_idx + 1, scanned + line.len()));
+            }
+        }
+        line_idx += 1;
+        scanned += raw.len() + 1;
+    }
+    Some((line_idx, text.len()))
+}
+
+/// 每次查询只准备一次匹配器，磁盘文件与未保存的快照沿用相同的规则。
+enum LineSearch<'a> {
+    Exact(&'a str),
+    Ascii { lower: String, has_k: bool, kelvin: Option<crate::buffer::CaselessPattern> },
+    Unicode(crate::buffer::CaselessPattern, usize),
+}
+
+impl<'a> LineSearch<'a> {
+    /// 中日韩等没有大小写的关键词可直接查找，普通英文保留字节匹配路径。
+    fn new(query: &'a str, case_sensitive: bool) -> Self {
+        if case_sensitive || (!query.is_ascii() && query.chars().all(|c| !c.is_lowercase() && c.to_lowercase().eq(std::iter::once(c)))) {
+            return Self::Exact(query);
+        }
+        if query.chars().all(|c| c.is_ascii() || c == 'K') {
+            let lower = query.to_lowercase();
+            // 开尔文符号 K 会转成 k，仅含 k 的查询需要兼顾这种变长匹配。
+            let has_k = lower.contains('k');
+            return Self::Ascii { lower, has_k, kelvin: None };
+        }
+        let max_bytes = query.chars().flat_map(char::to_lowercase).count() * 4;
+        Self::Unicode(crate::buffer::CaselessPattern::new(query), max_bytes)
+    }
+
+    /// 按原文字节数保留可能跨越两个窗口的最长匹配。
+    fn overlap(&self) -> usize {
+        match self {
+            Self::Exact(query) => query.len(),
+            Self::Ascii { lower, has_k: true, .. } => lower.len() * 3,
+            Self::Ascii { lower, .. } => lower.len(),
+            Self::Unicode(_, max_bytes) => *max_bytes,
+        }
+    }
+
+    /// 仅返回首个完整命中，起点和长度均以原文的 UTF-8 字节计。
+    #[inline]
+    fn find(&mut self, line: &str) -> Option<(usize, usize)> {
+        let pattern = match self {
+            Self::Exact(query) => return line.find(*query).map(|start| (start, query.len())),
+            Self::Ascii { lower, has_k: true, kelvin } if line.contains('K') => kelvin.get_or_insert_with(|| crate::buffer::CaselessPattern::new(lower)),
+            Self::Ascii { lower, .. } => return find_ascii_case_insensitive(line.as_bytes(), lower.as_bytes()).map(|start| (start, lower.len())),
+            Self::Unicode(_, _) if line.is_ascii() => return None,
+            Self::Unicode(pattern, _) => pattern,
+        };
+        let mut hit = None;
+        pattern.scan(std::iter::once(line), |range| {
+            hit = Some((range.start, range.len()));
+            false
+        });
+        hit
+    }
 }
 
 #[cfg(test)]
@@ -1548,13 +1645,80 @@ mod tests {
             ("前 İSTANBUL 后", "İstanbul", "İSTANBUL"),
             ("İK试 İK", "K试", "K试"),
             ("AKB 中文", "中文", "中文"),
+            ("0123456789012345 AabC", "abc", "abC"),
+            ("0123456789abcdef +", "+", "+"),
         ] {
-            let (start, len) = find_first_in_line(line, query, &query.to_lowercase(), false, false).unwrap();
+            let (start, len) = LineSearch::new(query, false).find(line).unwrap();
             assert_eq!(&line[start..start + len], expected);
         }
-        assert_eq!(find_first_in_line("ASCII", "É", "é", false, false), None);
+        assert_eq!(LineSearch::new("É", false).find("ASCII"), None);
+        assert_eq!(LineSearch::new("abc", false).find("0123456789012345 aaBC"), Some((18, 3)));
         let long = format!("{}文İ案", "Kİ中文".repeat(3000));
         let query = "文İ案";
-        assert_eq!(find_first_in_line(&long, query, &query.to_lowercase(), false, false), Some((long.len() - query.len(), query.len())));
+        assert_eq!(LineSearch::new(query, false).find(&long), Some((long.len() - query.len(), query.len())));
+    }
+
+    /// 在真实块和搜索窗口的交界处插入唯一关键词，并与完整文本的命中和摘要对照。
+    #[test]
+    fn draft_windows_keep_original_offsets_and_previews() {
+        let files = [FlatFile { name: "draft.md".into(), rel_path: "draft.md".into(), path: "draft.md".into() }];
+        for (word, query) in [("跨块中文", "跨块中文"), ("ÉCHO", "écho"), ("İstanbul", "i\u{307}stanbul"), ("Window", "window"), ("Kelvin", "kelvin")] {
+            let mut line = "文".repeat(30000);
+            let boundary = ropey::Rope::from_str(&line).chunks().map(str::len).scan(0, |sum, n| {
+                *sum += n;
+                Some(*sum)
+            }).find(|&n| n >= 32 * 1024).unwrap();
+            let start = boundary - word.chars().next().unwrap().len_utf8();
+            if !line.is_char_boundary(start) {
+                line.replace_range(boundary - 3..boundary, "abc");
+            }
+            line.insert_str(start, word);
+            let text = format!("{line}\r\n\n开头{word}\n{word}");
+            let live = HashMap::from([(files[0].path.clone(), ropey::Rope::from_str(&text))]);
+            let result = search_workspace_files(&files, &live, query, false, 3);
+            assert_eq!(result.total_matches, 3);
+            let hits = &result.files[0].matches;
+            assert_eq!((hits[0].byte_start, hits[0].byte_len), (start, word.len()));
+            assert_eq!(hits[0].preview, build_match_snippet(&line, start, 72));
+            assert_eq!((hits[1].line_idx, hits[2].line_idx), (2, 3));
+            let cancelled = AtomicU64::new(1);
+            assert!(search_workspace_files_cancellable(&files, &live, query, false, 3, None, Some((&cancelled, 0))).is_none());
+        }
+    }
+
+    /// 大小写展开的一部分不能作为独立匹配，后续完整命中仍然有效。
+    #[test]
+    fn skip_partial_unicode_expansion_and_continue() {
+        let line = "中İ 后 中i";
+        assert_eq!(LineSearch::new("中i", false).find(line), Some(("中İ 后 ".len(), "中i".len())));
+        assert_eq!(LineSearch::new("中i", false).find("中İ"), None);
+        assert_eq!(LineSearch::new("\u{307}文", false).find("İ文"), None);
+        let files = [FlatFile { name: "draft.md".into(), rel_path: "draft.md".into(), path: "draft.md".into() }];
+        for (text, query) in [("词 ÌΣ 测试", "ÌΣ"), ("中İ 后 中i", "中i"), ("中文İST", "i\u{307}st"), ("K 先于 k", "k"), ("K", "K"), ("Kelvin", "Kelvin"), ("ǆ", "ǅ")] {
+            let doc = crate::buffer::DocumentBuffer::new(text);
+            let live = HashMap::from([(files[0].path.clone(), doc.text_snapshot())]);
+            let result = search_workspace_files(&files, &live, query, false, 30);
+            let hit = &result.files[0].matches[0];
+            assert_eq!(hit.byte_start..hit.byte_start + hit.byte_len, doc.find_matches(query, false)[0]);
+        }
+    }
+
+    /// 含多种换行符的磁盘文件，打开前后的搜索位置与摘要应完全一致。
+    #[test]
+    fn disk_matches_use_editor_line_breaks() {
+        let path = std::env::temp_dir().join(format!("vellir-breaks-{}.md", std::process::id()));
+        let files = [FlatFile { name: "breaks.md".into(), rel_path: "breaks.md".into(), path: path.clone() }];
+        let text = "一\r\n二\r目标\u{000B}3目标\u{000C}4目标\u{0085}5目标\u{2028}6目标\u{2029}7目标\r\n8目标";
+        std::fs::write(&path, text).unwrap();
+        let live = HashMap::from([(path.clone(), crate::buffer::DocumentBuffer::new(text).text_snapshot())]);
+        for limit in [1, 4, 30] {
+            let disk = search_workspace_files(&files, &HashMap::new(), "目标", true, limit);
+            let draft = search_workspace_files(&files, &live, "目标", true, limit);
+            assert_eq!(disk.total_matches, 7.min(limit));
+            for (a, b) in disk.files[0].matches.iter().zip(&draft.files[0].matches) {
+                assert_eq!((a.line_idx, a.byte_start, &a.preview), (b.line_idx, b.byte_start, &b.preview));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

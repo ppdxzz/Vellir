@@ -558,13 +558,20 @@ impl EditorView {
                             });
                     let line = self.buffer.line_text(edit_line);
                     let t = line.trim();
+                    let unquoted = t.trim_start_matches(['>', ' ', '\t']);
+                    let nested = t.trim_start_matches(|ch| matches!(ch, '>' | '-' | '*' | '+' | '0'..='9' | '.' | ')' | ' ' | '\t'));
                     let may_affect_headings = prev_fence
                         || t.starts_with('#')
                         || t.starts_with("``")
                         || t.starts_with("~~")
                         || t == "..."
-                        || (!t.is_empty()
-                            && t.bytes().all(|b| matches!(b, b'=' | b'-' | b' ' | b'\t')));
+                        || (!unquoted.is_empty() && unquoted.bytes().all(|b| matches!(b, b'=' | b'-' | b' ' | b'\t')))
+                        || (nested.starts_with('#') && nested.trim_start_matches('#').starts_with([' ', '\t']))
+                        // 空行变成文字后，下一行原本孤立的下划线可能把它变成标题。
+                        || self.buffer.text_snapshot().get_line(edit_line + 1).is_some_and(|next| {
+                            let mut chars = next.chars().skip_while(|ch| matches!(ch, ' ' | '\t' | '>'));
+                            matches!(chars.next(), Some('=' | '-')) && chars.all(|ch| matches!(ch, '=' | '-' | ' ' | '\t' | '\n'))
+                        });
                     if !may_affect_headings {
                         self.outline_version = ver;
                         return &self.outline;

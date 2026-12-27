@@ -503,56 +503,10 @@ impl DocumentBuffer {
             return matches;
         }
 
-        // KMP 前缀表仅随查询长度增长，直接遍历 Rope，保留跨块和跨行匹配。
-        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        let mut prefix = vec![0; needle.len()];
-        for i in 1..needle.len() {
-            let mut len = prefix[i - 1];
-            while len > 0 && needle[i] != needle[len] {
-                len = prefix[len - 1];
-            }
-            prefix[i] = len + usize::from(needle[i] == needle[len]);
-        }
-
-        // 只记录最近一个查询长度的原文字节位置，大小写展开的中间位置不能作为匹配边界。
-        let mut starts = vec![None; needle.len()];
-        let mut slot = 0;
-        let mut matched = 0;
-        let mut byte = 0;
-        for chunk in self.rope.chunks() {
-            for (offset, ch) in chunk.char_indices() {
-                // ASCII 和中日韩字符无需展开即可排除不匹配的首字符。
-                if matched == 0 && (ch.is_ascii() || is_cjk(ch)) && ch.to_ascii_lowercase() != needle[0] {
-                    continue;
-                }
-                let start = byte + offset;
-                let end = start + ch.len_utf8();
-                let lowered = ch.to_lowercase();
-                let parts = lowered.len();
-                for (part, lc) in lowered.enumerate() {
-                    starts[slot] = (part == 0).then_some(start);
-                    slot += 1;
-                    if slot == needle.len() {
-                        slot = 0;
-                    }
-                    while matched > 0 && lc != needle[matched] {
-                        matched = prefix[matched - 1];
-                    }
-                    if lc == needle[matched] {
-                        matched += 1;
-                    }
-                    if matched == needle.len() {
-                        if part + 1 == parts && let Some(start) = starts[slot] {
-                            matches.push(start..end);
-                            matched = 0;
-                        } else {
-                            matched = prefix[matched - 1];
-                        }
-                    }
-                }
-            }
-            byte += chunk.len();
-        }
+        CaselessPattern::new(query).scan(self.rope.chunks(), |range| {
+            matches.push(range);
+            true
+        });
         matches
     }
 
@@ -1287,7 +1241,7 @@ fn format_table_row(cells: &[String]) -> String {
 
 /// Normalizes CRLF/CR and Unicode line breaks (`U+000B`, `U+000C`, `U+0085`, `U+2028`, `U+2029`)
 /// to `\n` so Ropey's line count always matches `\n`-based Markdown line classification 1:1.
-fn normalize_newlines(s: &str) -> String {
+pub(crate) fn normalize_newlines(s: &str) -> String {
     let needs_norm = s.chars().any(|c| {
         matches!(
             c,
@@ -1312,6 +1266,77 @@ fn normalize_newlines(s: &str) -> String {
         }
     }
     out
+}
+
+/// 文内查找和工作区搜索共享同一套大小写匹配规则，分配量只随查询词增长。
+pub(crate) struct CaselessPattern {
+    needle: Vec<char>,
+    prefix: Vec<usize>,
+    starts: Vec<Option<usize>>,
+}
+
+impl CaselessPattern {
+    /// 预处理非空查询词，前缀表和位置缓冲区可在多行之间复用。
+    pub(crate) fn new(query: &str) -> Self {
+        // KMP 前缀表仅随查询长度增长，直接遍历 Rope，保留跨块和跨行匹配。
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut prefix = vec![0; needle.len()];
+        for i in 1..needle.len() {
+            let mut len = prefix[i - 1];
+            while len > 0 && needle[i] != needle[len] {
+                len = prefix[len - 1];
+            }
+            prefix[i] = len + usize::from(needle[i] == needle[len]);
+        }
+
+        // 只记录最近一个查询长度的原文字节位置，大小写展开的中间位置不能作为匹配边界。
+        let starts = vec![None; needle.len()];
+        Self { needle, prefix, starts }
+    }
+
+    /// 每次从头扫描一段连续文本，命中回调返回 false 时立即停止。
+    pub(crate) fn scan<'a>(&mut self, chunks: impl Iterator<Item = &'a str>, mut on_match: impl FnMut(Range<usize>) -> bool) {
+        let Self { needle, prefix, starts } = self;
+        let mut slot = 0;
+        let mut matched = 0;
+        let mut byte = 0;
+        for chunk in chunks {
+            for (offset, ch) in chunk.char_indices() {
+                // ASCII 和中日韩字符无需展开即可排除不匹配的首字符。
+                if matched == 0 && (ch.is_ascii() || is_cjk(ch)) && ch.to_ascii_lowercase() != needle[0] {
+                    continue;
+                }
+                let start = byte + offset;
+                let end = start + ch.len_utf8();
+                let lowered = ch.to_lowercase();
+                let parts = lowered.len();
+                for (part, lc) in lowered.enumerate() {
+                    starts[slot] = (part == 0).then_some(start);
+                    slot += 1;
+                    if slot == needle.len() {
+                        slot = 0;
+                    }
+                    while matched > 0 && lc != needle[matched] {
+                        matched = prefix[matched - 1];
+                    }
+                    if lc == needle[matched] {
+                        matched += 1;
+                    }
+                    if matched == needle.len() {
+                        if part + 1 == parts && let Some(start) = starts[slot] {
+                            if !on_match(start..end) {
+                                return;
+                            }
+                            matched = 0;
+                        } else {
+                            matched = prefix[matched - 1];
+                        }
+                    }
+                }
+            }
+            byte += chunk.len();
+        }
+    }
 }
 
 #[cfg(test)]

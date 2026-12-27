@@ -59,9 +59,9 @@ fi
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~"
   if [[ -n "$TARGET" ]]; then
-    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --target "$TARGET"
+    cargo build --locked --release --manifest-path "$ROOT_DIR/Cargo.toml" --target "$TARGET"
   else
-    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
+    cargo build --locked --release --manifest-path "$ROOT_DIR/Cargo.toml"
   fi
 fi
 

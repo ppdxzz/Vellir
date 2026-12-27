@@ -1836,4 +1836,30 @@ mod tests {
         fenced.buffer.backspace();
         compare_with_fresh(&mut fenced, &fonts);
     }
+
+    /// 普通行可在单次输入后成为下划线式标题、引用标题或列表标题。
+    #[test]
+    fn single_line_edits_can_introduce_headings_after_atx() {
+        for (line, tail) in [("新标题", "==="), ("新标题", "   ---"), ("> # 引用", ""), ("- # 列表", ""), ("1. ## 编号", ""), ("> 引用标题", "> ==="), ("> - ## 嵌套", "")] {
+            let mut editor = EditorView::new(&format!("# 开头\n\n{tail}"), Locale::En);
+            assert_eq!(editor.outline().len(), 1);
+            editor.buffer.set_caret("# 开头\n".len(), false);
+            editor.buffer.insert_text(line);
+            let expected = crate::markdown::extract_outline(&editor.buffer.text());
+            assert_eq!(expected.len(), 2);
+            assert_eq!(editor.outline(), expected);
+        }
+        let mut quoted = EditorView::new("# 开头\n> 引用标题\n> ", Locale::En);
+        assert_eq!(quoted.outline().len(), 1);
+        quoted.buffer.set_caret(quoted.buffer.len_bytes(), false);
+        quoted.buffer.insert_text("===");
+        assert_eq!(quoted.outline().len(), 2);
+        for line in ["- 任务 #待办", "> 看 issue #123", "2026 年 #标签", "- #待办", "> #123"] {
+            let mut editor = EditorView::new("# 开头\n\n- 普通列表", Locale::En);
+            let outline = editor.outline_arc();
+            editor.buffer.set_caret("# 开头\n".len(), false);
+            editor.buffer.insert_text(line);
+            assert!(std::sync::Arc::ptr_eq(&outline, &editor.outline_arc()));
+        }
+    }
 }

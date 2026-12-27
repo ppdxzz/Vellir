@@ -12,7 +12,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
@@ -29,15 +29,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
         if: matrix.arch_label == 'arm64'
@@ -45,29 +47,40 @@ jobs:
 
       - name: Determine release version
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
-            VER="${{ github.event.inputs.version }}"
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$CARGO_VERSION" ]]; then
+              echo "::error::发布标签与 Cargo.toml 版本不一致"
+              exit 1
+            fi
+            VER="$CARGO_VERSION"
           else
-            VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            VER="${INPUT_VERSION:-$CARGO_VERSION}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then
+            echo "::error::版本号格式应为主版本.次版本.0"
+            exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Build .app and .dmg
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           chmod +x packaging/macos/build_dmg.sh
           ./packaging/macos/build_dmg.sh \
             --target "${{ matrix.target }}" \
             --arch-label "${{ matrix.arch_label }}" \
-            --version "${{ steps.meta.outputs.version }}"
+            --version "$VERSION"
 
       - name: Upload DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vellir-macos-${{ matrix.arch_label }}
-          path: dist/*.dmg
+          path: dist/Vellir-v${{ steps.meta.outputs.version }}-macos-${{ matrix.arch_label }}.dmg
           if-no-files-found: error
 
   publish-release:
@@ -75,53 +88,52 @@ jobs:
     needs: build-macos
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all DMG artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: vellir-macos-*
           path: release-assets
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum *.dmg > SHA256SUMS.txt
+          files=("Vellir-${GITHUB_REF_NAME}-macos-arm64.dmg" "Vellir-${GITHUB_REF_NAME}-macos-x64.dmg")
+          for file in "${files[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::缺少安装包或文件为空 $file"
+              exit 1
+            fi
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
-        id: notes
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ -f CHANGELOG.md ]]; then
-            awk -v tag="$TAG" '
-              $0 ~ "^## \\[" tag "\\]" { in_section = 1; next }
-              in_section && /^## \[/ { exit }
-              in_section { print }
-            ' CHANGELOG.md | sed '/./,$!d' > release-notes.md
-          fi
-          if [[ -s release-notes.md ]]; then
-            echo "has_notes=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          if ! awk -v tag="$GITHUB_REF_NAME" '
+            $1 == "##" { active = ($2 == "[" tag "]"); count += active; next }
+            active && (body || NF) { print; body = 1 }
+            END { if (count != 1 || !body) exit 1 }
+          ' CHANGELOG.md > release-notes.md; then
+            echo "::error::CHANGELOG.md 缺少当前版本的更新说明或有重复版本"
+            exit 1
           fi
 
       - name: Create GitHub Release (from CHANGELOG.md)
-        if: steps.notes.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
+          name: ${{ github.ref_name }}
           body_path: release-notes.md
+          fail_on_unmatched_files: true
           files: |
-            release-assets/*.dmg
-            release-assets/SHA256SUMS.txt
-
-      - name: Create GitHub Release (fallback)
-        if: steps.notes.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            release-assets/*.dmg
+            release-assets/Vellir-${{ github.ref_name }}-macos-arm64.dmg
+            release-assets/Vellir-${{ github.ref_name }}-macos-x64.dmg
             release-assets/SHA256SUMS.txt
