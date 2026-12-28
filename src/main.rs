@@ -17,6 +17,7 @@ mod session;
 mod syntax;
 mod theme;
 mod ui;
+mod update;
 mod workspace;
 mod desktop;
 

@@ -11,6 +11,8 @@ use crate::session::{AppView, TabItemView};
 use crate::theme::{ThemeSpec, TypographyConfig};
 use crate::ui::overlays::{AppearanceDialogProps, render_appearance_panel_content};
 use crate::ui::{NoticeKind, StatusNotice};
+#[cfg(windows)]
+use crate::update::UpdateCheckInterval;
 
 pub struct ToolbarProps<'a> {
     pub view: AppView,
@@ -26,6 +28,8 @@ pub struct ToolbarProps<'a> {
     pub can_go_back: bool,
     #[cfg(windows)]
     pub can_go_forward: bool,
+    #[cfg(windows)]
+    pub update_check: UpdateCheckInterval,
 }
 
 pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Command>) {

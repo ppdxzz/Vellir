@@ -10,7 +10,7 @@ use cpui::{App, FileDialog, FileDialogOutcome, Frame, Key, KeyCode, Rect, Shortc
 
 use crate::buffer::DocumentBuffer;
 use crate::command::Command;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, now_unix_secs};
 use crate::desktop::{self, Target};
 use crate::editor::{EDITOR_AREA_TAG, EditorView, LinkTarget};
 use crate::export::{
@@ -27,16 +27,23 @@ use crate::ui::overlays::{
     AllTabsState, AppearanceDialogProps, ConflictDecision, DeleteConfirmState,
     ExportCompleteDecision, ExportCompleteState, ExportDialogDecision, ExportDialogState,
     PathPromptKind, PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision,
-    any_modal_dialog_open, paint_theme_swatch, show_all_tabs_dialog, show_appearance_dialog,
-    show_conflict_dialog, show_delete_confirm_dialog, show_export_complete_dialog,
-    show_export_dialog, show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog,
+    UpdateDialogDecision, UpdateDialogState, any_modal_dialog_open, paint_theme_swatch,
+    show_all_tabs_dialog, show_appearance_dialog, show_conflict_dialog,
+    show_delete_confirm_dialog, show_export_complete_dialog, show_export_dialog,
+    show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog, show_update_dialog,
 };
 use crate::ui::shell::{
     StatusBarProps, ToolbarProps, show_status_bar, show_tab_bar, show_toolbar,
 };
 use crate::ui::sidebar::{SidebarProps, SidebarState, show_sidebar};
-use crate::ui::welcome::{WelcomeProps, paint_welcome_hero, show_welcome};
-use crate::ui::{NoticeKind, SidebarTab, StatusNotice, THEME_SWATCH_BASE_TAG, WELCOME_LOGO_TAG};
+use crate::ui::welcome::{WelcomeProps, paint_update_hero, paint_welcome_hero, show_welcome};
+use crate::ui::{
+    NoticeKind, SidebarTab, StatusNotice, THEME_SWATCH_BASE_TAG, UPDATE_LOGO_TAG, WELCOME_LOGO_TAG,
+};
+use crate::update::{
+    CURRENT_VERSION, GITHUB_DOWNLOAD_URL, UpdateCheckInterval, UpdateCheckJob, UpdateCheckOutcome,
+    WEBSITE_DOWNLOAD_URL,
+};
 use crate::workspace::{
     FileWatcher, Workspace, atomic_write_file, create_folder_in_dir, create_note_in_dir,
     delete_entry, duplicate_file, is_markdown_file, read_document, rename_entry,
@@ -181,6 +188,9 @@ pub struct VellirApp {
     export_complete: ExportCompleteState,
     pending_export: Option<ExportSnapshot>,
     export_job: Option<ExportJob>,
+    update_dialog: UpdateDialogState,
+    update_job: Option<UpdateCheckJob>,
+    silent_update_checked: bool,
     back: VecDeque<JumpLocation>,
     forward: VecDeque<JumpLocation>,
     find_origin: Option<JumpLocation>,
@@ -240,6 +250,9 @@ impl VellirApp {
             export_complete: ExportCompleteState::default(),
             pending_export: None,
             export_job: None,
+            update_dialog: UpdateDialogState::default(),
+            update_job: None,
+            silent_update_checked: false,
             back: VecDeque::new(),
             forward: VecDeque::new(),
             find_origin: None,
@@ -1302,6 +1315,18 @@ impl VellirApp {
                     );
                 }
             }
+            Command::CheckForUpdates => self.start_manual_update_check(ui.waker()),
+            Command::SetUpdateCheckInterval(interval) => {
+                self.config.update_check = interval;
+                self.config.save();
+                let s = self.config.locale.strings();
+                let msg = match interval {
+                    UpdateCheckInterval::Off => s.notice_auto_check_off,
+                    UpdateCheckInterval::Daily => s.notice_auto_check_daily,
+                    UpdateCheckInterval::Weekly => s.notice_auto_check_weekly,
+                };
+                self.set_notice(msg, NoticeKind::Info);
+            }
             Command::JumpToLine(line) => {
                 if self.view == AppView::Editor {
                     let from = self.jump_location();
@@ -1847,6 +1872,93 @@ impl VellirApp {
         }
     }
 
+    /// 仅在用户主动开启低频检查且达到间隔时，在会话启动后静默触发一次检查。
+    fn maybe_start_silent_update_check(&mut self, waker: cpui::Waker) {
+        if self.silent_update_checked {
+            return;
+        }
+        self.silent_update_checked = true;
+        if cfg!(test) || self.update_job.is_some() {
+            return;
+        }
+        if self
+            .config
+            .update_check
+            .is_due(self.config.last_update_check_secs, now_unix_secs())
+        {
+            let prefer_website = self.config.locale == crate::i18n::Locale::ZhCn;
+            self.update_job = Some(UpdateCheckJob::start(waker, false, prefer_website));
+        }
+    }
+
+    /// 手动检查更新；若后台静默检查正在进行则直接复用并升级为手动提示。
+    fn start_manual_update_check(&mut self, waker: cpui::Waker) {
+        if let Some(job) = &mut self.update_job {
+            job.promote_to_manual();
+        } else {
+            let prefer_website = self.config.locale == crate::i18n::Locale::ZhCn;
+            self.update_job = Some(UpdateCheckJob::start(waker, true, prefer_website));
+        }
+        self.set_notice(
+            self.config.locale.strings().notice_checking_updates,
+            NoticeKind::Info,
+        );
+    }
+
+    fn poll_update_check(&mut self) {
+        let Some(job) = &mut self.update_job else {
+            return;
+        };
+        let Some(result) = job.poll() else {
+            return;
+        };
+        self.update_job = None;
+        self.apply_update_result(result);
+    }
+
+    fn apply_update_result(&mut self, result: crate::update::UpdateCheckResult) {
+        let locale = self.config.locale;
+        let s = locale.strings();
+
+        if result.manual
+            && self
+                .status_notice
+                .as_ref()
+                .is_some_and(|n| n.text == s.notice_checking_updates)
+        {
+            self.status_notice = None;
+        }
+
+        match result.outcome {
+            Ok(UpdateCheckOutcome::UpdateAvailable { latest }) => {
+                self.config.last_update_check_secs = now_unix_secs();
+                self.config.save();
+                let skipped = !result.manual
+                    && self.config.skipped_update_version.as_deref() == Some(latest.as_str());
+                if !skipped {
+                    self.update_dialog.open(latest);
+                }
+            }
+            Ok(UpdateCheckOutcome::UpToDate) => {
+                self.config.last_update_check_secs = now_unix_secs();
+                self.config.save();
+                if result.manual {
+                    let msg = if locale == crate::i18n::Locale::ZhCn {
+                        format!("当前已是最新版本（v{CURRENT_VERSION}）")
+                    } else {
+                        format!("Vellir is up to date (v{CURRENT_VERSION})")
+                    };
+                    self.set_notice(msg, NoticeKind::Success);
+                }
+            }
+            Err(_) => {
+                if result.manual {
+                    self.set_notice(s.notice_update_check_failed, NoticeKind::Error);
+                }
+            }
+        }
+    }
+
     /// 仅在主动跳转时读取光标，单行搜索选区随历史一起恢复。
     fn jump_location(&self) -> Option<JumpLocation> {
         let tab_id = self.tabs.active_tab()?.id;
@@ -1956,6 +2068,8 @@ impl App for VellirApp {
             self.handle_external_file_change();
         }
         self.poll_export();
+        self.maybe_start_silent_update_check(ui.waker());
+        self.poll_update_check();
         let refreshing = self.workspace.is_refreshing();
         match self.workspace.poll_scan(ui.waker()) {
             Ok(true) => {
@@ -1976,7 +2090,10 @@ impl App for VellirApp {
         let confirming = self.open_unsaved_dialog || self.open_conflict_dialog || ui.is_dialog_open("unsaved_changes") || ui.is_dialog_open("external_conflict");
         if !confirming {
             self.handle_file_dialogs_and_drops(ui, &mut commands);
-            if !ui.is_dialog_open("export_dialog") && !ui.is_dialog_open("export_complete") {
+            if !ui.is_dialog_open("export_dialog")
+                && !ui.is_dialog_open("export_complete")
+                && !ui.is_dialog_open("update_available")
+            {
                 self.collect_global_shortcuts(ui, &mut commands);
             }
         }
@@ -2033,6 +2150,7 @@ impl App for VellirApp {
         let mut conflict_decision = ConflictDecision::None;
         let mut export_decision = ExportDialogDecision::None;
         let mut export_complete_decision = ExportCompleteDecision::None;
+        let mut update_decision = UpdateDialogDecision::None;
         let mut path_prompt_submit = None;
         let mut delete_confirmed = None;
         let active_is_dark = active_spec.ui.is_dark();
@@ -2085,6 +2203,8 @@ impl App for VellirApp {
                         can_go_back: !self.back.is_empty(),
                         #[cfg(windows)]
                         can_go_forward: !self.forward.is_empty(),
+                        #[cfg(windows)]
+                        update_check: self.config.update_check,
                     },
                     &mut commands,
                 );
@@ -2189,6 +2309,15 @@ impl App for VellirApp {
             );
             export_complete_decision =
                 show_export_complete_dialog(ui, &mut self.export_complete, locale);
+            if !confirming {
+                update_decision = show_update_dialog(
+                    ui,
+                    &mut self.update_dialog,
+                    locale,
+                    active_spec,
+                    self.theme_rev,
+                );
+            }
 
             show_quick_open_dialog(
                 ui,
@@ -2259,6 +2388,26 @@ impl App for VellirApp {
                 self.export_complete.path = None;
             }
             ExportCompleteDecision::None => {}
+        }
+
+        // Process Update Available Modal Actions
+        match update_decision {
+            UpdateDialogDecision::DownloadWebsite => {
+                self.update_dialog.latest_version = None;
+                self.open_external(Target::Url(WEBSITE_DOWNLOAD_URL));
+            }
+            UpdateDialogDecision::DownloadGitHub => {
+                self.update_dialog.latest_version = None;
+                self.open_external(Target::Url(GITHUB_DOWNLOAD_URL));
+            }
+            UpdateDialogDecision::Skip => {
+                self.config.skipped_update_version = self.update_dialog.latest_version.take();
+                self.config.save();
+            }
+            UpdateDialogDecision::Later => {
+                self.update_dialog.latest_version = None;
+            }
+            UpdateDialogDecision::None => {}
         }
 
         // Process Path Prompt (New Note / New Folder / Rename)
@@ -2424,6 +2573,7 @@ impl App for VellirApp {
             || self.all_tabs.trigger
             || self.path_prompt.trigger
             || self.delete_confirm.trigger
+            || self.update_dialog.trigger
         {
             ui.request_repaint();
         }
@@ -2451,6 +2601,7 @@ impl App for VellirApp {
                 themes_rev: self.themes_rev,
                 can_go_back: self.view == AppView::Editor && !self.back.is_empty(),
                 can_go_forward: self.view == AppView::Editor && !self.forward.is_empty(),
+                update_check: self.config.update_check,
             },
             &self.themes,
         );
@@ -2461,6 +2612,8 @@ impl App for VellirApp {
             self.editor.paint(frame, rect);
         } else if tag == WELCOME_LOGO_TAG {
             paint_welcome_hero(frame, rect, self.active_spec, self.config.locale);
+        } else if tag == UPDATE_LOGO_TAG {
+            paint_update_hero(frame, rect, self.active_spec);
         } else if tag >= THEME_SWATCH_BASE_TAG {
             let idx = (tag - THEME_SWATCH_BASE_TAG) as usize;
             if let Some(entry) = self.themes.entries().get(idx) {
@@ -3254,5 +3407,106 @@ mod tests {
                 .any(|(_, n)| n.role() == Role::Button && n.label() == Some("Export PDF…")),
             "export_dialog should be closed when quick_open opens"
         );
+    }
+
+    /// 静默检查失败和已是最新时不打扰用户，忽略版本仅屏蔽静默弹窗，手动检查仍弹窗并可记录忽略。
+    #[test]
+    fn update_check_distinguishes_silent_vs_manual_and_skip_persists() {
+        use cpui::accesskit::Role;
+        use crate::i18n::Locale;
+        use crate::update::{UpdateCheckError, UpdateCheckResult};
+
+        let mut app = test_app();
+        app.config.locale = Locale::ZhCn;
+
+        // Silent failure and silent UpToDate must stay completely quiet.
+        app.apply_update_result(UpdateCheckResult {
+            manual: false,
+            outcome: Err(UpdateCheckError::Network),
+        });
+        assert!(app.status_notice.is_none());
+        assert!(app.update_dialog.latest_version.is_none());
+
+        app.apply_update_result(UpdateCheckResult {
+            manual: false,
+            outcome: Ok(UpdateCheckOutcome::UpToDate),
+        });
+        assert!(app.status_notice.is_none());
+        assert!(app.config.last_update_check_secs > 0);
+
+        // Manual UpToDate and manual failure surface clear notices.
+        app.apply_update_result(UpdateCheckResult {
+            manual: true,
+            outcome: Ok(UpdateCheckOutcome::UpToDate),
+        });
+        assert_eq!(app.status_notice.as_ref().map(|n| n.kind), Some(NoticeKind::Success));
+
+        app.apply_update_result(UpdateCheckResult {
+            manual: true,
+            outcome: Err(UpdateCheckError::Network),
+        });
+        assert_eq!(app.status_notice.as_ref().map(|n| n.kind), Some(NoticeKind::Error));
+
+        // Silent update available opens modal; clicking "忽略此版本" records skipped_update_version.
+        app.apply_update_result(UpdateCheckResult {
+            manual: false,
+            outcome: Ok(UpdateCheckOutcome::UpdateAvailable {
+                latest: "9.9.9".to_owned(),
+            }),
+        });
+        assert_eq!(app.update_dialog.latest_version.as_deref(), Some("9.9.9"));
+
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+
+        let tree = ctx.accessibility();
+        for label in ["GitHub 下载", "官网下载", "忽略此版本", "稍后提醒"] {
+            let b = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing button '{label}' in update dialog"));
+            assert!(
+                b.x0 >= 0.0 && b.x1 <= 680.0 && b.y0 >= 0.0 && b.y1 <= 460.0,
+                "button '{label}' out of 680x460 viewport: {b:?}"
+            );
+        }
+        let skip_b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("忽略此版本"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("missing skip button in update dialog");
+
+        ctx.input.pointer = Some((((skip_b.x0 + skip_b.x1) / 2.0) as f32, ((skip_b.y0 + skip_b.y1) / 2.0) as f32));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.config.skipped_update_version.as_deref(), Some("9.9.9"));
+        assert!(app.update_dialog.latest_version.is_none());
+
+        // Subsequent silent check for the same skipped version stays quiet.
+        app.apply_update_result(UpdateCheckResult {
+            manual: false,
+            outcome: Ok(UpdateCheckOutcome::UpdateAvailable {
+                latest: "9.9.9".to_owned(),
+            }),
+        });
+        assert!(app.update_dialog.latest_version.is_none());
+
+        // Manual check still surfaces the update even if previously skipped.
+        app.apply_update_result(UpdateCheckResult {
+            manual: true,
+            outcome: Ok(UpdateCheckOutcome::UpdateAvailable {
+                latest: "9.9.9".to_owned(),
+            }),
+        });
+        assert_eq!(app.update_dialog.latest_version.as_deref(), Some("9.9.9"));
     }
 }

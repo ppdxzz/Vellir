@@ -11,6 +11,7 @@
 use crate::editor::EditorMode;
 use crate::i18n::Locale;
 use crate::theme::{AppearanceMode, ColumnWidth, LineSpacing};
+use crate::update::UpdateCheckInterval;
 
 /// Compact `Copy` state snapshot for dirty-flag menu synchronization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub struct NativeMenuState {
     pub themes_rev: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub update_check: UpdateCheckInterval,
 }
 
 #[cfg(target_os = "macos")]
@@ -51,6 +53,7 @@ mod imp {
     use crate::editor::EditorMode;
     use crate::i18n::Locale;
     use crate::theme::{AppearanceMode, ColumnWidth, LineSpacing, ThemeRegistry};
+    use crate::update::UpdateCheckInterval;
 
     struct Bridge {
         tx: Sender<usize>,
@@ -111,6 +114,7 @@ mod imp {
         theme_items: Vec<(usize, Retained<NSMenuItem>)>,
         back: Retained<NSMenuItem>,
         forward: Retained<NSMenuItem>,
+        update_interval_items: [(UpdateCheckInterval, Retained<NSMenuItem>); 3],
     }
 
     #[derive(Default)]
@@ -226,6 +230,7 @@ mod imp {
             } else {
                 format!("About {proc_name}")
             };
+            let s = locale.strings();
             app_menu.addItem(&raw_item(
                 mtm,
                 &about_title,
@@ -233,6 +238,39 @@ mod imp {
                 "",
                 None,
             ));
+            app_menu.addItem(&make_cmd(
+                s.menu_check_updates,
+                "",
+                None,
+                Command::CheckForUpdates,
+                false,
+            ));
+            let auto_update_menu = new_submenu(mtm, s.menu_auto_check_updates);
+            let upd_off = make_cmd(
+                s.update_interval_off,
+                "",
+                None,
+                Command::SetUpdateCheckInterval(UpdateCheckInterval::Off),
+                false,
+            );
+            let upd_daily = make_cmd(
+                s.update_interval_daily,
+                "",
+                None,
+                Command::SetUpdateCheckInterval(UpdateCheckInterval::Daily),
+                false,
+            );
+            let upd_weekly = make_cmd(
+                s.update_interval_weekly,
+                "",
+                None,
+                Command::SetUpdateCheckInterval(UpdateCheckInterval::Weekly),
+                false,
+            );
+            auto_update_menu.addItem(&upd_off);
+            auto_update_menu.addItem(&upd_daily);
+            auto_update_menu.addItem(&upd_weekly);
+            attach_submenu(mtm, &app_menu, &auto_update_menu);
             app_menu.addItem(&NSMenuItem::separatorItem(mtm));
             app_menu.addItem(&make_cmd(
                 if zh { "外观与排版…" } else { "Appearance & Typography…" },
@@ -773,6 +811,11 @@ mod imp {
                 theme_items,
                 back,
                 forward,
+                update_interval_items: [
+                    (UpdateCheckInterval::Off, upd_off),
+                    (UpdateCheckInterval::Daily, upd_daily),
+                    (UpdateCheckInterval::Weekly, upd_weekly),
+                ],
             });
         }
 
@@ -806,6 +849,9 @@ mod imp {
                 );
                 for (idx, item) in &h.theme_items {
                     set_checked(item, state.active_theme_idx == Some(*idx));
+                }
+                for (interval, item) in &h.update_interval_items {
+                    set_checked(item, *interval == state.update_check);
                 }
             }
         }

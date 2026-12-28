@@ -12,6 +12,7 @@ use crate::i18n::Locale;
 use crate::theme::{
     AppearanceMode, BuiltinTheme, ColumnWidth, LineSpacing, ThemeKey, TypographyConfig,
 };
+use crate::update::{UpdateCheckInterval, normalize_release_version};
 use crate::workspace::atomic_write_file;
 
 const MAX_RECENT_FILES: usize = 10;
@@ -33,6 +34,9 @@ pub struct AppConfig {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     pub export: ExportDialogSettings,
+    pub update_check: UpdateCheckInterval,
+    pub last_update_check_secs: u64,
+    pub skipped_update_version: Option<String>,
     pub recent_files: Vec<RecentFile>,
 }
 
@@ -48,6 +52,9 @@ impl Default for AppConfig {
             sidebar_visible: true,
             sidebar_width: 242.0,
             export: ExportDialogSettings::default(),
+            update_check: UpdateCheckInterval::Off,
+            last_update_check_secs: 0,
+            skipped_update_version: None,
             recent_files: Vec::new(),
         }
     }
@@ -180,6 +187,15 @@ impl AppConfig {
         out.push_str(&format!("export_header_footer = {}\n", self.export.include_header_footer));
         out.push_str(&format!("export_bookmarks = {}\n", self.export.include_bookmarks));
         out.push_str(&format!("export_post_action = {}\n", self.export.post_action.to_config_str()));
+        out.push_str(&format!("update_check = {}\n", self.update_check.to_config_str()));
+        if self.last_update_check_secs > 0 {
+            out.push_str(&format!("last_update_check_secs = {}\n", self.last_update_check_secs));
+        }
+        if let Some(ver) = &self.skipped_update_version
+            && let Some(clean) = normalize_release_version(ver)
+        {
+            out.push_str(&format!("skipped_update_version = {clean}\n"));
+        }
         for item in &self.recent_files {
             if let Some(path_str) = item.path.to_str()
                 && !path_str.contains('\n')
@@ -270,6 +286,17 @@ impl AppConfig {
                 }
                 "export_post_action" => {
                     cfg.export.post_action = PostExportAction::from_config_str(val);
+                }
+                "update_check" => {
+                    cfg.update_check = UpdateCheckInterval::from_config_str(val);
+                }
+                "last_update_check_secs" => {
+                    if let Ok(ts) = val.parse::<u64>() {
+                        cfg.last_update_check_secs = ts;
+                    }
+                }
+                "skipped_update_version" => {
+                    cfg.skipped_update_version = normalize_release_version(val);
                 }
                 "recent_file" => {
                     if cfg.recent_files.len() < MAX_RECENT_FILES
@@ -367,6 +394,9 @@ mod tests {
                 post_action: PostExportAction::OpenFile,
                 ..ExportDialogSettings::default()
             },
+            update_check: UpdateCheckInterval::Weekly,
+            last_update_check_secs: 1_700_000_000,
+            skipped_update_version: Some("0.15.0".to_owned()),
             ..AppConfig::default()
         };
         let first = std::env::temp_dir().join("alpha.md");
@@ -392,6 +422,9 @@ mod tests {
         assert!(parsed.export.include_frontmatter);
         assert!(!parsed.export.include_header_footer);
         assert_eq!(parsed.export.post_action, PostExportAction::OpenFile);
+        assert_eq!(parsed.update_check, UpdateCheckInterval::Weekly);
+        assert_eq!(parsed.last_update_check_secs, 1_700_000_000);
+        assert_eq!(parsed.skipped_update_version.as_deref(), Some("0.15.0"));
         assert_eq!(parsed.recent_files.len(), 2);
         assert_eq!(parsed.recent_files[0].path, first);
     }

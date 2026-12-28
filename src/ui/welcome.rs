@@ -1,7 +1,7 @@
 //! Modern minimalist Welcome view with custom geometric vector brand mark,
 //! rounded bordered action card with real keycap badges, and hoverable recent files list.
 
-use cpui::{CursorIcon, FillRule, Font, Frame, IconName, Path, Rect, Shortcut, Sizing, StrokeStyle, Ui};
+use cpui::{Color, CursorIcon, FillRule, Font, Frame, IconName, Path, Rect, Shortcut, Sizing, StrokeStyle, Ui};
 
 use crate::command::Command;
 use crate::config::{RecentFile, format_relative_time, now_unix_secs};
@@ -249,6 +249,176 @@ fn welcome_action_row(
     }
 }
 
+/// Paints the geometric Vellir squircle brand mark scaled cleanly into `rect`.
+pub fn paint_brand_mark(frame: &mut Frame<'_>, rect: Rect, spec: ThemeSpec) {
+    let theme = spec.ui;
+    let size = rect.w.min(rect.h);
+    let bx = rect.x + (rect.w - size) * 0.5;
+    let by = rect.y + (rect.h - size) * 0.5;
+    let s = size / 58.0;
+    let badge_rect = Rect::new(bx, by, size, size);
+    let radius = (15.0 * s).clamp(8.0, 16.0);
+
+    // Subtle elevated squircle backdrop with accent ring tint
+    frame.rounded(badge_rect, radius, spec.elevated);
+    frame.stroke_rounded(
+        badge_rect,
+        radius,
+        StrokeStyle::new(1.0),
+        theme.border_strong.alpha(0.75),
+        rect,
+    );
+
+    // 沿用应用图标的 V 字比例和光标位置，颜色随主题变化。
+    let mut left_wing = Path::new();
+    left_wing
+        .move_to(bx + 13.0 * s, by + 14.0 * s)
+        .line_to(bx + 21.0 * s, by + 14.0 * s)
+        .line_to(bx + 30.0 * s, by + 38.5 * s)
+        .line_to(bx + 27.0 * s, by + 44.0 * s)
+        .line_to(bx + 26.0 * s, by + 44.0 * s)
+        .close();
+    frame.fill_path(&left_wing, FillRule::NonZero, spec.heading, rect);
+
+    let mut right_wing = Path::new();
+    right_wing
+        .move_to(bx + 45.0 * s, by + 14.0 * s)
+        .line_to(bx + 37.0 * s, by + 14.0 * s)
+        .line_to(bx + 26.5 * s, by + 44.0 * s)
+        .line_to(bx + 32.0 * s, by + 44.0 * s)
+        .close();
+    frame.fill_path(&right_wing, FillRule::NonZero, theme.accent, rect);
+    frame.rounded(
+        Rect::new(bx + 40.0 * s, by + 35.0 * s, (2.0 * s).max(1.5), 8.5 * s),
+        (1.0 * s).max(0.75),
+        theme.accent,
+    );
+}
+
+/// Paints a static, zero-animation celebratory hero behind the Vellir brand mark for the
+/// "Update Available" modal: soft accent aura, floating icon shadow, curved 4-point sparkles,
+/// and airy geometric micro-confetti.
+pub fn paint_update_hero(frame: &mut Frame<'_>, rect: Rect, spec: ThemeSpec) {
+    let theme = spec.ui;
+    let is_dark = theme.is_dark();
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.52;
+
+    // 1. Soft concentric glow aura behind the squircle
+    let aura_outer = if is_dark { 0.08 } else { 0.045 };
+    let aura_inner = if is_dark { 0.13 } else { 0.075 };
+    fill_circle(frame, cx, cy, 48.0, theme.accent.alpha(aura_outer));
+    fill_circle(frame, cx, cy, 35.0, theme.accent.alpha(aura_inner));
+
+    // 2. Harmonious celebration palette (subtle on Paper, luminous on Graphite)
+    let gold = if is_dark {
+        Color::hex(0xfbbf24)
+    } else {
+        Color::hex(0xf59e0b)
+    };
+    let emerald = if is_dark {
+        Color::hex(0x34d399)
+    } else {
+        Color::hex(0x10b981)
+    };
+    let coral = if is_dark {
+        Color::hex(0xf472b6)
+    } else {
+        Color::hex(0xec4899)
+    };
+    let violet = if is_dark {
+        Color::hex(0xa78bfa)
+    } else {
+        Color::hex(0x8b5cf6)
+    };
+    let alpha_main = if is_dark { 0.90 } else { 0.80 };
+    let alpha_soft = if is_dark { 0.65 } else { 0.55 };
+
+    // 3. Curved 4-point sparkles (✦) framing the icon cleanly outside its bounding radius
+    fill_sparkle(frame, cx - 54.0, cy - 22.0, 6.8, gold.alpha(alpha_main), rect);
+    fill_sparkle(frame, cx + 56.0, cy - 18.0, 6.2, theme.accent.alpha(alpha_main), rect);
+    fill_sparkle(frame, cx + 48.0, cy + 25.0, 4.8, emerald.alpha(alpha_main), rect);
+    fill_sparkle(frame, cx - 64.0, cy + 16.0, 4.2, violet.alpha(alpha_soft), rect);
+
+    // 4. Airy tilted micro-confetti ribbons
+    fill_confetti_ribbon(frame, cx - 76.0, cy - 8.0, 8.0, 2.5, -0.55, coral.alpha(alpha_main), rect);
+    fill_confetti_ribbon(frame, cx + 78.0, cy - 4.0, 8.0, 2.5, 0.52, gold.alpha(alpha_main), rect);
+    fill_confetti_ribbon(frame, cx - 46.0, cy + 27.0, 7.0, 2.4, 0.42, theme.accent.alpha(alpha_soft), rect);
+    fill_confetti_ribbon(frame, cx + 68.0, cy + 15.0, 7.0, 2.4, -0.48, coral.alpha(alpha_soft), rect);
+    fill_confetti_ribbon(frame, cx - 32.0, cy - 35.0, 6.5, 2.2, 0.65, emerald.alpha(alpha_soft), rect);
+    fill_confetti_ribbon(frame, cx + 34.0, cy - 34.0, 6.5, 2.2, -0.60, violet.alpha(alpha_soft), rect);
+
+    // 5. Delicate outer sparkle dots
+    fill_circle(frame, cx - 94.0, cy + 6.0, 2.1, gold.alpha(alpha_soft));
+    fill_circle(frame, cx + 95.0, cy - 14.0, 2.0, emerald.alpha(alpha_soft));
+    fill_circle(frame, cx - 86.0, cy - 26.0, 1.8, theme.accent.alpha(alpha_soft));
+    fill_circle(frame, cx + 88.0, cy + 24.0, 1.8, violet.alpha(alpha_soft));
+    fill_circle(frame, cx, cy - 42.0, 1.9, coral.alpha(alpha_soft));
+
+    // 6. Soft floating elevation shadow under the 62x62 brand squircle
+    let size = 62.0;
+    let bx = cx - size * 0.5;
+    let by = cy - size * 0.5;
+    let shadow_color = Color::hex(0x000000);
+    let (s1, s2) = if is_dark { (0.28, 0.14) } else { (0.08, 0.04) };
+    frame.rounded(
+        Rect::new(bx - 1.0, by + 5.0, size + 2.0, size),
+        17.0,
+        shadow_color.alpha(s2),
+    );
+    frame.rounded(
+        Rect::new(bx, by + 2.5, size, size),
+        16.0,
+        shadow_color.alpha(s1),
+    );
+
+    // 7. Crisp Vellir geometric brand squircle on top
+    paint_brand_mark(frame, Rect::new(bx, by, size, size), spec);
+}
+
+fn fill_circle(frame: &mut Frame<'_>, cx: f32, cy: f32, r: f32, color: Color) {
+    frame.rounded(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, color);
+}
+
+fn fill_sparkle(frame: &mut Frame<'_>, cx: f32, cy: f32, r: f32, color: Color, clip: Rect) {
+    let mut p = Path::new();
+    p.move_to(cx, cy - r)
+        .quad_to(cx, cy, cx + r, cy)
+        .quad_to(cx, cy, cx, cy + r)
+        .quad_to(cx, cy, cx - r, cy)
+        .quad_to(cx, cy, cx, cy - r)
+        .close();
+    frame.fill_path(&p, FillRule::NonZero, color, clip);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_confetti_ribbon(
+    frame: &mut Frame<'_>,
+    cx: f32,
+    cy: f32,
+    len: f32,
+    thickness: f32,
+    angle: f32,
+    color: Color,
+    clip: Rect,
+) {
+    let (sin, cos) = angle.sin_cos();
+    let hw = len * 0.5;
+    let hh = thickness * 0.5;
+    let pt = |dx: f32, dy: f32| (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+    let (x0, y0) = pt(-hw, -hh);
+    let (x1, y1) = pt(hw, -hh);
+    let (x2, y2) = pt(hw, hh);
+    let (x3, y3) = pt(-hw, hh);
+    let mut p = Path::new();
+    p.move_to(x0, y0)
+        .line_to(x1, y1)
+        .line_to(x2, y2)
+        .line_to(x3, y3)
+        .close();
+    frame.fill_path(&p, FillRule::NonZero, color, clip);
+}
+
 /// Paints the minimalist geometric Vellir brand mark + wordmark + subtitle directly onto CPU framebuffer.
 pub fn paint_welcome_hero(frame: &mut Frame<'_>, rect: Rect, spec: ThemeSpec, locale: Locale) {
     let theme = spec.ui;
@@ -259,37 +429,7 @@ pub fn paint_welcome_hero(frame: &mut Frame<'_>, rect: Rect, spec: ThemeSpec, lo
     let bx = cx - badge_size * 0.5;
     let by = rect.y + 4.0;
     let badge_rect = Rect::new(bx, by, badge_size, badge_size);
-
-    // Subtle elevated squircle backdrop with accent ring tint
-    frame.rounded(badge_rect, 15.0, spec.elevated);
-    frame.stroke_rounded(
-        badge_rect,
-        15.0,
-        StrokeStyle::new(1.0),
-        theme.border_strong.alpha(0.75),
-        rect,
-    );
-
-    // 沿用应用图标的 V 字比例和光标位置，颜色随主题变化。
-    let mut left_wing = Path::new();
-    left_wing
-        .move_to(bx + 13.0, by + 14.0)
-        .line_to(bx + 21.0, by + 14.0)
-        .line_to(bx + 30.0, by + 38.5)
-        .line_to(bx + 27.0, by + 44.0)
-        .line_to(bx + 26.0, by + 44.0)
-        .close();
-    frame.fill_path(&left_wing, FillRule::NonZero, spec.heading, rect);
-
-    let mut right_wing = Path::new();
-    right_wing
-        .move_to(bx + 45.0, by + 14.0)
-        .line_to(bx + 37.0, by + 14.0)
-        .line_to(bx + 26.5, by + 44.0)
-        .line_to(bx + 32.0, by + 44.0)
-        .close();
-    frame.fill_path(&right_wing, FillRule::NonZero, theme.accent, rect);
-    frame.rounded(Rect::new(bx + 40.0, by + 35.0, 2.0, 8.5), 1.0, theme.accent);
+    paint_brand_mark(frame, badge_rect, spec);
 
     // Wordmark
     let title_font = Font::ui(27.0).bold();

@@ -241,6 +241,23 @@ pub struct Strings {
     pub notice_typewriter_off: &'static str,
     pub focus_badge: &'static str,
     pub typewriter_badge: &'static str,
+
+    // Updates
+    pub menu_check_updates: &'static str,
+    pub menu_auto_check_updates: &'static str,
+    pub update_interval_off: &'static str,
+    pub update_interval_daily: &'static str,
+    pub update_interval_weekly: &'static str,
+    pub notice_checking_updates: &'static str,
+    pub notice_update_check_failed: &'static str,
+    pub notice_auto_check_off: &'static str,
+    pub notice_auto_check_daily: &'static str,
+    pub notice_auto_check_weekly: &'static str,
+    pub dlg_update_subtitle: &'static str,
+    pub btn_download_website: &'static str,
+    pub btn_download_github: &'static str,
+    pub btn_skip_version: &'static str,
+    pub btn_later: &'static str,
 }
 
 // 编译时拼接平台快捷键提示，工具栏重绘时直接复用静态文字。
@@ -444,6 +461,22 @@ static ZH_CN: Strings = Strings {
     notice_typewriter_off: "已关闭打字机模式",
     focus_badge: "专注",
     typewriter_badge: "打字机",
+
+    menu_check_updates: "检查更新…",
+    menu_auto_check_updates: "自动检查更新",
+    update_interval_off: "关闭",
+    update_interval_daily: "每 24 小时",
+    update_interval_weekly: "每 7 天",
+    notice_checking_updates: "正在检查更新…",
+    notice_update_check_failed: "检查更新失败，请检查网络连接",
+    notice_auto_check_off: "已关闭自动检查更新",
+    notice_auto_check_daily: "已开启自动检查更新（每 24 小时）",
+    notice_auto_check_weekly: "已开启自动检查更新（每 7 天）",
+    dlg_update_subtitle: "更新不会影响本地文稿与偏好设置",
+    btn_download_website: "官网下载",
+    btn_download_github: "GitHub 下载",
+    btn_skip_version: "忽略此版本",
+    btn_later: "稍后提醒",
 };
 
 static EN: Strings = Strings {
@@ -636,6 +669,22 @@ static EN: Strings = Strings {
     notice_typewriter_off: "Typewriter mode disabled",
     focus_badge: "Focus",
     typewriter_badge: "Typewriter",
+
+    menu_check_updates: "Check for Updates…",
+    menu_auto_check_updates: "Automatic Update Checks",
+    update_interval_off: "Off",
+    update_interval_daily: "Every 24 Hours",
+    update_interval_weekly: "Every 7 Days",
+    notice_checking_updates: "Checking for updates…",
+    notice_update_check_failed: "Update check failed. Please check your connection.",
+    notice_auto_check_off: "Automatic update checks turned off",
+    notice_auto_check_daily: "Automatic update checks set to every 24 hours",
+    notice_auto_check_weekly: "Automatic update checks set to every 7 days",
+    dlg_update_subtitle: "Your local notes and settings remain untouched",
+    btn_download_website: "Website",
+    btn_download_github: "GitHub",
+    btn_skip_version: "Skip This Version",
+    btn_later: "Later",
 };
 
 pub fn format_ln_col(locale: Locale, line: usize, col: usize) -> String {

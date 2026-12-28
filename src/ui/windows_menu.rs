@@ -6,6 +6,7 @@ use super::shell::ToolbarProps;
 use crate::command::Command;
 use crate::i18n::Locale;
 use crate::session::AppView;
+use crate::update::UpdateCheckInterval;
 
 /// 按当前文稿状态显示可用操作，欢迎页也能直接打开文稿和切换语言。
 pub(super) fn show(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Command>) {
@@ -87,6 +88,19 @@ pub(super) fn show(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Comm
                 item(ui, out, if zh { "返回欢迎页" } else { "Welcome Screen" }, IconName::Home, None, Command::OpenWelcome);
             }
             item(ui, out, s.welcome_open_guide, IconName::Bookmark, None, Command::OpenGuide);
+            ui.menu_separator();
+            item(ui, out, s.menu_check_updates, IconName::Refresh, None, Command::CheckForUpdates);
+            ui.submenu(s.menu_auto_check_updates).icon(IconName::History).children(|ui| {
+                for (interval, label) in [
+                    (UpdateCheckInterval::Off, s.update_interval_off),
+                    (UpdateCheckInterval::Daily, s.update_interval_daily),
+                    (UpdateCheckInterval::Weekly, s.update_interval_weekly),
+                ] {
+                    if ui.menu_item(label).checked(props.update_check == interval).clicked() {
+                        out.push(Command::SetUpdateCheckInterval(interval));
+                    }
+                }
+            });
         });
         item(ui, out, if zh { "English" } else { "简体中文" }, IconName::Globe, None, Command::ToggleLocale);
     });

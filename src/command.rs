@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use crate::export::ExportFormat;
 use crate::theme::{AppearanceMode, ColumnWidth, LineSpacing, ThemeKey};
+use crate::update::UpdateCheckInterval;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -91,7 +92,9 @@ pub enum Command {
     OpenThemesFolder,
     RefreshCustomThemes,
 
-    // Locale & Workspace
+    // Locale, Workspace & Updates
     ToggleLocale,
     RefreshWorkspace,
+    CheckForUpdates,
+    SetUpdateCheckInterval(UpdateCheckInterval),
 }

@@ -11,6 +11,7 @@ pub mod welcome;
 mod windows_menu;
 
 pub const WELCOME_LOGO_TAG: u32 = 2;
+pub const UPDATE_LOGO_TAG: u32 = 3;
 pub const THEME_SWATCH_BASE_TAG: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,10 +18,11 @@ use crate::i18n::{Locale, format_tab_words};
 use crate::markdown::OutlineItem;
 use crate::session::TabItemView;
 use crate::theme::{
-    AppearanceMode, ColumnWidth, LineSpacing, ThemeEntry, ThemeKey, ThemeRegistry,
+    AppearanceMode, ColumnWidth, LineSpacing, ThemeEntry, ThemeKey, ThemeRegistry, ThemeSpec,
     TypographyConfig,
 };
-use crate::ui::THEME_SWATCH_BASE_TAG;
+use crate::ui::{THEME_SWATCH_BASE_TAG, UPDATE_LOGO_TAG};
+use crate::update::CURRENT_VERSION;
 use crate::workspace::{Workspace, format_display_dir, fuzzy_filter_files, fuzzy_score, fuzzy_score_lowered};
 
 pub struct AppearanceDialogProps<'a> {
@@ -207,12 +208,13 @@ pub fn render_appearance_panel_content(
     });
 }
 
-const MODAL_DIALOGS: [&str; 7] = [
+const MODAL_DIALOGS: [&str; 8] = [
     "appearance",
     "quick_open",
     "all_tabs",
     "export_dialog",
     "export_complete",
+    "update_available",
     "path_prompt",
     "delete_confirm",
 ];
@@ -1453,6 +1455,187 @@ pub fn show_delete_confirm_dialog(
         state.target = None;
     }
     None
+}
+
+#[derive(Debug, Default)]
+pub struct UpdateDialogState {
+    pub trigger: bool,
+    pub latest_version: Option<String>,
+}
+
+impl UpdateDialogState {
+    pub fn open(&mut self, latest: String) {
+        self.latest_version = Some(latest);
+        self.trigger = true;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateDialogDecision {
+    None,
+    DownloadWebsite,
+    DownloadGitHub,
+    Skip,
+    Later,
+}
+
+/// Minimalist centered update modal inspired by modern native macOS software updaters.
+pub fn show_update_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut UpdateDialogState,
+    locale: Locale,
+    spec: ThemeSpec,
+    theme_rev: u64,
+) -> UpdateDialogDecision {
+    if std::mem::take(&mut state.trigger) {
+        close_other_dialogs(ui, Some("update_available"));
+        ui.open_dialog("update_available");
+    }
+    let Some(latest) = state.latest_version.clone() else {
+        return UpdateDialogDecision::None;
+    };
+    let s = locale.strings();
+    let zh = locale == Locale::ZhCn;
+    let theme = spec.ui;
+    let mut decision = UpdateDialogDecision::None;
+
+    ui.dialog("update_available").children(|ui| {
+        ui.column()
+            .w_fill()
+            .pt(4)
+            .pb(2)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                // 1. Static vector celebratory brand hero (zero animation / 0% idle CPU)
+                ui.custom_area(UPDATE_LOGO_TAG, Sizing::FILL, Sizing::Fixed(98.0))
+                    .revision(theme_rev)
+                    .response();
+
+                // 2. Refined borderless version transition pill + calm headline & subtitle
+                ui.column().w_fill().gap(8).items_center().children(|ui| {
+                    ui.row()
+                        .px(11)
+                        .py(3)
+                        .rounded(99)
+                        .bg(theme.accent.alpha(if theme.is_dark() { 0.16 } else { 0.09 }))
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(format!("v{CURRENT_VERSION}"))
+                                .text_size(11.5)
+                                .text_color(theme.muted_foreground);
+                            ui.icon(IconName::ArrowRight)
+                                .size(11)
+                                .text_color(theme.accent.alpha(0.75));
+                            ui.text(format!("v{latest}"))
+                                .text_size(11.5)
+                                .font_semibold()
+                                .text_color(theme.accent);
+                        });
+
+                    ui.column().w_fill().gap(5).items_center().children(|ui| {
+                        let headline = if zh {
+                            format!("Vellir {latest} 已发布")
+                        } else {
+                            format!("Vellir {latest} is here")
+                        };
+                        ui.text(headline)
+                            .text_size(20)
+                            .font_bold()
+                            .text_color(spec.heading);
+
+                        ui.text(s.dlg_update_subtitle)
+                            .text_size(12.5)
+                            .text_color(theme.muted_foreground);
+                    });
+                });
+
+                // 3. Clean paired download buttons (soft secondary + crisp primary)
+                ui.row()
+                    .w(356)
+                    .pt(8)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        if zh {
+                            if ui
+                                .button(s.btn_download_github)
+                                .icon_end(IconName::ExternalLink)
+                                .w_fill()
+                                .clicked()
+                            {
+                                decision = UpdateDialogDecision::DownloadGitHub;
+                            }
+                            if ui
+                                .button(s.btn_download_website)
+                                .icon(IconName::Download)
+                                .primary()
+                                .w_fill()
+                                .clicked()
+                            {
+                                decision = UpdateDialogDecision::DownloadWebsite;
+                            }
+                        } else {
+                            if ui
+                                .button(s.btn_download_website)
+                                .icon_end(IconName::ExternalLink)
+                                .w_fill()
+                                .clicked()
+                            {
+                                decision = UpdateDialogDecision::DownloadWebsite;
+                            }
+                            if ui
+                                .button(s.btn_download_github)
+                                .icon(IconName::Download)
+                                .primary()
+                                .w_fill()
+                                .clicked()
+                            {
+                                decision = UpdateDialogDecision::DownloadGitHub;
+                            }
+                        }
+                    });
+
+                // 4. Whisper-quiet centered secondary actions
+                let mut quiet_theme = theme;
+                quiet_theme.foreground = theme.muted_foreground;
+                ui.with_theme(quiet_theme, |ui| {
+                    ui.row().pt(2).gap(6).items_center().children(|ui| {
+                        if ui.button(s.btn_skip_version).ghost().small().clicked() {
+                            decision = UpdateDialogDecision::Skip;
+                        }
+                        ui.text("·")
+                            .text_size(12)
+                            .text_color(theme.muted_foreground.alpha(0.55));
+                        if ui.button(s.btn_later).ghost().small().clicked() {
+                            decision = UpdateDialogDecision::Later;
+                        }
+                    });
+                });
+
+                if decision == UpdateDialogDecision::None
+                    && ui.input().preedit.is_empty()
+                    && ui.take_key(Key::Enter)
+                {
+                    decision = if zh {
+                        UpdateDialogDecision::DownloadWebsite
+                    } else {
+                        UpdateDialogDecision::DownloadGitHub
+                    };
+                }
+            });
+    });
+
+    if decision != UpdateDialogDecision::None || ui.dialog_dismissed("update_available") {
+        ui.close_dialog("update_available");
+        if decision == UpdateDialogDecision::None {
+            decision = UpdateDialogDecision::Later;
+        }
+    } else if !ui.is_dialog_open("update_available") {
+        state.latest_version = None;
+    }
+    decision
 }
 
 pub struct QuickOpenProps<'a, O> {
