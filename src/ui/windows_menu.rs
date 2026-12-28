@@ -23,9 +23,9 @@ pub(super) fn show(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Comm
             ui.menu_separator();
             item(ui, out, s.btn_save, IconName::Save, Some(Shortcut::command('s')), Command::Save);
             item(ui, out, s.btn_save_as, IconName::File, Some(Shortcut::command('s').shift()), Command::SaveAs);
-            ui.submenu(if zh { "导出与打印" } else { "Export and Print" }).icon(IconName::Download).children(|ui| {
-                item(ui, out, s.dlg_export_html, IconName::FileCode, Some(Shortcut::command('e').shift()), Command::ExportHtml);
-                item(ui, out, if zh { "打印或另存为 PDF…" } else { "Print or Save as PDF…" }, IconName::Printer, Some(Shortcut::command('p').shift()), Command::PrintPdf);
+            ui.submenu(if zh { "导出" } else { "Export" }).icon(IconName::Download).children(|ui| {
+                item(ui, out, if zh { "导出 PDF…" } else { "Export PDF…" }, IconName::FileText, Some(Shortcut::command('p').shift()), Command::OpenExportDialog(crate::export::ExportFormat::Pdf));
+                item(ui, out, if zh { "导出独立 HTML…" } else { "Export Standalone HTML…" }, IconName::FileCode, Some(Shortcut::command('e').shift()), Command::OpenExportDialog(crate::export::ExportFormat::Html));
             });
         }
         if props.can_show_sidebar {

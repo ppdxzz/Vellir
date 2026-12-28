@@ -146,7 +146,9 @@ pub struct Strings {
     pub dlg_open_file: &'static str,
     pub dlg_open_folder: &'static str,
     pub dlg_save_file: &'static str,
+    pub dlg_export_pdf: &'static str,
     pub dlg_export_html: &'static str,
+    pub export_tip: &'static str,
 
     // Unsaved & External Conflict dialogs
     pub unsaved_title: &'static str,
@@ -170,8 +172,8 @@ pub struct Strings {
     pub notice_reloaded: &'static str,
     pub notice_changed_on_disk: &'static str,
     pub notice_refreshing_folder: &'static str,
+    pub notice_exported_pdf: &'static str,
     pub notice_exported_html: &'static str,
-    pub notice_print_preview: &'static str,
     pub notice_exporting: &'static str,
     pub notice_copied_code: &'static str,
     pub notice_copied_table: &'static str,
@@ -180,7 +182,6 @@ pub struct Strings {
     pub err_save_failed: &'static str,
     pub err_reload_failed: &'static str,
     pub err_export_failed: &'static str,
-    pub err_print_failed: &'static str,
     pub err_note_not_found: &'static str,
     pub notice_pasted_image: &'static str,
 
@@ -352,7 +353,9 @@ static ZH_CN: Strings = Strings {
     dlg_open_file: "打开 Markdown 文件",
     dlg_open_folder: "打开本地目录",
     dlg_save_file: "保存 Markdown 文件",
+    dlg_export_pdf: "导出 PDF 文档",
     dlg_export_html: "导出独立 HTML",
+    export_tip: shortcut_tip!("导出 PDF / HTML", "Shift+P"),
 
     unsaved_title: "未保存的更改",
     unsaved_prompt_prefix: "是否在继续前保存对「",
@@ -374,8 +377,8 @@ static ZH_CN: Strings = Strings {
     notice_reloaded: "已从磁盘重新加载",
     notice_changed_on_disk: "磁盘文件已被外部修改",
     notice_refreshing_folder: "正在刷新目录…",
+    notice_exported_pdf: "已导出 PDF",
     notice_exported_html: "已导出 HTML",
-    notice_print_preview: "已打开打印预览（可存为 PDF）",
     notice_exporting: "正在导出，请稍候…",
     notice_copied_code: "已复制代码块",
     notice_copied_table: "已复制表格数据 (TSV)",
@@ -384,7 +387,6 @@ static ZH_CN: Strings = Strings {
     err_save_failed: "保存失败：",
     err_reload_failed: "重载失败：",
     err_export_failed: "导出失败：",
-    err_print_failed: "打印预览失败：",
     err_note_not_found: "未找到笔记：",
     notice_pasted_image: "已粘贴图片：",
 
@@ -543,7 +545,9 @@ static EN: Strings = Strings {
     dlg_open_file: "Open Markdown File",
     dlg_open_folder: "Open Folder",
     dlg_save_file: "Save Markdown File",
+    dlg_export_pdf: "Export PDF Document",
     dlg_export_html: "Export Standalone HTML",
+    export_tip: shortcut_tip!("Export PDF / HTML", "Shift+P"),
 
     unsaved_title: "Unsaved Changes",
     unsaved_prompt_prefix: "Save changes to \"",
@@ -565,8 +569,8 @@ static EN: Strings = Strings {
     notice_reloaded: "Reloaded from disk",
     notice_changed_on_disk: "Changed on disk",
     notice_refreshing_folder: "Refreshing folder…",
+    notice_exported_pdf: "Exported PDF",
     notice_exported_html: "Exported HTML",
-    notice_print_preview: "Opened print preview (Save as PDF)",
     notice_exporting: "Export in progress…",
     notice_copied_code: "Copied code block",
     notice_copied_table: "Copied table data (TSV)",
@@ -575,7 +579,6 @@ static EN: Strings = Strings {
     err_save_failed: "Save failed: ",
     err_reload_failed: "Reload failed: ",
     err_export_failed: "Export failed: ",
-    err_print_failed: "Print preview failed: ",
     err_note_not_found: "Note not found: ",
     notice_pasted_image: "Pasted image: ",
 

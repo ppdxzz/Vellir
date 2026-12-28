@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use crate::export::ExportFormat;
 use crate::theme::{AppearanceMode, ColumnWidth, LineSpacing, ThemeKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +28,7 @@ pub enum Command {
     Save,
     SaveAs,
     ReloadFromDisk,
-    ExportHtml,
-    PrintPdf,
+    OpenExportDialog(ExportFormat),
     RemoveRecentFile(PathBuf),
     ClearRecentFiles,
 

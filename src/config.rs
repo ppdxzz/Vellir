@@ -5,6 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::export::{
+    ExportDialogSettings, ExportThemeChoice, PageMargins, PaperSize, PostExportAction,
+};
 use crate::i18n::Locale;
 use crate::theme::{
     AppearanceMode, BuiltinTheme, ColumnWidth, LineSpacing, ThemeKey, TypographyConfig,
@@ -29,6 +32,7 @@ pub struct AppConfig {
     pub font_scale: f32,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
+    pub export: ExportDialogSettings,
     pub recent_files: Vec<RecentFile>,
 }
 
@@ -43,6 +47,7 @@ impl Default for AppConfig {
             font_scale: 1.0,
             sidebar_visible: true,
             sidebar_width: 242.0,
+            export: ExportDialogSettings::default(),
             recent_files: Vec::new(),
         }
     }
@@ -167,6 +172,14 @@ impl AppConfig {
             "sidebar_width = {:.0}\n",
             self.sidebar_width.clamp(180.0, 400.0)
         ));
+        out.push_str(&format!("export_theme = {}\n", self.export.theme_choice.to_config_str()));
+        out.push_str(&format!("export_paper = {}\n", self.export.paper.to_config_str()));
+        out.push_str(&format!("export_margins = {}\n", self.export.margins.to_config_str()));
+        out.push_str(&format!("export_toc = {}\n", self.export.include_toc));
+        out.push_str(&format!("export_frontmatter = {}\n", self.export.include_frontmatter));
+        out.push_str(&format!("export_header_footer = {}\n", self.export.include_header_footer));
+        out.push_str(&format!("export_bookmarks = {}\n", self.export.include_bookmarks));
+        out.push_str(&format!("export_post_action = {}\n", self.export.post_action.to_config_str()));
         for item in &self.recent_files {
             if let Some(path_str) = item.path.to_str()
                 && !path_str.contains('\n')
@@ -231,6 +244,32 @@ impl AppConfig {
                     if let Ok(w) = val.parse::<f32>() {
                         cfg.sidebar_width = w.clamp(180.0, 400.0);
                     }
+                }
+                "export_theme" => cfg.export.theme_choice = ExportThemeChoice::from_config_str(val),
+                "export_paper" => cfg.export.paper = PaperSize::from_config_str(val),
+                "export_margins" => cfg.export.margins = PageMargins::from_config_str(val),
+                "export_toc" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.export.include_toc = b;
+                    }
+                }
+                "export_frontmatter" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.export.include_frontmatter = b;
+                    }
+                }
+                "export_header_footer" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.export.include_header_footer = b;
+                    }
+                }
+                "export_bookmarks" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.export.include_bookmarks = b;
+                    }
+                }
+                "export_post_action" => {
+                    cfg.export.post_action = PostExportAction::from_config_str(val);
                 }
                 "recent_file" => {
                     if cfg.recent_files.len() < MAX_RECENT_FILES
@@ -317,6 +356,17 @@ mod tests {
                 typewriter_mode: false,
             },
             font_scale: 1.2,
+            export: ExportDialogSettings {
+                theme_choice: ExportThemeChoice::FollowCurrent,
+                paper: PaperSize::Letter,
+                margins: PageMargins::Wide,
+                include_toc: true,
+                include_frontmatter: true,
+                include_header_footer: false,
+                include_bookmarks: true,
+                post_action: PostExportAction::OpenFile,
+                ..ExportDialogSettings::default()
+            },
             ..AppConfig::default()
         };
         let first = std::env::temp_dir().join("alpha.md");
@@ -335,6 +385,13 @@ mod tests {
         assert_eq!(parsed.typography.column_width, ColumnWidth::Wide);
         assert_eq!(parsed.typography.line_spacing, LineSpacing::Relaxed);
         assert!(parsed.typography.focus_mode);
+        assert_eq!(parsed.export.theme_choice, ExportThemeChoice::FollowCurrent);
+        assert_eq!(parsed.export.paper, PaperSize::Letter);
+        assert_eq!(parsed.export.margins, PageMargins::Wide);
+        assert!(parsed.export.include_toc);
+        assert!(parsed.export.include_frontmatter);
+        assert!(!parsed.export.include_header_footer);
+        assert_eq!(parsed.export.post_action, PostExportAction::OpenFile);
         assert_eq!(parsed.recent_files.len(), 2);
         assert_eq!(parsed.recent_files[0].path, first);
     }

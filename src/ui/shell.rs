@@ -148,6 +148,17 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
                 if mode_btn.tooltip(s.toggle_mode_tip).clicked() {
                     out.push(Command::ToggleMode);
                 }
+
+                if ui
+                    .button("")
+                    .icon(IconName::Download)
+                    .ghost()
+                    .small()
+                    .tooltip(s.export_tip)
+                    .clicked()
+                {
+                    out.push(Command::OpenExportDialog(crate::export::ExportFormat::Pdf));
+                }
             }
 
             palette_resp = Some(

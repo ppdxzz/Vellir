@@ -334,17 +334,17 @@ mod imp {
             ));
             file_menu.addItem(&NSMenuItem::separatorItem(mtm));
             file_menu.addItem(&make_cmd(
-                if zh { "导出独立 HTML…" } else { "Export Standalone HTML…" },
-                "e",
+                if zh { "导出 PDF…" } else { "Export PDF…" },
+                "p",
                 cmd_shift,
-                Command::ExportHtml,
+                Command::OpenExportDialog(crate::export::ExportFormat::Pdf),
                 true,
             ));
             file_menu.addItem(&make_cmd(
-                if zh { "打印 / 存储为 PDF…" } else { "Print / Save as PDF…" },
-                "p",
+                if zh { "导出独立 HTML…" } else { "Export Standalone HTML…" },
+                "e",
                 cmd_shift,
-                Command::PrintPdf,
+                Command::OpenExportDialog(crate::export::ExportFormat::Html),
                 true,
             ));
             file_menu.addItem(&NSMenuItem::separatorItem(mtm));

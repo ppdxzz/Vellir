@@ -6,26 +6,21 @@ use std::path::Path;
 pub enum Target<'a> {
     Url(&'a str),
     Attachment(&'a Path),
+    ExportedFile(&'a Path),
     Folder(&'a Path),
     Reveal(&'a Path),
-    PrintPreview(&'a Path),
 }
 
-/// 沿用 macOS 系统打开方式，仅打印任务在导出线程等待启动结果。
+/// 沿用 macOS 系统打开方式。
 #[cfg(not(windows))]
 pub fn open(target: Target<'_>) -> io::Result<()> {
     let mut command = std::process::Command::new("/usr/bin/open");
     match target {
         Target::Url(url) => command.arg(url),
-        Target::Attachment(path) | Target::Folder(path) => command.arg(path),
-        Target::Reveal(path) => command.arg("-R").arg(path),
-        Target::PrintPreview(path) => {
-            let status = command.arg(path).status()?;
-            if !status.success() {
-                return Err(io::Error::other(format!("打开打印预览失败（{status}）")));
-            }
-            return Ok(());
+        Target::Attachment(path) | Target::ExportedFile(path) | Target::Folder(path) => {
+            command.arg(path)
         }
+        Target::Reveal(path) => command.arg("-R").arg(path),
     };
     command.spawn().map(|_| ())
 }
@@ -43,7 +38,8 @@ pub fn open(target: Target<'_>) -> io::Result<()> {
     let (value, reveal) = match target {
         Target::Url(url) => (OsStr::new(url), false),
         Target::Attachment(path) => (path.as_os_str(), !can_open_attachment(path)),
-        Target::Folder(path) | Target::PrintPreview(path) => (path.as_os_str(), false),
+        Target::ExportedFile(path) => (path.as_os_str(), false),
+        Target::Folder(path) => (path.as_os_str(), false),
         Target::Reveal(path) => (path.as_os_str(), true),
     };
     let mut wide: Vec<u16> = value.encode_wide().collect();

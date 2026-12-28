@@ -13,18 +13,22 @@ use crate::command::Command;
 use crate::config::AppConfig;
 use crate::desktop::{self, Target};
 use crate::editor::{EDITOR_AREA_TAG, EditorView, LinkTarget};
-use crate::export::{ExportJob, PrintPreview};
+use crate::export::{
+    ExportFormat, ExportJob, ExportOptions, ExportThemeChoice, PostExportAction,
+};
 use crate::i18n::{format_replaced_count, format_zoom_notice};
 use crate::images::percent_decode;
 #[cfg(target_os = "macos")]
 use crate::macos_menu::{NativeMenu, NativeMenuState};
 use crate::session::{AppView, DocumentSession, TabItemView, TabManager, TabSession};
-use crate::theme::{AppearanceMode, ThemeRegistry, ThemeSpec};
+use crate::theme::{AppearanceMode, BuiltinTheme, ThemeRegistry, ThemeSpec};
 use crate::ui::find_bar::{FindState, show_find_bar};
 use crate::ui::overlays::{
-    AllTabsState, AppearanceDialogProps, ConflictDecision, DeleteConfirmState, PathPromptKind,
-    PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision, paint_theme_swatch, show_all_tabs_dialog,
-    show_appearance_dialog, show_conflict_dialog, show_delete_confirm_dialog,
+    AllTabsState, AppearanceDialogProps, ConflictDecision, DeleteConfirmState,
+    ExportCompleteDecision, ExportCompleteState, ExportDialogDecision, ExportDialogState,
+    PathPromptKind, PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision,
+    paint_theme_swatch, show_all_tabs_dialog, show_appearance_dialog, show_conflict_dialog,
+    show_delete_confirm_dialog, show_export_complete_dialog, show_export_dialog,
     show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog,
 };
 use crate::ui::shell::{
@@ -67,7 +71,7 @@ Vellir 是一款基于 **纯 Rust + CPUI** 构建的现代极简本地 Markdown 
    - `Cmd + [` / `Cmd + ]`：在跳转位置间后退 / 前进
    - 从「格式 → 快速插入」添加表格、公式或提示块
    - `Cmd + Shift + F` / `Cmd + Shift + T`：专注模式 / 打字机模式
-   - `Cmd + Shift + E` / `Cmd + Shift + P`：导出独立 HTML / 打印并保存 PDF
+   - `Cmd + Shift + P` / `Cmd + Shift + E`：自研出版级 PDF / 独立 HTML 导出
    - `Cmd + /` / `Cmd + \`：切换源码模式 / 开关侧边栏
 
 ---
@@ -123,6 +127,7 @@ struct ExportSnapshot {
     text: ropey::Rope,
     file: Option<PathBuf>,
     workspace: Option<PathBuf>,
+    options: ExportOptions,
 }
 
 /// 跳转位置只引用标签和文内坐标，改名后仍可定位，不保存路径或正文。
@@ -170,11 +175,12 @@ pub struct VellirApp {
     // In-file Find & Replace (`Cmd+F` / `Cmd+Option+F`)
     find: FindState,
 
-    // Quick Open fuzzy switcher (`Cmd+P`)
+    // Quick Open fuzzy switcher (`Cmd+P`) & Export modals
     quick_open: QuickOpenState,
+    export_dialog: ExportDialogState,
+    export_complete: ExportCompleteState,
     pending_export: Option<ExportSnapshot>,
     export_job: Option<ExportJob>,
-    print_preview: Option<PrintPreview>,
     back: VecDeque<JumpLocation>,
     forward: VecDeque<JumpLocation>,
     find_origin: Option<JumpLocation>,
@@ -198,6 +204,7 @@ impl VellirApp {
         editor.set_font_scale(config.font_scale);
         let last_edit_version = editor.buffer.version();
 
+        let initial_export = config.export.clone();
         let mut app = Self {
             config,
             themes,
@@ -226,9 +233,13 @@ impl VellirApp {
             delete_confirm: DeleteConfirmState::default(),
             find: FindState::default(),
             quick_open: QuickOpenState::default(),
+            export_dialog: ExportDialogState {
+                trigger: false,
+                settings: initial_export,
+            },
+            export_complete: ExportCompleteState::default(),
             pending_export: None,
             export_job: None,
-            print_preview: None,
             back: VecDeque::new(),
             forward: VecDeque::new(),
             find_origin: None,
@@ -966,24 +977,14 @@ impl VellirApp {
                     }
                 }
             }
-            Command::ExportHtml | Command::PrintPdf => {
+            Command::OpenExportDialog(format) => {
                 if self.view == AppView::Editor {
                     if self.export_job.is_some() || self.pending_export.is_some() {
                         self.set_notice(self.config.locale.strings().notice_exporting, NoticeKind::Info);
                         return;
                     }
-                    let snapshot = ExportSnapshot {
-                        title: self.active_doc_label(),
-                        text: self.editor.buffer.text_snapshot(),
-                        file: self.active_file_path().cloned(),
-                        workspace: self.workspace.root.clone(),
-                    };
-                    if matches!(cmd, Command::ExportHtml) {
-                        self.pending_export = Some(snapshot);
-                        self.trigger_export_html(ui);
-                    } else {
-                        self.start_export(snapshot, None, ui.waker());
-                    }
+                    self.export_dialog.settings.format = format;
+                    self.export_dialog.trigger = true;
                 }
             }
             Command::RemoveRecentFile(path) => {
@@ -1388,12 +1389,12 @@ impl VellirApp {
                 out.push(Command::ZoomReset);
             }
             if ui.shortcut_pressed(Shortcut::command('p').shift()) {
-                out.push(Command::PrintPdf);
+                out.push(Command::OpenExportDialog(ExportFormat::Pdf));
             } else if ui.shortcut_pressed(Shortcut::command('p')) {
                 out.push(Command::OpenQuickOpen);
             }
             if ui.shortcut_pressed(Shortcut::command('e').shift()) {
-                out.push(Command::ExportHtml);
+                out.push(Command::OpenExportDialog(ExportFormat::Html));
             }
             if ui.shortcut_pressed(Shortcut::command('g').shift()) {
                 out.push(Command::OpenWorkspaceSearch);
@@ -1668,27 +1669,54 @@ impl VellirApp {
             .or(self.workspace.root.as_deref())
     }
 
-    fn trigger_export_html(&self, ui: &mut Ui<'_>) {
+    fn resolve_export_options(&self, active_is_dark: bool) -> ExportOptions {
+        let cfg = &self.export_dialog.settings;
+        let (theme_spec, theme_is_dark) = match cfg.theme_choice {
+            ExportThemeChoice::PaperLight => (BuiltinTheme::Paper.spec(), false),
+            ExportThemeChoice::FollowCurrent => (self.active_spec, active_is_dark),
+        };
+        ExportOptions {
+            format: cfg.format,
+            theme_spec,
+            theme_is_dark,
+            paper: cfg.paper,
+            margins: cfg.margins,
+            include_toc: cfg.include_toc,
+            include_frontmatter: cfg.include_frontmatter,
+            include_header_footer: cfg.include_header_footer,
+            include_bookmarks: cfg.include_bookmarks,
+            post_action: cfg.post_action,
+            line_spacing_mult: self.config.typography.line_spacing.multiplier(),
+            locale: self.config.locale,
+        }
+    }
+
+    fn trigger_export_dialog(&self, ui: &mut Ui<'_>, format: ExportFormat) {
         let stem = self
             .active_file_path()
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled");
+        let s = self.config.locale.strings();
+        let (title, ext, filter_label, exts): (&str, &str, &str, &[&str]) = match format {
+            ExportFormat::Pdf => (s.dlg_export_pdf, "pdf", "PDF", &["pdf"]),
+            ExportFormat::Html => (s.dlg_export_html, "html", "HTML", &["html", "htm"]),
+        };
         let mut dialog = FileDialog::save_file()
-            .title(self.config.locale.strings().dlg_export_html)
-            .file_name(format!("{stem}.html"))
-            .filter("HTML", &["html", "htm"]);
+            .title(title)
+            .file_name(format!("{stem}.{ext}"))
+            .filter(filter_label, exts);
         if let Some(dir) = self.export_base_dir() {
             dialog = dialog.directory(dir);
         }
-        ui.show_file_dialog("export_html", dialog);
+        ui.show_file_dialog("export_file", dialog);
     }
 
     fn handle_file_dialogs_and_drops(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
         let open = ui.file_dialog_outcome("open_file");
         let folder = ui.file_dialog_outcome("open_folder");
         let save = ui.file_dialog_outcome("save_file");
-        let export = ui.file_dialog_outcome("export_html");
+        let export = ui.file_dialog_outcome("export_file");
         if [open, folder, save, export].contains(&Some(FileDialogOutcome::Unavailable)) {
             let message = if self.config.locale == crate::i18n::Locale::ZhCn { "无法打开系统文件对话框" } else { "The system file dialog is unavailable" };
             self.set_notice(message.to_owned(), NoticeKind::Error);
@@ -1727,11 +1755,20 @@ impl VellirApp {
                 }
             }
         }
-        if let Some(chosen) = export_path
-            && let Some(snapshot) = self.pending_export.take()
-            && let Some(path) = chosen
-        {
-            self.start_export(snapshot, Some(path), ui.waker());
+        if let Some(chosen) = export_path {
+            if let Some(snapshot) = self.pending_export.take() {
+                if let Some(mut path) = chosen {
+                    #[cfg(windows)]
+                    if !self.allow_local_path(&path) {
+                        return;
+                    }
+                    let ext = snapshot.options.format.extension();
+                    if path.extension().is_none() {
+                        path.set_extension(ext);
+                    }
+                    self.start_export(snapshot, path, ui.waker());
+                }
+            }
         }
 
         for dropped in ui.dropped_files().iter().cloned() {
@@ -1747,20 +1784,27 @@ impl VellirApp {
         }
     }
 
-    /// 在打开保存对话框时固定文本和路径，切换标签后也导出原文稿。
-    fn start_export(&mut self, snapshot: ExportSnapshot, path: Option<PathBuf>, waker: cpui::Waker) {
+    /// 在打开保存对话框时固定文本、路径与导出参数，切换标签后也导出原文稿。
+    fn start_export(&mut self, snapshot: ExportSnapshot, path: PathBuf, waker: cpui::Waker) {
         let s = self.config.locale.strings();
-        let failed = if path.is_some() { s.err_export_failed } else { s.err_print_failed };
-        match ExportJob::start(snapshot.title, snapshot.text, snapshot.file, snapshot.workspace, path, waker) {
+        match ExportJob::start(
+            snapshot.title,
+            snapshot.text,
+            snapshot.file,
+            snapshot.workspace,
+            path,
+            snapshot.options,
+            waker,
+        ) {
             Ok(job) => {
                 self.export_job = Some(job);
                 self.set_notice(s.notice_exporting, NoticeKind::Info);
             }
-            Err(err) => self.set_notice(format!("{failed}{err}"), NoticeKind::Error),
+            Err(err) => self.set_notice(format!("{}{err}", s.err_export_failed), NoticeKind::Error),
         }
     }
 
-    /// 仅在写盘成功后显示通知或打开预览，替换时释放旧的临时文件。
+    /// 导出写盘完成后通知结果。
     fn poll_export(&mut self) {
         let Some(job) = &mut self.export_job else {
             return;
@@ -1769,15 +1813,26 @@ impl VellirApp {
             return;
         };
         let s = self.config.locale.strings();
-        let failed = if job.is_print() { s.err_print_failed } else { s.err_export_failed };
         self.export_job = None;
         match result {
-            Ok(None) => self.set_notice(s.notice_exported_html, NoticeKind::Success),
-            Ok(Some(preview)) => {
-                self.print_preview = Some(preview);
-                self.set_notice(s.notice_print_preview, NoticeKind::Success);
+            Ok(res) => {
+                let prefix = match res.format {
+                    ExportFormat::Pdf => s.notice_exported_pdf,
+                    ExportFormat::Html => s.notice_exported_html,
+                };
+                let notice = match res.path.file_name().and_then(|n| n.to_str()) {
+                    Some(name) if self.config.locale == crate::i18n::Locale::ZhCn => {
+                        format!("{prefix}：{name}")
+                    }
+                    Some(name) => format!("{prefix}: {name}"),
+                    None => prefix.to_owned(),
+                };
+                self.set_notice(notice, NoticeKind::Success);
+                if res.post_action == PostExportAction::Ask {
+                    self.export_complete.open(res.format, res.path);
+                }
             }
-            Err(err) => self.set_notice(format!("{failed}{err}"), NoticeKind::Error),
+            Err(err) => self.set_notice(format!("{}{err}", s.err_export_failed), NoticeKind::Error),
         }
     }
 
@@ -1910,7 +1965,9 @@ impl App for VellirApp {
         let confirming = self.open_unsaved_dialog || self.open_conflict_dialog || ui.is_dialog_open("unsaved_changes") || ui.is_dialog_open("external_conflict");
         if !confirming {
             self.handle_file_dialogs_and_drops(ui, &mut commands);
-            self.collect_global_shortcuts(ui, &mut commands);
+            if !ui.is_dialog_open("export_dialog") && !ui.is_dialog_open("export_complete") {
+                self.collect_global_shortcuts(ui, &mut commands);
+            }
         }
 
         let doc_label = self.active_doc_label();
@@ -1963,14 +2020,33 @@ impl App for VellirApp {
 
         let mut unsaved_decision = UnsavedDecision::None;
         let mut conflict_decision = ConflictDecision::None;
+        let mut export_decision = ExportDialogDecision::None;
+        let mut export_complete_decision = ExportCompleteDecision::None;
         let mut path_prompt_submit = None;
         let mut delete_confirmed = None;
+        let active_is_dark = active_spec.ui.is_dark();
+        let active_theme_key = if active_is_dark {
+            &self.config.dark_theme
+        } else {
+            &self.config.light_theme
+        };
+        let active_theme_label = self
+            .themes
+            .find(active_theme_key)
+            .map(|e| e.display_name(locale).to_owned())
+            .unwrap_or_else(|| {
+                if active_is_dark {
+                    BuiltinTheme::Graphite.label(locale).to_owned()
+                } else {
+                    BuiltinTheme::Paper.label(locale).to_owned()
+                }
+            });
 
         let appearance_props = AppearanceDialogProps {
             locale,
             registry: &self.themes,
             appearance: self.config.appearance,
-            active_is_dark: active_spec.ui.is_dark(),
+            active_is_dark,
             light_theme: &self.config.light_theme,
             dark_theme: &self.config.dark_theme,
             typography: self.config.typography,
@@ -2090,6 +2166,16 @@ impl App for VellirApp {
                 &mut commands,
             );
 
+            export_decision = show_export_dialog(
+                ui,
+                &mut self.export_dialog,
+                locale,
+                &active_theme_label,
+                active_is_dark,
+            );
+            export_complete_decision =
+                show_export_complete_dialog(ui, &mut self.export_complete, locale);
+
             show_quick_open_dialog(
                 ui,
                 &mut self.quick_open,
@@ -2114,6 +2200,52 @@ impl App for VellirApp {
             conflict_decision =
                 show_conflict_dialog(ui, &mut self.open_conflict_dialog, &doc_label, locale);
         });
+
+        // Process Export Dialog Confirmation
+        if export_decision == ExportDialogDecision::Confirm && self.view == AppView::Editor {
+            if self.config.export != self.export_dialog.settings {
+                self.config.export = self.export_dialog.settings.clone();
+                self.config.save();
+            }
+            let options = self.resolve_export_options(active_is_dark);
+            let format = options.format;
+            self.pending_export = Some(ExportSnapshot {
+                title: self.active_doc_label(),
+                text: self.editor.buffer.text_snapshot(),
+                file: self.active_file_path().cloned(),
+                workspace: self.workspace.root.clone(),
+                options,
+            });
+            self.trigger_export_dialog(ui, format);
+        }
+
+        // Process Post-Export Completion Modal Actions
+        match export_complete_decision {
+            ExportCompleteDecision::OpenFile => {
+                if let Some(path) = self.export_complete.path.take() {
+                    if let Err(err) = desktop::open(Target::ExportedFile(&path)) {
+                        self.set_notice(
+                            format!("{}{err}", self.config.locale.strings().err_open_failed),
+                            NoticeKind::Error,
+                        );
+                    }
+                }
+            }
+            ExportCompleteDecision::Reveal => {
+                if let Some(path) = self.export_complete.path.take() {
+                    if let Err(err) = desktop::open(Target::Reveal(&path)) {
+                        self.set_notice(
+                            format!("{}{err}", self.config.locale.strings().err_open_failed),
+                            NoticeKind::Error,
+                        );
+                    }
+                }
+            }
+            ExportCompleteDecision::Close => {
+                self.export_complete.path = None;
+            }
+            ExportCompleteDecision::None => {}
+        }
 
         // Process Path Prompt (New Note / New Folder / Rename)
         if let Some(sub) = path_prompt_submit {
