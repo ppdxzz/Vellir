@@ -18,8 +18,11 @@ use crate::i18n::Locale;
 use crate::images::resolve_image_path;
 use crate::markdown::{CalloutKind, TableAlign};
 use crate::math::{MathNode, format_latex_inline, parse_display_math};
-use crate::mermaid::{FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage};
+use crate::mermaid::{
+    FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage, compute_flow_layers,
+};
 use crate::syntax::{TokenKind, highlight_line};
+use crate::theme::callout_accent_color;
 
 pub fn render_html(
     doc: &ExportDoc,
@@ -92,11 +95,11 @@ fn color_hex(c: Color) -> String {
 fn build_theme_css(opts: &ExportOptions) -> String {
     let spec = opts.theme_spec;
     let line_height = (1.68 * opts.line_spacing_mult.clamp(0.88, 1.25)).clamp(1.4, 2.1);
-    let (co_note, co_tip, co_imp, co_warn, co_caut) = if opts.theme_is_dark {
-        ("#6b93ff", "#42b883", "#c084fc", "#f59e0b", "#f87171")
-    } else {
-        ("#2f5bea", "#16a34a", "#9333ea", "#d97706", "#dc2626")
-    };
+    let co_note = color_hex(callout_accent_color(CalloutKind::Note, spec.ui));
+    let co_tip = color_hex(callout_accent_color(CalloutKind::Tip, spec.ui));
+    let co_imp = color_hex(callout_accent_color(CalloutKind::Important, spec.ui));
+    let co_warn = color_hex(callout_accent_color(CalloutKind::Warning, spec.ui));
+    let co_caut = color_hex(callout_accent_color(CalloutKind::Caution, spec.ui));
 
     format!(
         r#"  :root {{
@@ -584,11 +587,23 @@ fn render_inlines_html(
 }
 
 fn is_safe_href(url: &str) -> bool {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    !(lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:"))
+    let cleaned: String = url
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    if cleaned.starts_with('#') || cleaned.starts_with('/') || cleaned.starts_with("./") || cleaned.starts_with("../") {
+        return !cleaned.starts_with("//");
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return true;
+    }
+    // Allow plain relative paths that do not declare a URI scheme before `/`, `?`, or `#`.
+    let head = lower.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    !head.contains(':')
 }
 
 fn open_inline_tags(style: &crate::export::doc::InlineStyle, out: &mut String) {
@@ -734,23 +749,6 @@ fn render_mermaid_svg_html(
     }
 }
 
-fn compute_layers(n: usize, edges: &[FlowEdge]) -> Vec<usize> {
-    let mut layer = vec![0usize; n];
-    for _ in 0..n {
-        let mut changed = false;
-        for e in edges {
-            if e.from != e.to && layer[e.to] <= layer[e.from] {
-                layer[e.to] = (layer[e.from] + 1).min(n.saturating_sub(1));
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    layer
-}
-
 fn approx_text_px(s: &str, font_px: f32) -> f32 {
     s.chars()
         .map(|c| {
@@ -774,7 +772,7 @@ fn mermaid_flowchart_svg(
     accent: &str,
     marker_id: usize,
 ) -> String {
-    let layers = compute_layers(nodes.len(), edges);
+    let layers = compute_flow_layers(nodes.len(), edges);
     let num_layers = layers.iter().copied().max().unwrap_or(0) + 1;
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); num_layers];
     for (idx, &l) in layers.iter().enumerate() {
@@ -784,12 +782,12 @@ fn mermaid_flowchart_svg(
 
     let (w, h) = match dir {
         FlowDir::TopDown => (
-            (max_in_layer as f32 * 165.0 + 48.0).clamp(320.0, 720.0),
-            (num_layers as f32 * 78.0 + 36.0).clamp(120.0, 560.0),
+            (max_in_layer as f32 * 165.0 + 48.0).clamp(320.0, 960.0),
+            (num_layers as f32 * 78.0 + 36.0).max(120.0),
         ),
         FlowDir::LeftRight => (
-            (num_layers as f32 * 175.0 + 40.0).clamp(360.0, 740.0),
-            (max_in_layer as f32 * 64.0 + 44.0).clamp(120.0, 460.0),
+            (num_layers as f32 * 175.0 + 40.0).clamp(360.0, 1100.0),
+            (max_in_layer as f32 * 64.0 + 44.0).max(120.0),
         ),
     };
 
@@ -800,10 +798,12 @@ fn mermaid_flowchart_svg(
             let row_h = (h - pad * 2.0) / num_layers as f32;
             for (li, group) in groups.iter().enumerate() {
                 let slot_w = (w - pad * 2.0) / group.len().max(1) as f32;
+                let max_nw = (slot_w - 12.0).max(32.0);
                 let cy = pad + row_h * (li as f32 + 0.5);
                 for (gi, &ni) in group.iter().enumerate() {
                     let nw = (approx_text_px(&nodes[ni].label, 12.5) + 28.0)
-                        .clamp(76.0, (slot_w - 14.0).max(76.0));
+                        .min(max_nw)
+                        .max(max_nw.min(76.0));
                     let nh = if nodes[ni].shape == NodeShape::Diamond { 40.0 } else { 34.0 };
                     let cx = pad + slot_w * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
@@ -812,13 +812,15 @@ fn mermaid_flowchart_svg(
         }
         FlowDir::LeftRight => {
             let col_w = (w - pad * 2.0) / num_layers as f32;
+            let max_nw = (col_w - 18.0).max(32.0);
             for (li, group) in groups.iter().enumerate() {
                 let slot_h = (h - pad * 2.0) / group.len().max(1) as f32;
                 let cx = pad + col_w * (li as f32 + 0.5);
                 for (gi, &ni) in group.iter().enumerate() {
                     let nw = (approx_text_px(&nodes[ni].label, 12.5) + 26.0)
-                        .clamp(72.0, (col_w - 22.0).max(72.0));
-                    let nh = 34.0;
+                        .min(max_nw)
+                        .max(max_nw.min(72.0));
+                    let nh = 34.0_f32.min((slot_h - 10.0).max(20.0));
                     let cy = pad + slot_h * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }
@@ -923,12 +925,13 @@ fn mermaid_sequence_svg(
     marker_id: usize,
 ) -> String {
     let count = participants.len();
-    let w = (count as f32 * 160.0 + 40.0).clamp(320.0, 740.0);
-    let h = (92.0 + messages.len() as f32 * 40.0).clamp(120.0, 560.0);
+    let w = (count as f32 * 160.0 + 40.0).clamp(320.0, 960.0);
+    let h = (92.0 + messages.len() as f32 * 40.0).max(120.0);
     let pad_x = 20.0;
     let slot_w = (w - pad_x * 2.0) / count as f32;
     let header_y = 14.0;
     let header_h = 30.0;
+    let max_bw = (slot_w - 10.0).max(28.0);
     let arrow_id = format!("vellir-seq-arrow-{marker_id}");
 
     let mut svg = format!(
@@ -941,7 +944,9 @@ fn mermaid_sequence_svg(
     for (i, name) in participants.iter().enumerate() {
         let cx = pad_x + slot_w * (i as f32 + 0.5);
         xs.push(cx);
-        let bw = (approx_text_px(name, 12.5) + 24.0).clamp(64.0, (slot_w - 10.0).max(64.0));
+        let bw = (approx_text_px(name, 12.5) + 24.0)
+            .min(max_bw)
+            .max(max_bw.min(64.0));
         svg.push_str(&format!(
             "<rect x=\"{:.1}\" y=\"{header_y:.1}\" width=\"{bw:.1}\" height=\"{header_h:.1}\" rx=\"6\" fill=\"{bg}\" stroke=\"{accent}\" stroke-width=\"1.25\"/>\
              <text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"12.5\" font-weight=\"600\" fill=\"{fg}\">{}</text>\

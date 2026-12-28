@@ -30,7 +30,7 @@ pub fn render_pdf(
     workspace_dir: Option<&Path>,
 ) -> io::Result<Vec<u8>> {
     let font_set = PdfFontSet::global()?;
-    let mut measurer = FontMeasurer::new(font_set);
+    let mut measurer = FontMeasurer::new(&font_set);
     let plan = layout::layout_document(doc, opts, &mut measurer, current_file, workspace_dir);
     render::emit_pdf(doc, opts, &plan, &mut measurer)
 }
@@ -50,6 +50,8 @@ pub(crate) struct PdfPlan {
 }
 
 pub(crate) struct PlannedPage {
+    /// Background cards & quote bars emitted behind `ops` in O(1) without shifting foreground ops.
+    pub bg_ops: Vec<PdfOp>,
     pub ops: Vec<PdfOp>,
     pub links: Vec<PlannedLink>,
     pub section_header: Option<String>,

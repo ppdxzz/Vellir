@@ -212,7 +212,7 @@ impl Default for ExportOptions {
             paper: PaperSize::A4,
             margins: PageMargins::Standard,
             include_toc: false,
-            include_frontmatter: true,
+            include_frontmatter: false,
             include_header_footer: true,
             include_bookmarks: true,
             post_action: PostExportAction::None,
@@ -336,10 +336,6 @@ fn run_export(
         }
     };
     atomic_write_file(destination, &bytes)?;
-
-    if !cfg!(test) && options.post_action == PostExportAction::OpenFile {
-        let _ = crate::desktop::open(crate::desktop::Target::ExportedFile(destination));
-    }
     Ok(())
 }
 
@@ -599,5 +595,52 @@ mod tests {
         let data = std::fs::read(&dest).unwrap();
         assert!(data.starts_with(b"%PDF-"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn html_whitelist_sanitizes_control_char_schemes_and_keeps_long_sequence_unclipped() {
+        let mut md = String::from(concat!(
+            "[ok](https://example.com) [mail](mailto:a@b.com) [rel](./sub/doc.html) [sec](#top) ",
+            "[ctrl](java&#9;script:alert(1)) [proto](//evil.example/x) [data](data:text/html,hi)\n\n",
+            "```mermaid\nsequenceDiagram\n"
+        ));
+        for i in 0..18 {
+            md.push_str(&format!("  A->>B: step {i}\n"));
+        }
+        md.push_str("```\n");
+        let opts = ExportOptions {
+            format: ExportFormat::Html,
+            theme_spec: BuiltinTheme::Vue.spec(),
+            ..ExportOptions::default()
+        };
+        let html = render_standalone_html("Sanitize", &md, None, None, &opts);
+        assert!(html.contains("href=\"https://example.com\""));
+        assert!(html.contains("href=\"mailto:a@b.com\""));
+        assert!(html.contains("href=\"./sub/doc.html\""));
+        assert!(html.contains("href=\"#top\""));
+        assert!(!html.contains("href=\"java"));
+        assert!(!html.contains("href=\"//evil.example/x\""));
+        assert!(!html.contains("href=\"data:"));
+        // 18 messages * 40 + 92 = 812px height (not clipped to 560px)
+        assert!(html.contains("height=\"812\""));
+        // Vue theme accent should be synchronized to HTML callout Note variable.
+        let vue_accent = BuiltinTheme::Vue.spec().ui.accent;
+        let expected_note = format!(
+            "--co-note: #{:02x}{:02x}{:02x};",
+            (vue_accent.r * 255.0).round() as u8,
+            (vue_accent.g * 255.0).round() as u8,
+            (vue_accent.b * 255.0).round() as u8
+        );
+        assert!(html.contains(&expected_note));
+    }
+
+    #[test]
+    fn font_set_weak_cache_shares_active_handle_and_reloads_cleanly() {
+        let first = fonts::PdfFontSet::global().unwrap();
+        let second = fonts::PdfFontSet::global().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        drop(first);
+        drop(second);
+        assert!(fonts::PdfFontSet::global().is_ok());
     }
 }

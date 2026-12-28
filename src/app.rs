@@ -27,9 +27,9 @@ use crate::ui::overlays::{
     AllTabsState, AppearanceDialogProps, ConflictDecision, DeleteConfirmState,
     ExportCompleteDecision, ExportCompleteState, ExportDialogDecision, ExportDialogState,
     PathPromptKind, PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision,
-    paint_theme_swatch, show_all_tabs_dialog, show_appearance_dialog, show_conflict_dialog,
-    show_delete_confirm_dialog, show_export_complete_dialog, show_export_dialog,
-    show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog,
+    any_modal_dialog_open, paint_theme_swatch, show_all_tabs_dialog, show_appearance_dialog,
+    show_conflict_dialog, show_delete_confirm_dialog, show_export_complete_dialog,
+    show_export_dialog, show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog,
 };
 use crate::ui::shell::{
     StatusBarProps, ToolbarProps, show_status_bar, show_tab_bar, show_toolbar,
@@ -983,6 +983,7 @@ impl VellirApp {
                         self.set_notice(self.config.locale.strings().notice_exporting, NoticeKind::Info);
                         return;
                     }
+                    self.export_dialog.settings = self.config.export.clone();
                     self.export_dialog.settings.format = format;
                     self.export_dialog.trigger = true;
                 }
@@ -1321,7 +1322,7 @@ impl VellirApp {
                 }
             }
             Command::NavigateBack | Command::NavigateForward => {
-                if !ui.is_dialog_open("quick_open") && !ui.is_dialog_open("all_tabs") && !ui.is_dialog_open("path_prompt") && !ui.is_dialog_open("delete_confirm") && !ui.is_dialog_open("appearance") {
+                if !any_modal_dialog_open(ui) {
                     self.navigate(matches!(cmd, Command::NavigateForward));
                 }
             }
@@ -1341,7 +1342,7 @@ impl VellirApp {
             return;
         }
         #[cfg(windows)]
-        if !ui.input().preedit.is_empty() || ui.is_dialog_open("quick_open") || ui.is_dialog_open("all_tabs") || ui.is_dialog_open("path_prompt") || ui.is_dialog_open("delete_confirm") || ui.is_dialog_open("appearance") {
+        if !ui.input().preedit.is_empty() || any_modal_dialog_open(ui) {
             return;
         }
         if self.find.open && ui.key_pressed(Key::Escape) {
@@ -1755,20 +1756,19 @@ impl VellirApp {
                 }
             }
         }
-        if let Some(chosen) = export_path {
-            if let Some(snapshot) = self.pending_export.take() {
-                if let Some(mut path) = chosen {
-                    #[cfg(windows)]
-                    if !self.allow_local_path(&path) {
-                        return;
-                    }
-                    let ext = snapshot.options.format.extension();
-                    if path.extension().is_none() {
-                        path.set_extension(ext);
-                    }
-                    self.start_export(snapshot, path, ui.waker());
-                }
+        if let Some(chosen) = export_path
+            && let Some(snapshot) = self.pending_export.take()
+            && let Some(mut path) = chosen
+        {
+            #[cfg(windows)]
+            if !self.allow_local_path(&path) {
+                return;
             }
+            let ext = snapshot.options.format.extension();
+            if path.extension().is_none() {
+                path.set_extension(ext);
+            }
+            self.start_export(snapshot, path, ui.waker());
         }
 
         for dropped in ui.dropped_files().iter().cloned() {
@@ -1828,8 +1828,19 @@ impl VellirApp {
                     None => prefix.to_owned(),
                 };
                 self.set_notice(notice, NoticeKind::Success);
-                if res.post_action == PostExportAction::Ask {
-                    self.export_complete.open(res.format, res.path);
+                match res.post_action {
+                    PostExportAction::Ask => {
+                        self.export_complete.open(res.format, res.path);
+                    }
+                    PostExportAction::OpenFile if !cfg!(test) => {
+                        if let Err(err) = desktop::open(Target::ExportedFile(&res.path)) {
+                            self.set_notice(
+                                format!("{}{err}", self.config.locale.strings().err_open_failed),
+                                NoticeKind::Error,
+                            );
+                        }
+                    }
+                    PostExportAction::OpenFile | PostExportAction::None => {}
                 }
             }
             Err(err) => self.set_notice(format!("{}{err}", s.err_export_failed), NoticeKind::Error),
@@ -2025,22 +2036,25 @@ impl App for VellirApp {
         let mut path_prompt_submit = None;
         let mut delete_confirmed = None;
         let active_is_dark = active_spec.ui.is_dark();
-        let active_theme_key = if active_is_dark {
-            &self.config.dark_theme
+        let active_theme_label = if self.export_dialog.trigger || ui.is_dialog_open("export_dialog") {
+            let active_theme_key = if active_is_dark {
+                &self.config.dark_theme
+            } else {
+                &self.config.light_theme
+            };
+            self.themes
+                .find(active_theme_key)
+                .map(|e| e.display_name(locale).to_owned())
+                .unwrap_or_else(|| {
+                    if active_is_dark {
+                        BuiltinTheme::Graphite.label(locale).to_owned()
+                    } else {
+                        BuiltinTheme::Paper.label(locale).to_owned()
+                    }
+                })
         } else {
-            &self.config.light_theme
+            String::new()
         };
-        let active_theme_label = self
-            .themes
-            .find(active_theme_key)
-            .map(|e| e.display_name(locale).to_owned())
-            .unwrap_or_else(|| {
-                if active_is_dark {
-                    BuiltinTheme::Graphite.label(locale).to_owned()
-                } else {
-                    BuiltinTheme::Paper.label(locale).to_owned()
-                }
-            });
 
         let appearance_props = AppearanceDialogProps {
             locale,
@@ -2222,23 +2236,23 @@ impl App for VellirApp {
         // Process Post-Export Completion Modal Actions
         match export_complete_decision {
             ExportCompleteDecision::OpenFile => {
-                if let Some(path) = self.export_complete.path.take() {
-                    if let Err(err) = desktop::open(Target::ExportedFile(&path)) {
-                        self.set_notice(
-                            format!("{}{err}", self.config.locale.strings().err_open_failed),
-                            NoticeKind::Error,
-                        );
-                    }
+                if let Some(path) = self.export_complete.path.take()
+                    && let Err(err) = desktop::open(Target::ExportedFile(&path))
+                {
+                    self.set_notice(
+                        format!("{}{err}", self.config.locale.strings().err_open_failed),
+                        NoticeKind::Error,
+                    );
                 }
             }
             ExportCompleteDecision::Reveal => {
-                if let Some(path) = self.export_complete.path.take() {
-                    if let Err(err) = desktop::open(Target::Reveal(&path)) {
-                        self.set_notice(
-                            format!("{}{err}", self.config.locale.strings().err_open_failed),
-                            NoticeKind::Error,
-                        );
-                    }
+                if let Some(path) = self.export_complete.path.take()
+                    && let Err(err) = desktop::open(Target::Reveal(&path))
+                {
+                    self.set_notice(
+                        format!("{}{err}", self.config.locale.strings().err_open_failed),
+                        NoticeKind::Error,
+                    );
                 }
             }
             ExportCompleteDecision::Close => {
@@ -3120,5 +3134,125 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// 导出弹窗在最小窗口（680x460）下完整可见、2x2 选项等宽对齐无抖动、取消回滚改动且弹窗互斥。
+    #[test]
+    fn export_dialog_fits_min_window_rolls_back_cancel_and_stays_exclusive() {
+        use cpui::accesskit::Role;
+        use crate::i18n::Locale;
+
+        let mut app = test_app();
+        app.new_document_now();
+        app.config.appearance = AppearanceMode::Dark;
+        app.config.export.theme_choice = ExportThemeChoice::FollowCurrent;
+        app.config.export.include_toc = false;
+
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+
+        for (locale, cancel_lbl, export_lbl, toc_lbl, fm_lbl) in [
+            (Locale::ZhCn, "取消", "导出 PDF…", "目录页 TOC", "文档属性"),
+            (Locale::En, "Cancel", "Export PDF…", "Table of Contents", "Frontmatter"),
+        ] {
+            app.config.locale = locale;
+            app.export_dialog.settings = app.config.export.clone();
+            app.export_dialog.settings.format = ExportFormat::Pdf;
+            app.export_dialog.trigger = true;
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+
+            let tree = ctx.accessibility();
+            let find_btn = |label: &str| {
+                tree.nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("missing button '{label}' in {locale:?}"))
+            };
+
+            let cancel_b = find_btn(cancel_lbl);
+            let export_b = find_btn(export_lbl);
+            for (name, b) in [(cancel_lbl, cancel_b), (export_lbl, export_b)] {
+                assert!(
+                    b.x0 >= 0.0 && b.x1 <= 680.0 && b.y0 >= 0.0 && b.y1 <= 460.0,
+                    "button '{name}' out of 680x460 viewport: {b:?}"
+                );
+            }
+
+            // Equal-width 2-column toggle chips: left and right widths match closely.
+            let toc_b = find_btn(toc_lbl);
+            let fm_b = find_btn(fm_lbl);
+            assert!(
+                ((toc_b.x1 - toc_b.x0) - (fm_b.x1 - fm_b.x0)).abs() < 2.0,
+                "toggle chips should have equal widths: toc={toc_b:?}, fm={fm_b:?}"
+            );
+
+            // Toggle TOC chip via click: right chip x0 must not shift horizontally!
+            ctx.input.pointer = Some((((toc_b.x0 + toc_b.x1) / 2.0) as f32, ((toc_b.y0 + toc_b.y1) / 2.0) as f32));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut screen, &mut app);
+            assert!(app.export_dialog.settings.include_toc);
+
+            let tree_after = ctx.accessibility();
+            let fm_after = tree_after
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.label() == Some(fm_lbl))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap();
+            assert!(
+                (fm_after.x0 - fm_b.x0).abs() < 1.0,
+                "toggling left chip must not shift right chip: before={fm_b:?}, after={fm_after:?}"
+            );
+
+            // Clicking Cancel (fired on release) even if Enter is pressed on the same frame must NOT confirm export.
+            ctx.input.pointer = Some((((cancel_b.x0 + cancel_b.x1) / 2.0) as f32, ((cancel_b.y0 + cancel_b.y1) / 2.0) as f32));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.input.push_key(Key::Enter);
+            ctx.frame(&mut screen, &mut app);
+            assert!(
+                app.pending_export.is_none(),
+                "Cancel click + Enter must not trigger export confirmation"
+            );
+            assert!(!app.config.export.include_toc);
+        }
+
+        // Re-opening via OpenExportDialog command must roll back cancelled changes from config.export.
+        struct Dispatch(VellirApp, Option<Command>);
+        impl App for Dispatch {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(cmd) = self.1.take() {
+                    self.0.dispatch(cmd, ui);
+                }
+                self.0.ui(ui);
+            }
+        }
+        app.export_dialog.settings.include_toc = true;
+        let mut runner = Dispatch(app, Some(Command::OpenExportDialog(ExportFormat::Pdf)));
+        ctx.frame(&mut screen, &mut runner);
+        ctx.frame(&mut screen, &mut runner);
+        assert!(!runner.0.export_dialog.settings.include_toc);
+
+        // Opening Quick Open while export_dialog is open must close export_dialog (no stacking).
+        runner.0.quick_open.open();
+        ctx.frame(&mut screen, &mut runner);
+        ctx.frame(&mut screen, &mut runner);
+        let tree = ctx.accessibility();
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Button && n.label() == Some("Export PDF…")),
+            "export_dialog should be closed when quick_open opens"
+        );
     }
 }

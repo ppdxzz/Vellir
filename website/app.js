@@ -1,6 +1,6 @@
 (() => {
   const REPO = "ppdxzz/Vellir";
-  const FALLBACK_VERSION = "0.13.0";
+  const FALLBACK_VERSION = "0.14.0";
 
   const PREVIEWS = {
     light: "./assets/preview-light.png",
@@ -58,8 +58,8 @@
       c_quick: "快速切换",
       c_history: "跳转历史",
       h4_kicker: "LOCAL-FIRST",
-      h4_title: "异步贴图与单文件导出",
-      h4_desc: "截屏自动存本地并防外改冲突，支持导出 HTML 与打印保存 PDF。",
+      h4_title: "异步贴图与原生 PDF / HTML 导出",
+      h4_desc: "截屏自动存本地并防外改冲突，内置纯 Rust 矢量 PDF 引擎与主题同步 HTML 导出。",
       c_atomic: "原子写入",
       c_watch: "外改监听",
       c_themes: "4 套主题",
@@ -128,8 +128,8 @@
       c_quick: "Quick Open",
       c_history: "History",
       h4_kicker: "LOCAL-FIRST",
-      h4_title: "Async Images & Single-File Export",
-      h4_desc: "Local screenshot paste, conflict safety, standalone HTML & PDF print.",
+      h4_title: "Async Images & Native PDF / HTML Export",
+      h4_desc: "Local screenshot paste, conflict safety, native pure-Rust vector PDF & theme-aware HTML export.",
       c_atomic: "Atomic Save",
       c_watch: "Live Reload",
       c_themes: "4 Themes",

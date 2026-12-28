@@ -29,7 +29,7 @@ pub(crate) fn emit_pdf(
     doc: &ExportDoc,
     opts: &ExportOptions,
     plan: &PdfPlan,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
 ) -> io::Result<Vec<u8>> {
     let mut pdf = Document::new();
 
@@ -139,124 +139,9 @@ pub(crate) fn emit_pdf(
             );
         }
 
-        // Emit all vector/text/image operations for this page.
-        for op in &planned.ops {
-            match op {
-                PdfOp::FillRect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    color,
-                } => {
-                    if let Some(path) = build_rect_path(*x, *y, *w, *h, *radius) {
-                        set_fill_color(&mut surface, *color);
-                        surface.set_stroke(None);
-                        surface.draw_path(&path);
-                    }
-                }
-                PdfOp::FillTopRoundedRect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    color,
-                } => {
-                    if let Some(path) = build_top_rounded_rect_path(*x, *y, *w, *h, *radius) {
-                        set_fill_color(&mut surface, *color);
-                        surface.set_stroke(None);
-                        surface.draw_path(&path);
-                    }
-                }
-                PdfOp::StrokeRect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    width,
-                    color,
-                } => {
-                    if let Some(path) = build_rect_path(*x, *y, *w, *h, *radius) {
-                        surface.set_fill(None);
-                        set_stroke_color(&mut surface, *color, *width, false);
-                        surface.draw_path(&path);
-                    }
-                }
-                PdfOp::Line {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    width,
-                    color,
-                    dashed,
-                } => {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(*x0, *y0);
-                    pb.line_to(*x1, *y1);
-                    if let Some(path) = pb.finish() {
-                        surface.set_fill(None);
-                        set_stroke_color(&mut surface, *color, *width, *dashed);
-                        surface.draw_path(&path);
-                    }
-                }
-                PdfOp::Polygon {
-                    points,
-                    fill,
-                    stroke,
-                } => {
-                    if points.len() >= 3 {
-                        let mut pb = PathBuilder::new();
-                        pb.move_to(points[0].0, points[0].1);
-                        for &(px, py) in &points[1..] {
-                            pb.line_to(px, py);
-                        }
-                        pb.close();
-                        if let Some(path) = pb.finish() {
-                            if let Some(fc) = fill {
-                                set_fill_color(&mut surface, *fc);
-                            } else {
-                                surface.set_fill(None);
-                            }
-                            if let Some((sw, sc)) = stroke {
-                                set_stroke_color(&mut surface, *sc, *sw, false);
-                            } else {
-                                surface.set_stroke(None);
-                            }
-                            surface.draw_path(&path);
-                        }
-                    }
-                }
-                PdfOp::Text {
-                    x,
-                    baseline_y,
-                    text,
-                    style,
-                    font_size,
-                    color,
-                } => {
-                    draw_fallback_text(
-                        &mut surface,
-                        measurer,
-                        *x,
-                        *baseline_y,
-                        text,
-                        *style,
-                        *font_size,
-                        *color,
-                    );
-                }
-                PdfOp::Image { x, y, w, h, image } => {
-                    if let Some(size) = Size::from_wh(*w, *h) {
-                        surface.push_transform(&Transform::from_translate(*x, *y));
-                        surface.draw_image(image.clone(), size);
-                        surface.pop();
-                    }
-                }
-            }
+        // Emit background cards/bars first, then all foreground vector/text/image operations.
+        for op in planned.bg_ops.iter().chain(planned.ops.iter()) {
+            emit_pdf_op(&mut surface, measurer, op);
         }
 
         surface.finish();
@@ -273,10 +158,129 @@ pub(crate) fn emit_pdf(
         .map_err(|err| io::Error::other(format!("生成 PDF 失败：{err:?}")))
 }
 
+fn emit_pdf_op(surface: &mut Surface<'_>, measurer: &mut FontMeasurer<'_>, op: &PdfOp) {
+    match op {
+        PdfOp::FillRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
+        } => {
+            if let Some(path) = build_rect_path(*x, *y, *w, *h, *radius) {
+                set_fill_color(surface, *color);
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+        }
+        PdfOp::FillTopRoundedRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
+        } => {
+            if let Some(path) = build_top_rounded_rect_path(*x, *y, *w, *h, *radius) {
+                set_fill_color(surface, *color);
+                surface.set_stroke(None);
+                surface.draw_path(&path);
+            }
+        }
+        PdfOp::StrokeRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            width,
+            color,
+        } => {
+            if let Some(path) = build_rect_path(*x, *y, *w, *h, *radius) {
+                surface.set_fill(None);
+                set_stroke_color(surface, *color, *width, false);
+                surface.draw_path(&path);
+            }
+        }
+        PdfOp::Line {
+            x0,
+            y0,
+            x1,
+            y1,
+            width,
+            color,
+            dashed,
+        } => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(*x0, *y0);
+            pb.line_to(*x1, *y1);
+            if let Some(path) = pb.finish() {
+                surface.set_fill(None);
+                set_stroke_color(surface, *color, *width, *dashed);
+                surface.draw_path(&path);
+            }
+        }
+        PdfOp::Polygon {
+            points,
+            fill,
+            stroke,
+        } => {
+            if points.len() >= 3 {
+                let mut pb = PathBuilder::new();
+                pb.move_to(points[0].0, points[0].1);
+                for &(px, py) in &points[1..] {
+                    pb.line_to(px, py);
+                }
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    if let Some(fc) = fill {
+                        set_fill_color(surface, *fc);
+                    } else {
+                        surface.set_fill(None);
+                    }
+                    if let Some((sw, sc)) = stroke {
+                        set_stroke_color(surface, *sc, *sw, false);
+                    } else {
+                        surface.set_stroke(None);
+                    }
+                    surface.draw_path(&path);
+                }
+            }
+        }
+        PdfOp::Text {
+            x,
+            baseline_y,
+            text,
+            style,
+            font_size,
+            color,
+        } => {
+            draw_fallback_text(
+                surface,
+                measurer,
+                *x,
+                *baseline_y,
+                text,
+                *style,
+                *font_size,
+                *color,
+            );
+        }
+        PdfOp::Image { x, y, w, h, image } => {
+            if let Some(size) = Size::from_wh(*w, *h) {
+                surface.push_transform(&Transform::from_translate(*x, *y));
+                surface.draw_image(image.clone(), size);
+                surface.pop();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_running_chrome(
     surface: &mut Surface<'_>,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     doc: &ExportDoc,
     opts: &ExportOptions,
     plan: &PdfPlan,
@@ -366,7 +370,7 @@ fn draw_running_chrome(
 #[allow(clippy::too_many_arguments)]
 fn draw_fallback_text(
     surface: &mut Surface<'_>,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     x: f32,
     baseline_y: f32,
     text: &str,

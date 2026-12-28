@@ -39,6 +39,7 @@ pub struct HeadingEntry {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
 pub enum Block {
     Heading {
         level: u8,

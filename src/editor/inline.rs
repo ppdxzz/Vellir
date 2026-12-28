@@ -1,8 +1,8 @@
 use std::ops::Range;
 
-use cpui::{Color, Font, FontKind, FontSystem, Theme};
+use cpui::{Font, FontKind, FontSystem};
 
-use crate::markdown::{CalloutKind, InlineStyle, LineKind, parse_inline_spans};
+use crate::markdown::{InlineStyle, LineKind, parse_inline_spans};
 use crate::math::measure_display_math;
 
 use super::{RenderRun, SpecialBlockRange};
@@ -165,15 +165,7 @@ pub(super) fn styled_font(base: Font, style: InlineStyle) -> Font {
     font
 }
 
-pub(super) fn callout_accent_color(kind: CalloutKind, theme: Theme) -> Color {
-    match kind {
-        CalloutKind::Note => theme.accent,
-        CalloutKind::Tip => theme.success,
-        CalloutKind::Important => Color::hex(0xa855f7),
-        CalloutKind::Warning => theme.warning,
-        CalloutKind::Caution => theme.danger,
-    }
-}
+pub(super) use crate::theme::callout_accent_color;
 
 pub(super) fn collect_special_blocks(kinds: &[LineKind]) -> Vec<SpecialBlockRange> {
     let mut blocks = Vec::new();

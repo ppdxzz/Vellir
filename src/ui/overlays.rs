@@ -207,6 +207,30 @@ pub fn render_appearance_panel_content(
     });
 }
 
+const MODAL_DIALOGS: [&str; 7] = [
+    "appearance",
+    "quick_open",
+    "all_tabs",
+    "export_dialog",
+    "export_complete",
+    "path_prompt",
+    "delete_confirm",
+];
+
+/// Closes all non-confirmation modal dialogs except `keep` so modals never stack on top of each other.
+pub fn close_other_dialogs(ui: &mut Ui<'_>, keep: Option<&str>) {
+    for id in MODAL_DIALOGS {
+        if keep != Some(id) {
+            ui.close_dialog(id);
+        }
+    }
+}
+
+/// Returns true when any non-confirmation modal dialog is currently open.
+pub fn any_modal_dialog_open(ui: &Ui<'_>) -> bool {
+    MODAL_DIALOGS.iter().any(|id| ui.is_dialog_open(id))
+}
+
 pub fn show_appearance_dialog(
     ui: &mut Ui<'_>,
     trigger: &mut bool,
@@ -214,7 +238,7 @@ pub fn show_appearance_dialog(
     out: &mut Vec<Command>,
 ) {
     if std::mem::take(trigger) {
-        ui.close_dialog("quick_open");
+        close_other_dialogs(ui, Some("appearance"));
         ui.open_dialog("appearance");
     }
 
@@ -250,175 +274,204 @@ pub fn show_export_dialog(
     active_is_dark: bool,
 ) -> ExportDialogDecision {
     if std::mem::take(&mut state.trigger) {
-        ui.close_dialog("quick_open");
-        ui.close_dialog("appearance");
-        ui.close_dialog("all_tabs");
+        close_other_dialogs(ui, Some("export_dialog"));
         ui.open_dialog("export_dialog");
     }
 
     let zh = locale == Locale::ZhCn;
     let title = if zh { "导出文稿" } else { "Export Document" };
     let mut decision = ExportDialogDecision::None;
+    let win_h = ui.window_size().1;
+    let compact_scroll = win_h > 0.0 && win_h < 540.0;
 
     ui.dialog("export_dialog").title(title).children(|ui| {
         let cfg = &mut state.settings;
         let is_pdf = cfg.format == ExportFormat::Pdf;
+        let mut interacted = false;
 
-        ui.column().w(396).gap(12).children(|ui| {
-            // 1. Export format (PDF / HTML)
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(if zh { "导出格式" } else { "Format" })
-                    .text_sm()
-                    .font_bold()
-                    .muted();
-                ui.segmented(&mut cfg.format)
-                    .small()
-                    .w_fill()
-                    .aria_label("Export Format")
-                    .children(|g| {
-                        g.item(ExportFormat::Pdf, if zh { "PDF 文档（自研矢量）" } else { "PDF (Native Vector)" });
-                        g.item(ExportFormat::Html, if zh { "独立 HTML" } else { "Standalone HTML" });
-                    });
-            });
+        ui.column().w(432).gap(10).children(|ui| {
+            let render_fields = |ui: &mut Ui<'_>, cfg: &mut ExportDialogSettings, interacted: &mut bool| {
+                // 1. Export format (PDF / HTML)
+                ui.column().w_fill().gap(5).children(|ui| {
+                    ui.text(if zh { "导出格式" } else { "Format" })
+                        .text_sm()
+                        .font_bold()
+                        .muted();
+                    if ui
+                        .segmented(&mut cfg.format)
+                        .small()
+                        .w_fill()
+                        .aria_label("Export Format")
+                        .children(|g| {
+                            g.item(ExportFormat::Pdf, if zh { "PDF 文档" } else { "PDF Document" });
+                            g.item(ExportFormat::Html, if zh { "独立 HTML" } else { "Standalone HTML" });
+                        })
+                    {
+                        *interacted = true;
+                    }
+                });
 
-            // 2. Theme preset for exported document
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(if zh { "主题风格" } else { "Theme Style" })
-                    .text_sm()
-                    .font_bold()
-                    .muted();
-                let mut theme_mode = match cfg.theme_choice {
-                    ExportThemeChoice::PaperLight => 0u8,
-                    ExportThemeChoice::FollowCurrent => 1u8,
-                };
-                let current_lbl = if zh {
-                    format!("跟随当前（{active_theme_label}）")
-                } else {
-                    format!("Current ({active_theme_label})")
-                };
-                if ui
-                    .segmented(&mut theme_mode)
-                    .small()
-                    .w_fill()
-                    .aria_label("Export Theme")
-                    .children(|g| {
-                        g.item(0u8, if zh { "纸白打印 Paper" } else { "Paper (Print Light)" });
-                        g.item(1u8, current_lbl.as_str());
-                    })
-                {
-                    cfg.theme_choice = if theme_mode == 0 {
-                        ExportThemeChoice::PaperLight
-                    } else {
-                        ExportThemeChoice::FollowCurrent
+                // 2. Theme preset for exported document
+                ui.column().w_fill().gap(5).children(|ui| {
+                    ui.text(if zh { "主题风格" } else { "Theme Style" })
+                        .text_sm()
+                        .font_bold()
+                        .muted();
+                    let mut theme_mode = match cfg.theme_choice {
+                        ExportThemeChoice::PaperLight => 0u8,
+                        ExportThemeChoice::FollowCurrent => 1u8,
                     };
-                }
-                if is_pdf
-                    && active_is_dark
-                    && matches!(cfg.theme_choice, ExportThemeChoice::FollowCurrent)
-                {
-                    ui.text(if zh {
-                        "提示：深色主题会铺满深色页面背景，适合屏幕阅读。"
+                    let short_theme = truncate_chars(active_theme_label, 14);
+                    let current_lbl = if zh {
+                        format!("跟随当前（{short_theme}）")
                     } else {
-                        "Tip: Dark theme fills dark page backgrounds, ideal for screen reading."
-                    })
-                    .text_sm()
-                    .muted();
-                }
-            });
+                        format!("Current ({short_theme})")
+                    };
+                    if ui
+                        .segmented(&mut theme_mode)
+                        .small()
+                        .w_fill()
+                        .aria_label("Export Theme")
+                        .children(|g| {
+                            g.item(0u8, if zh { "纸白打印 Paper" } else { "Paper (Light)" });
+                            g.item(1u8, current_lbl.as_str());
+                        })
+                    {
+                        cfg.theme_choice = if theme_mode == 0 {
+                            ExportThemeChoice::PaperLight
+                        } else {
+                            ExportThemeChoice::FollowCurrent
+                        };
+                        *interacted = true;
+                    }
+                    if is_pdf
+                        && active_is_dark
+                        && matches!(cfg.theme_choice, ExportThemeChoice::FollowCurrent)
+                    {
+                        ui.text(if zh {
+                            "提示：深色主题会铺满深色页面背景，适合屏幕阅读。"
+                        } else {
+                            "Tip: Dark theme fills dark page backgrounds, ideal for screen reading."
+                        })
+                        .text_sm()
+                        .muted();
+                    }
+                });
 
-            // 3. Page setup (PDF only)
-            if is_pdf {
-                ui.separator();
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text(if zh { "纸张大小" } else { "Paper Size" })
-                            .text_sm()
-                            .font_bold()
-                            .muted();
-                        ui.segmented(&mut cfg.paper)
-                            .small()
-                            .w_fill()
-                            .aria_label("Paper Size")
-                            .children(|g| {
-                                g.item(PaperSize::A4, "A4");
-                                g.item(PaperSize::Letter, "Letter");
-                                g.item(PaperSize::B5, "B5");
-                            });
+                // 3. Page setup (PDF only)
+                if is_pdf {
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        ui.column().w_fill().gap(5).children(|ui| {
+                            ui.text(if zh { "纸张大小" } else { "Paper Size" })
+                                .text_sm()
+                                .font_bold()
+                                .muted();
+                            if ui
+                                .segmented(&mut cfg.paper)
+                                .small()
+                                .w_fill()
+                                .aria_label("Paper Size")
+                                .children(|g| {
+                                    g.item(PaperSize::A4, "A4");
+                                    g.item(PaperSize::Letter, "Letter");
+                                    g.item(PaperSize::B5, "B5");
+                                })
+                            {
+                                *interacted = true;
+                            }
+                        });
+                        ui.column().w_fill().gap(5).children(|ui| {
+                            ui.text(if zh { "页边距" } else { "Margins" })
+                                .text_sm()
+                                .font_bold()
+                                .muted();
+                            if ui
+                                .segmented(&mut cfg.margins)
+                                .small()
+                                .w_fill()
+                                .aria_label("Margins")
+                                .children(|g| {
+                                    g.item(PageMargins::Compact, if zh { "紧凑" } else { "Compact" });
+                                    g.item(PageMargins::Standard, if zh { "标准" } else { "Standard" });
+                                    g.item(PageMargins::Wide, if zh { "宽阔" } else { "Wide" });
+                                })
+                            {
+                                *interacted = true;
+                            }
+                        });
                     });
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text(if zh { "页边距" } else { "Margins" })
-                            .text_sm()
-                            .font_bold()
-                            .muted();
-                        ui.segmented(&mut cfg.margins)
-                            .small()
-                            .w_fill()
-                            .aria_label("Margins")
-                            .children(|g| {
-                                g.item(PageMargins::Compact, if zh { "紧凑" } else { "Compact" });
-                                g.item(PageMargins::Standard, if zh { "标准" } else { "Standard" });
-                                g.item(PageMargins::Wide, if zh { "宽阔" } else { "Wide" });
-                            });
+                }
+
+                // 4. Content & structure toggles (aligned 2-column grid, zero jitter on toggle)
+                ui.column().w_fill().gap(5).children(|ui| {
+                    ui.text(if zh { "内容与排版选项" } else { "Content & Layout" })
+                        .text_sm()
+                        .font_bold()
+                        .muted();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        *interacted |= toggle_chip(
+                            ui,
+                            if zh { "目录页 TOC" } else { "Table of Contents" },
+                            &mut cfg.include_toc,
+                        );
+                        *interacted |= toggle_chip(
+                            ui,
+                            if zh { "文档属性" } else { "Frontmatter" },
+                            &mut cfg.include_frontmatter,
+                        );
                     });
+                    if is_pdf {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            *interacted |= toggle_chip(
+                                ui,
+                                if zh { "页眉与页码" } else { "Header & Page #" },
+                                &mut cfg.include_header_footer,
+                            );
+                            *interacted |= toggle_chip(
+                                ui,
+                                if zh { "PDF 书签大纲" } else { "PDF Bookmarks" },
+                                &mut cfg.include_bookmarks,
+                            );
+                        });
+                    }
+                });
+
+                // 5. Post-export action
+                ui.column().w_fill().gap(5).children(|ui| {
+                    ui.text(if zh { "导出完成后" } else { "After Export" })
+                        .text_sm()
+                        .font_bold()
+                        .muted();
+                    if ui
+                        .segmented(&mut cfg.post_action)
+                        .small()
+                        .w_fill()
+                        .aria_label("After Export")
+                        .children(|g| {
+                            g.item(PostExportAction::Ask, if zh { "完成后提示" } else { "Ask" });
+                            g.item(PostExportAction::OpenFile, if zh { "直接打开" } else { "Auto Open" });
+                            g.item(PostExportAction::None, if zh { "仅保存" } else { "Save Only" });
+                        })
+                    {
+                        *interacted = true;
+                    }
+                });
+            };
+
+            if compact_scroll {
+                let body_h = (win_h - 168.0).max(160.0);
+                ui.scroll().w_fill().h(body_h).gap(10).children(|ui| {
+                    render_fields(ui, cfg, &mut interacted);
+                });
+            } else {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    render_fields(ui, cfg, &mut interacted);
                 });
             }
 
             ui.separator();
 
-            // 4. Content & structure toggles
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(if zh { "内容与排版选项" } else { "Content & Layout" })
-                    .text_sm()
-                    .font_bold()
-                    .muted();
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    toggle_chip(
-                        ui,
-                        if zh { "目录页 TOC" } else { "Table of Contents" },
-                        &mut cfg.include_toc,
-                    );
-                    toggle_chip(
-                        ui,
-                        if zh { "文档属性" } else { "Frontmatter" },
-                        &mut cfg.include_frontmatter,
-                    );
-                });
-                if is_pdf {
-                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        toggle_chip(
-                            ui,
-                            if zh { "页眉与页码" } else { "Header & Page #" },
-                            &mut cfg.include_header_footer,
-                        );
-                        toggle_chip(
-                            ui,
-                            if zh { "PDF 书签大纲" } else { "PDF Bookmarks" },
-                            &mut cfg.include_bookmarks,
-                        );
-                    });
-                }
-            });
-
-            // 5. Post-export action
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(if zh { "导出完成后" } else { "After Export" })
-                    .text_sm()
-                    .font_bold()
-                    .muted();
-                ui.segmented(&mut cfg.post_action)
-                    .small()
-                    .w_fill()
-                    .aria_label("After Export")
-                    .children(|g| {
-                        g.item(PostExportAction::Ask, if zh { "完成后提示" } else { "Ask" });
-                        g.item(PostExportAction::OpenFile, if zh { "直接打开" } else { "Auto Open" });
-                        g.item(PostExportAction::None, if zh { "仅保存" } else { "Save Only" });
-                    });
-            });
-
-            ui.separator();
-
-            // 6. Action buttons
+            // 6. Action buttons (pinned outside scroll container so always reachable at 680x460)
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.spacer();
                 if ui.button(locale.strings().btn_cancel).ghost().small().clicked() {
@@ -430,18 +483,23 @@ pub fn show_export_dialog(
                     (false, true) => "导出 HTML…",
                     (false, false) => "Export HTML…",
                 };
-                if ui.button(cta).icon(IconName::Download).primary().small().clicked()
-                    || ui.key_pressed(Key::Enter)
-                {
+                if ui.button(cta).icon(IconName::Download).primary().small().clicked() {
                     decision = ExportDialogDecision::Confirm;
                 }
             });
+
+            if decision == ExportDialogDecision::None
+                && !interacted
+                && ui.input().preedit.is_empty()
+                && ui.take_key(Key::Enter)
+            {
+                decision = ExportDialogDecision::Confirm;
+            }
         });
     });
 
     if decision != ExportDialogDecision::None {
         ui.close_dialog("export_dialog");
-        ui.close_dialog("export_complete");
         return decision;
     }
     if ui.dialog_dismissed("export_dialog") {
@@ -450,20 +508,45 @@ pub fn show_export_dialog(
     ExportDialogDecision::None
 }
 
-fn toggle_chip(ui: &mut Ui<'_>, label: &str, value: &mut bool) {
+fn truncate_chars(s: &str, max_units: usize) -> Cow<'_, str> {
+    let char_units = |ch: char| -> usize {
+        if crate::export::fonts::is_wide_cjk(ch) { 2 } else { 1 }
+    };
+    let total: usize = s.chars().map(char_units).sum();
+    if total <= max_units {
+        return Cow::Borrowed(s);
+    }
+    let budget = max_units.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let u = char_units(ch);
+        if used + u > budget {
+            break;
+        }
+        out.push(ch);
+        used += u;
+    }
+    out.push('…');
+    Cow::Owned(out)
+}
+
+fn toggle_chip(ui: &mut Ui<'_>, label: &str, value: &mut bool) -> bool {
     let text = if *value {
         format!("✓ {label}")
     } else {
         label.to_owned()
     };
     let btn = if *value {
-        ui.button(text).primary().small()
+        ui.button(text).primary().small().w_fill()
     } else {
-        ui.button(text).outline().small()
+        ui.button(text).outline().small().w_fill()
     };
     if btn.clicked() {
         *value = !*value;
+        return true;
     }
+    false
 }
 
 #[derive(Debug, Default)]
@@ -496,6 +579,7 @@ pub fn show_export_complete_dialog(
     locale: Locale,
 ) -> ExportCompleteDecision {
     if std::mem::take(&mut state.trigger) {
+        close_other_dialogs(ui, Some("export_complete"));
         ui.open_dialog("export_complete");
     }
 
@@ -510,20 +594,20 @@ pub fn show_export_complete_dialog(
     };
 
     let mut decision = ExportCompleteDecision::None;
-    let file_name = state
-        .path
-        .as_deref()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_owned();
-    let parent_dir = state
-        .path
-        .as_deref()
-        .map(|p| format_display_dir(p, 48))
-        .unwrap_or_default();
 
     ui.dialog("export_complete").title(title).children(|ui| {
+        let file_name = state
+            .path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let parent_dir = state
+            .path
+            .as_deref()
+            .map(|p| format_display_dir(p, 48))
+            .unwrap_or_default();
+
         ui.column().w(400).gap(14).children(|ui| {
             ui.column().w_fill().gap(4).children(|ui| {
                 ui.text(if zh {
@@ -570,11 +654,17 @@ pub fn show_export_complete_dialog(
                     .primary()
                     .small()
                     .clicked()
-                    || ui.key_pressed(Key::Enter)
                 {
                     decision = ExportCompleteDecision::OpenFile;
                 }
             });
+
+            if decision == ExportCompleteDecision::None
+                && ui.input().preedit.is_empty()
+                && ui.take_key(Key::Enter)
+            {
+                decision = ExportCompleteDecision::OpenFile;
+            }
         });
     });
 
@@ -776,8 +866,7 @@ pub fn show_quick_open_dialog(
 ) {
     let opening = std::mem::take(&mut state.trigger);
     if opening {
-        ui.close_dialog("appearance");
-        ui.close_dialog("all_tabs");
+        close_other_dialogs(ui, Some("quick_open"));
         ui.open_dialog("quick_open");
     }
 
@@ -890,13 +979,7 @@ pub fn show_unsaved_dialog(
     locale: Locale,
 ) -> UnsavedDecision {
     if std::mem::take(trigger) {
-        ui.close_dialog("all_tabs");
-        ui.close_dialog("quick_open");
-        ui.close_dialog("appearance");
-        ui.close_dialog("export_dialog");
-        ui.close_dialog("export_complete");
-        ui.close_dialog("path_prompt");
-        ui.close_dialog("delete_confirm");
+        close_other_dialogs(ui, None);
         ui.open_dialog("unsaved_changes");
     }
     let s = locale.strings();
@@ -951,6 +1034,7 @@ pub fn show_conflict_dialog(
     locale: Locale,
 ) -> ConflictDecision {
     if std::mem::take(trigger) {
+        close_other_dialogs(ui, None);
         ui.open_dialog("external_conflict");
     }
     let s = locale.strings();
@@ -1016,8 +1100,7 @@ pub fn show_all_tabs_dialog(
     out: &mut Vec<Command>,
 ) {
     if std::mem::take(&mut state.trigger) {
-        ui.close_dialog("appearance");
-        ui.close_dialog("quick_open");
+        close_other_dialogs(ui, Some("all_tabs"));
         ui.open_dialog("all_tabs");
     }
     if tabs.is_empty() && ui.is_dialog_open("all_tabs") {
@@ -1236,9 +1319,7 @@ pub fn show_path_prompt_dialog(
     locale: Locale,
 ) -> Option<PathPromptSubmit> {
     if std::mem::take(&mut state.trigger) {
-        ui.close_dialog("all_tabs");
-        ui.close_dialog("quick_open");
-        ui.close_dialog("appearance");
+        close_other_dialogs(ui, Some("path_prompt"));
         ui.open_dialog("path_prompt");
     }
     let kind = state.kind.clone()?;
@@ -1329,6 +1410,7 @@ pub fn show_delete_confirm_dialog(
     locale: Locale,
 ) -> Option<PathBuf> {
     if std::mem::take(&mut state.trigger) {
+        close_other_dialogs(ui, Some("delete_confirm"));
         ui.open_dialog("delete_confirm");
     }
     let target = state.target.clone()?;

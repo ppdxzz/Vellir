@@ -320,7 +320,7 @@ pub fn paint_mermaid(frame: &mut Frame<'_>, rect: Rect, clip: Rect, source: &str
     }
 }
 
-fn compute_flow_layers(n: usize, edges: &[FlowEdge]) -> Vec<usize> {
+pub(crate) fn compute_flow_layers(n: usize, edges: &[FlowEdge]) -> Vec<usize> {
     let mut layer = vec![0usize; n];
     // Relax longest-path layers (bounded to avoid infinite loops on cycles).
     for _ in 0..n {

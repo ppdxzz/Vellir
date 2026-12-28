@@ -1,6 +1,7 @@
 //! Publishing-grade pagination, CJK Kinsoku line-breaking, repeated-header multi-page tables,
 //! vector Mermaid/Math layout, and two-pass TOC generation.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -12,9 +13,11 @@ use crate::export::fonts::{FontMeasurer, FontStyle};
 use crate::i18n::Locale;
 use crate::markdown::{CalloutKind, TableAlign};
 use crate::math::{MathNode, format_latex_inline, parse_display_math};
-use crate::mermaid::{FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage};
+use crate::mermaid::{
+    FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage, compute_flow_layers,
+};
 use crate::syntax::{highlight_line, token_color_with_palette};
-use crate::theme::ThemeSpec;
+use crate::theme::{ThemeSpec, callout_accent_color};
 
 use super::{
     ExportImageCache, LinkDest, PdfOp, PdfPlan, PlannedBookmark, PlannedLink, PlannedPage,
@@ -31,7 +34,7 @@ const CAPTION_FONT_SIZE: f32 = 8.5;
 pub(crate) fn layout_document(
     doc: &ExportDoc,
     opts: &ExportOptions,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     current_file: Option<&Path>,
     workspace_dir: Option<&Path>,
 ) -> PdfPlan {
@@ -124,7 +127,7 @@ fn build_toc_pages(
     margin_top: f32,
     margin_bottom: f32,
     anchors: &HashMap<String, (usize, f32)>,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
 ) -> Vec<PlannedPage> {
     let content_w = (page_w - margin_x * 2.0).max(120.0);
     let max_y = page_h - margin_bottom;
@@ -175,6 +178,7 @@ fn build_toc_pages(
         let row_h = if is_top { 22.0 } else { 19.0 };
         if y + row_h > max_y && !ops.is_empty() {
             pages.push(PlannedPage {
+                bg_ops: Vec::new(),
                 ops: std::mem::take(&mut ops),
                 links: std::mem::take(&mut links),
                 section_header: Some(toc_title.to_owned()),
@@ -254,6 +258,7 @@ fn build_toc_pages(
 
     if !ops.is_empty() {
         pages.push(PlannedPage {
+            bg_ops: Vec::new(),
             ops,
             links,
             section_header: Some(toc_title.to_owned()),
@@ -264,7 +269,7 @@ fn build_toc_pages(
 }
 
 fn truncate_text(
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     style: FontStyle,
     text: &str,
     font_size: f32,
@@ -312,7 +317,13 @@ struct WrappedLine {
     ascent: f32,
 }
 
-struct LayoutCtx<'a> {
+type LayoutOutput = (
+    Vec<PlannedPage>,
+    HashMap<String, (usize, f32)>,
+    Vec<PlannedBookmark>,
+);
+
+struct LayoutCtx<'a, 'f> {
     page_w: f32,
     page_h: f32,
     margin_x: f32,
@@ -323,9 +334,10 @@ struct LayoutCtx<'a> {
     current_file: Option<&'a Path>,
     workspace_dir: Option<&'a Path>,
     images: &'a mut ExportImageCache,
-    measurer: &'a mut FontMeasurer,
+    measurer: &'a mut FontMeasurer<'f>,
 
     pages: Vec<PlannedPage>,
+    cur_bg_ops: Vec<PdfOp>,
     cur_ops: Vec<PdfOp>,
     cur_links: Vec<PlannedLink>,
     cur_section: Option<String>,
@@ -336,7 +348,7 @@ struct LayoutCtx<'a> {
     bookmarks: Vec<PlannedBookmark>,
 }
 
-impl<'a> LayoutCtx<'a> {
+impl<'a, 'f> LayoutCtx<'a, 'f> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         page_w: f32,
@@ -348,7 +360,7 @@ impl<'a> LayoutCtx<'a> {
         current_file: Option<&'a Path>,
         workspace_dir: Option<&'a Path>,
         images: &'a mut ExportImageCache,
-        measurer: &'a mut FontMeasurer,
+        measurer: &'a mut FontMeasurer<'f>,
     ) -> Self {
         Self {
             page_w,
@@ -363,6 +375,7 @@ impl<'a> LayoutCtx<'a> {
             images,
             measurer,
             pages: Vec::new(),
+            cur_bg_ops: Vec::new(),
             cur_ops: Vec::new(),
             cur_links: Vec::new(),
             cur_section: None,
@@ -396,6 +409,7 @@ impl<'a> LayoutCtx<'a> {
         }
         let header = self.page_section.take().or_else(|| self.cur_section.clone());
         self.pages.push(PlannedPage {
+            bg_ops: std::mem::take(&mut self.cur_bg_ops),
             ops: std::mem::take(&mut self.cur_ops),
             links: std::mem::take(&mut self.cur_links),
             section_header: header,
@@ -412,10 +426,11 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn finish(mut self) -> (Vec<PlannedPage>, HashMap<String, (usize, f32)>, Vec<PlannedBookmark>) {
-        if !self.cur_ops.is_empty() || self.pages.is_empty() {
+    fn finish(mut self) -> LayoutOutput {
+        if !self.cur_ops.is_empty() || !self.cur_bg_ops.is_empty() || self.pages.is_empty() {
             let header = self.page_section.take().or_else(|| self.cur_section.clone());
             self.pages.push(PlannedPage {
+                bg_ops: self.cur_bg_ops,
                 ops: self.cur_ops,
                 links: self.cur_links,
                 section_header: header,
@@ -423,6 +438,16 @@ impl<'a> LayoutCtx<'a> {
             });
         }
         (self.pages, self.anchors, self.bookmarks)
+    }
+
+    fn prepend_page_bg_ops(&mut self, page_idx: usize, mut ops: Vec<PdfOp>) {
+        let target = if page_idx < self.pages.len() {
+            &mut self.pages[page_idx].bg_ops
+        } else {
+            &mut self.cur_bg_ops
+        };
+        ops.append(target);
+        *target = ops;
     }
 
     fn line_height(&self, font_size: f32) -> f32 {
@@ -457,27 +482,30 @@ impl<'a> LayoutCtx<'a> {
             color: self.theme.ui.border,
         });
 
+        let max_key_w = entries
+            .iter()
+            .map(|(k, _)| self.measurer.measure_text(FontStyle::Bold, k, 9.0))
+            .fold(0.0f32, f32::max);
+        let key_col_w = (max_key_w + 14.0).clamp(64.0, (w * 0.34).max(80.0));
+        let key_text_max_w = (key_col_w - 10.0).max(36.0);
+        let val_text_max_w = (w - pad_x * 2.0 - key_col_w).max(40.0);
+
         let (asc, _) = self.measurer.metrics(FontStyle::Regular, 9.0);
         let mut ry = top + pad_y;
         for (k, v) in entries {
             let baseline = ry + asc + 1.0;
+            let key_label = truncate_text(self.measurer, FontStyle::Bold, k, 9.0, key_text_max_w);
             self.cur_ops.push(PdfOp::Text {
                 x: x + pad_x,
                 baseline_y: baseline,
-                text: k.clone(),
+                text: key_label,
                 style: FontStyle::Bold,
                 font_size: 9.0,
                 color: self.theme.ui.muted_foreground,
             });
-            let val = truncate_text(
-                self.measurer,
-                FontStyle::Regular,
-                v,
-                9.0,
-                (w - pad_x * 2.0 - 82.0).max(40.0),
-            );
+            let val = truncate_text(self.measurer, FontStyle::Regular, v, 9.0, val_text_max_w);
             self.cur_ops.push(PdfOp::Text {
-                x: x + pad_x + 80.0,
+                x: x + pad_x + key_col_w,
                 baseline_y: baseline,
                 text: val,
                 style: FontStyle::Regular,
@@ -872,7 +900,7 @@ impl<'a> LayoutCtx<'a> {
             }
             let avail_w = (max_w - 20.0).max(40.0);
             let scale = if raw_total_w > avail_w {
-                (avail_w / raw_total_w).clamp(0.55, 1.0)
+                (avail_w / raw_total_w).clamp(0.35, 1.0)
             } else {
                 1.0
             };
@@ -942,9 +970,10 @@ impl<'a> LayoutCtx<'a> {
     }
 
     fn layout_mermaid(&mut self, source: &str, diagram: &MermaidDiagram, x: f32, max_w: f32) {
+        let max_page_h = (self.max_y() - self.margin_top - 12.0).max(160.0);
         match diagram {
             MermaidDiagram::Flowchart { dir, nodes, edges } if !nodes.is_empty() => {
-                let h = measure_mermaid_pdf_height(diagram);
+                let h = measure_mermaid_pdf_height(diagram, max_page_h);
                 self.ensure_space(h + 10.0);
                 let top = self.y;
                 self.cur_ops.push(PdfOp::FillRect {
@@ -982,7 +1011,7 @@ impl<'a> LayoutCtx<'a> {
                 participants,
                 messages,
             } if !participants.is_empty() => {
-                let h = measure_mermaid_pdf_height(diagram);
+                let h = measure_mermaid_pdf_height(diagram, max_page_h);
                 self.ensure_space(h + 10.0);
                 let top = self.y;
                 self.cur_ops.push(PdfOp::FillRect {
@@ -1027,7 +1056,6 @@ impl<'a> LayoutCtx<'a> {
         let inner_w = (max_w - 12.0).max(60.0);
         let start_page = self.current_page_idx();
         let start_y = self.y;
-        let start_op_idx = self.cur_ops.len();
 
         self.layout_blocks(inner, inner_indent, inner_w, depth + 1);
 
@@ -1068,15 +1096,7 @@ impl<'a> LayoutCtx<'a> {
                     radius: 1.0,
                     color: bar_color,
                 };
-                let insert_at = if p == start_page { start_op_idx } else { 0 };
-                if p < self.pages.len() {
-                    let target = &mut self.pages[p].ops;
-                    let pos = insert_at.min(target.len());
-                    target.insert(pos, op);
-                } else {
-                    let pos = insert_at.min(self.cur_ops.len());
-                    self.cur_ops.insert(pos, op);
-                }
+                self.prepend_page_bg_ops(p, vec![op]);
             }
         }
         self.y += 4.0;
@@ -1091,7 +1111,7 @@ impl<'a> LayoutCtx<'a> {
         max_w: f32,
         depth: usize,
     ) {
-        let accent = callout_accent(kind, self.opts.theme_is_dark);
+        let accent = callout_accent_color(kind, self.theme.ui);
         let bg = blend_tint(self.theme.ui.background, accent, 0.08);
         let card_x = self.margin_x + indent;
         let pad_x = 12.0;
@@ -1102,7 +1122,6 @@ impl<'a> LayoutCtx<'a> {
         self.ensure_space(pad_y * 2.0 + title_h + 18.0);
         let start_page = self.current_page_idx();
         let start_y = self.y;
-        let start_op_idx = self.cur_ops.len();
 
         let (asc, _) = self.measurer.metrics(FontStyle::Bold, 9.8);
         self.y += pad_y;
@@ -1171,17 +1190,7 @@ impl<'a> LayoutCtx<'a> {
                 radius: 1.5,
                 color: accent,
             };
-            let insert_at = if p == start_page { start_op_idx } else { 0 };
-            if p < self.pages.len() {
-                let target = &mut self.pages[p].ops;
-                let pos = insert_at.min(target.len());
-                target.insert(pos, bar_op);
-                target.insert(pos, bg_op);
-            } else {
-                let pos = insert_at.min(self.cur_ops.len());
-                self.cur_ops.insert(pos, bar_op);
-                self.cur_ops.insert(pos, bg_op);
-            }
+            self.prepend_page_bg_ops(p, vec![bg_op, bar_op]);
         }
         self.y += 8.0;
     }
@@ -1764,13 +1773,13 @@ impl<'a> LayoutCtx<'a> {
                     if w > max_w && text.chars().count() > 1 {
                         // Split oversized inline code spans so narrow table cells never overflow.
                         let budget = (max_w - 6.0).max(code_size);
-                        let mut chunk = String::new();
+                        let mut start = 0usize;
                         let mut cw_acc = 0.0f32;
-                        for ch in text.chars() {
+                        for (byte_idx, ch) in text.char_indices() {
                             let ch_w = self.measurer.char_width(FontStyle::Mono, ch, code_size);
-                            if cw_acc + ch_w > budget && !chunk.is_empty() {
+                            if cw_acc + ch_w > budget && byte_idx > start {
                                 atoms.push(InlineAtom::Piece {
-                                    text: std::mem::take(&mut chunk),
+                                    text: Cow::Borrowed(&text[start..byte_idx]),
                                     width: cw_acc + 6.0,
                                     style: FontStyle::Mono,
                                     font_size: code_size,
@@ -1784,14 +1793,14 @@ impl<'a> LayoutCtx<'a> {
                                     no_break_before: false,
                                     no_break_after: false,
                                 });
+                                start = byte_idx;
                                 cw_acc = 0.0;
                             }
-                            chunk.push(ch);
                             cw_acc += ch_w;
                         }
-                        if !chunk.is_empty() {
+                        if start < text.len() {
                             atoms.push(InlineAtom::Piece {
-                                text: chunk,
+                                text: Cow::Borrowed(&text[start..]),
                                 width: cw_acc + 6.0,
                                 style: FontStyle::Mono,
                                 font_size: code_size,
@@ -1808,7 +1817,7 @@ impl<'a> LayoutCtx<'a> {
                         }
                     } else {
                         atoms.push(InlineAtom::Piece {
-                            text: text.clone(),
+                            text: Cow::Borrowed(text.as_str()),
                             width: w,
                             style: FontStyle::Mono,
                             font_size: code_size,
@@ -1831,7 +1840,7 @@ impl<'a> LayoutCtx<'a> {
                         .measure_text(FontStyle::Math, &formatted, font_size);
                     let highlight = style.highlight.then_some(self.theme.highlight_bg);
                     atoms.push(InlineAtom::Piece {
-                        text: formatted,
+                        text: Cow::Owned(formatted),
                         width: w,
                         style: FontStyle::Math,
                         font_size,
@@ -1851,7 +1860,7 @@ impl<'a> LayoutCtx<'a> {
                     let text = format!("[{label}]");
                     let w = self.measurer.measure_text(FontStyle::Italic, &text, font_size);
                     atoms.push(InlineAtom::Piece {
-                        text,
+                        text: Cow::Owned(text),
                         width: w,
                         style: FontStyle::Italic,
                         font_size,
@@ -1869,7 +1878,7 @@ impl<'a> LayoutCtx<'a> {
                 InlineRun::SoftBreak => {
                     let w = self.measurer.char_width(FontStyle::Regular, ' ', font_size);
                     atoms.push(InlineAtom::Piece {
-                        text: " ".to_owned(),
+                        text: Cow::Borrowed(" "),
                         width: w,
                         style: FontStyle::Regular,
                         font_size,
@@ -1904,16 +1913,17 @@ impl<'a> LayoutCtx<'a> {
 
 fn parse_link_dest(url: &str) -> LinkDest {
     if let Some(anchor) = url.strip_prefix('#') {
+        let decoded = crate::images::percent_decode(anchor);
         let mut dummy = HashMap::new();
-        LinkDest::InternalAnchor(crate::export::doc::unique_heading_slug(anchor, &mut dummy))
+        LinkDest::InternalAnchor(crate::export::doc::unique_heading_slug(&decoded, &mut dummy))
     } else {
         LinkDest::External(url.to_owned())
     }
 }
 
-enum InlineAtom {
+enum InlineAtom<'s> {
     Piece {
-        text: String,
+        text: Cow<'s, str>,
         width: f32,
         style: FontStyle,
         font_size: f32,
@@ -1931,9 +1941,9 @@ enum InlineAtom {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tokenize_text_into_atoms(
-    measurer: &mut FontMeasurer,
-    text: &str,
+fn tokenize_text_into_atoms<'s>(
+    measurer: &mut FontMeasurer<'_>,
+    text: &'s str,
     max_w: f32,
     style: FontStyle,
     font_size: f32,
@@ -1943,15 +1953,15 @@ fn tokenize_text_into_atoms(
     strike: bool,
     underline: bool,
     link: Option<LinkDest>,
-    out: &mut Vec<InlineAtom>,
+    out: &mut Vec<InlineAtom<'s>>,
 ) {
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut iter = text.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
         if ch == ' ' || ch == '\t' {
             let s = if ch == '\t' { "    " } else { " " };
             let w = measurer.measure_text(style, s, font_size);
             out.push(InlineAtom::Piece {
-                text: s.to_owned(),
+                text: Cow::Borrowed(s),
                 width: w,
                 style,
                 font_size,
@@ -1967,12 +1977,12 @@ fn tokenize_text_into_atoms(
             });
             continue;
         }
-        // CJK or punctuation becomes individual atoms for crisp CJK line breaking + Kinsoku.
+        // CJK or punctuation becomes individual zero-allocation slices for crisp CJK Kinsoku.
         if is_cjk_or_breakable_char(ch) {
-            let s = ch.to_string();
+            let end = byte_idx + ch.len_utf8();
             let w = measurer.char_width(style, ch, font_size);
             out.push(InlineAtom::Piece {
-                text: s,
+                text: Cow::Borrowed(&text[byte_idx..end]),
                 width: w,
                 style,
                 font_size,
@@ -1988,29 +1998,31 @@ fn tokenize_text_into_atoms(
             });
             continue;
         }
-        // Group Latin/numeric word until whitespace, CJK, or breakable punctuation.
-        let mut word = String::new();
-        word.push(ch);
+        // Group Latin/numeric word as a borrowed slice until whitespace, CJK, or breakable punctuation.
+        let mut word_end = byte_idx + ch.len_utf8();
+        let mut char_count = 1usize;
         let mut ends_no_break_after = is_kinsoku_no_end(ch);
         let starts_no_break_before = is_kinsoku_no_start(ch);
-        while let Some(&next) = chars.peek() {
+        while let Some(&(next_idx, next)) = iter.peek() {
             if next == ' ' || next == '\t' || is_cjk_or_breakable_char(next) {
                 break;
             }
-            word.push(next);
+            word_end = next_idx + next.len_utf8();
+            char_count += 1;
             ends_no_break_after = is_kinsoku_no_end(next);
-            chars.next();
+            iter.next();
             if next == '-' || next == '/' {
                 break;
             }
         }
-        let w = measurer.measure_text(style, &word, font_size);
-        if w > max_w && word.chars().count() > 1 {
+        let word = &text[byte_idx..word_end];
+        let w = measurer.measure_text(style, word, font_size);
+        if w > max_w && char_count > 1 {
             // Split oversized unbroken tokens (e.g. long URLs inside narrow table cells) by character.
-            for sub_ch in word.chars() {
+            for (rel_idx, sub_ch) in word.char_indices() {
                 let cw = measurer.char_width(style, sub_ch, font_size);
                 out.push(InlineAtom::Piece {
-                    text: sub_ch.to_string(),
+                    text: Cow::Borrowed(&word[rel_idx..rel_idx + sub_ch.len_utf8()]),
                     width: cw,
                     style,
                     font_size,
@@ -2027,7 +2039,7 @@ fn tokenize_text_into_atoms(
             }
         } else {
             out.push(InlineAtom::Piece {
-                text: word,
+                text: Cow::Borrowed(word),
                 width: w,
                 style,
                 font_size,
@@ -2064,8 +2076,8 @@ fn is_kinsoku_no_end(ch: char) -> bool {
     matches!(ch, '（' | '《' | '【' | '「' | '『' | '“' | '‘')
 }
 
-struct PendingAtom {
-    text: String,
+struct PendingAtom<'s> {
+    text: Cow<'s, str>,
     width: f32,
     style: FontStyle,
     font_size: f32,
@@ -2079,17 +2091,17 @@ struct PendingAtom {
     no_break_after: bool,
 }
 
-fn pack_atoms_into_lines(
-    atoms: Vec<InlineAtom>,
+fn pack_atoms_into_lines<'s>(
+    atoms: Vec<InlineAtom<'s>>,
     max_w: f32,
     line_h: f32,
     ascent: f32,
 ) -> Vec<WrappedLine> {
     let mut lines = Vec::new();
-    let mut cur: Vec<PendingAtom> = Vec::new();
+    let mut cur: Vec<PendingAtom<'s>> = Vec::new();
     let mut cur_w = 0.0f32;
 
-    let flush_line = |cur: &mut Vec<PendingAtom>, cur_w: &mut f32, lines: &mut Vec<WrappedLine>| {
+    let flush_line = |cur: &mut Vec<PendingAtom<'s>>, cur_w: &mut f32, lines: &mut Vec<WrappedLine>| {
         while cur.last().is_some_and(|a| a.is_space) {
             if let Some(sp) = cur.pop() {
                 *cur_w = (*cur_w - sp.width).max(0.0);
@@ -2116,7 +2128,7 @@ fn pack_atoms_into_lines(
                 pieces.push(LinePiece {
                     x_offset: x,
                     width: atom.width,
-                    text: atom.text,
+                    text: atom.text.into_owned(),
                     style: atom.style,
                     font_size: atom.font_size,
                     color: atom.color,
@@ -2166,11 +2178,12 @@ fn pack_atoms_into_lines(
                     // 1) If incoming atom cannot start a line (e.g. `。`), pull the previous atom onto next line.
                     // 2) If previous atom cannot end a line (e.g. `（`), pull it onto next line too.
                     let mut carried = Vec::new();
-                    if no_break_before && cur.len() > 1 {
-                        if let Some(prev) = cur.pop() {
-                            cur_w = (cur_w - prev.width).max(0.0);
-                            carried.push(prev);
-                        }
+                    if no_break_before
+                        && cur.len() > 1
+                        && let Some(prev) = cur.pop()
+                    {
+                        cur_w = (cur_w - prev.width).max(0.0);
+                        carried.push(prev);
                     }
                     while cur.len() > 1 && cur.last().is_some_and(|a| a.no_break_after) {
                         if let Some(prev) = cur.pop() {
@@ -2220,7 +2233,7 @@ fn links_eq(a: &Option<LinkDest>, b: &Option<LinkDest>) -> bool {
 }
 
 fn wrap_code_segments(
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     segments: &[(String, Color)],
     max_w: f32,
     font_size: f32,
@@ -2394,26 +2407,6 @@ fn emit_callout_vector_icon(
     }
 }
 
-pub(crate) fn callout_accent(kind: CalloutKind, is_dark: bool) -> Color {
-    if is_dark {
-        match kind {
-            CalloutKind::Note => Color::hex(0x6b93ff),
-            CalloutKind::Tip => Color::hex(0x42b883),
-            CalloutKind::Important => Color::hex(0xc084fc),
-            CalloutKind::Warning => Color::hex(0xf59e0b),
-            CalloutKind::Caution => Color::hex(0xf87171),
-        }
-    } else {
-        match kind {
-            CalloutKind::Note => Color::hex(0x2f5bea),
-            CalloutKind::Tip => Color::hex(0x16a34a),
-            CalloutKind::Important => Color::hex(0x9333ea),
-            CalloutKind::Warning => Color::hex(0xd97706),
-            CalloutKind::Caution => Color::hex(0xdc2626),
-        }
-    }
-}
-
 fn blend_tint(bg: Color, accent: Color, t: f32) -> Color {
     let mix = |a: f32, b: f32| a * (1.0 - t) + b * t;
     Color {
@@ -2424,7 +2417,8 @@ fn blend_tint(bg: Color, accent: Color, t: f32) -> Color {
     }
 }
 
-fn measure_mermaid_pdf_height(diagram: &MermaidDiagram) -> f32 {
+fn measure_mermaid_pdf_height(diagram: &MermaidDiagram, max_page_h: f32) -> f32 {
+    let cap = max_page_h.min(540.0);
     match diagram {
         MermaidDiagram::Flowchart { dir, nodes, edges } => {
             let layers = compute_flow_layers(nodes.len(), edges);
@@ -2435,38 +2429,21 @@ fn measure_mermaid_pdf_height(diagram: &MermaidDiagram) -> f32 {
             }
             let max_in_layer = per_layer.into_iter().max().unwrap_or(1);
             match dir {
-                FlowDir::TopDown => (max_layer as f32 * 58.0 + 28.0).clamp(90.0, 420.0),
-                FlowDir::LeftRight => (max_in_layer as f32 * 50.0 + 36.0).clamp(96.0, 340.0),
+                FlowDir::TopDown => (max_layer as f32 * 58.0 + 28.0).clamp(90.0, cap),
+                FlowDir::LeftRight => (max_in_layer as f32 * 50.0 + 36.0).clamp(96.0, cap.min(420.0)),
             }
         }
         MermaidDiagram::Sequence { messages, .. } => {
-            (72.0 + messages.len() as f32 * 32.0).clamp(96.0, 420.0)
+            (72.0 + messages.len() as f32 * 32.0).clamp(96.0, cap)
         }
         MermaidDiagram::Unsupported(_) => 48.0,
     }
 }
 
-fn compute_flow_layers(n: usize, edges: &[FlowEdge]) -> Vec<usize> {
-    let mut layer = vec![0usize; n];
-    for _ in 0..n {
-        let mut changed = false;
-        for e in edges {
-            if e.from != e.to && layer[e.to] <= layer[e.from] {
-                layer[e.to] = (layer[e.from] + 1).min(n.saturating_sub(1));
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    layer
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_flowchart_ops(
     ops: &mut Vec<PdfOp>,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     theme: ThemeSpec,
     rx: f32,
     ry: f32,
@@ -2487,21 +2464,27 @@ fn emit_flowchart_ops(
 
     let mut rects = vec![(0.0f32, 0.0f32, 0.0f32, 0.0f32); nodes.len()];
     let pad = 14.0;
+    let inner_w = (rw - pad * 2.0).max(40.0);
+    let inner_h = (rh - pad * 2.0).max(40.0);
 
     match dir {
         FlowDir::TopDown => {
-            let row_h = ((rh - pad * 2.0) / num_layers as f32).clamp(40.0, 64.0);
+            let row_h = (inner_h / num_layers as f32).min(64.0);
+            let total_h = row_h * num_layers as f32;
+            let start_y = ry + pad + (inner_h - total_h) * 0.5;
             for (li, group) in groups.iter().enumerate() {
                 let count = group.len().max(1);
-                let slot_w = (rw - pad * 2.0) / count as f32;
-                let cy = ry + pad + row_h * (li as f32 + 0.5);
+                let slot_w = inner_w / count as f32;
+                let cy = start_y + row_h * (li as f32 + 0.5);
+                let max_nw = (slot_w - 8.0).max(20.0);
+                let max_nh = (row_h - 8.0).max(16.0);
                 for (gi, &ni) in group.iter().enumerate() {
                     let tw = measurer.measure_text(FontStyle::Regular, &nodes[ni].label, font_size);
-                    let nw = (tw + 20.0).clamp(58.0, (slot_w - 12.0).max(58.0));
+                    let nw = (tw + 20.0).min(max_nw).max(max_nw.min(58.0));
                     let nh = if nodes[ni].shape == NodeShape::Diamond {
-                        30.0
+                        30.0_f32.min(max_nh)
                     } else {
-                        26.0
+                        26.0_f32.min(max_nh)
                     };
                     let cx = rx + pad + slot_w * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
@@ -2509,15 +2492,19 @@ fn emit_flowchart_ops(
             }
         }
         FlowDir::LeftRight => {
-            let col_w = ((rw - pad * 2.0) / num_layers as f32).clamp(76.0, 170.0);
+            let col_w = (inner_w / num_layers as f32).min(170.0);
+            let total_w = col_w * num_layers as f32;
+            let start_x = rx + pad + (inner_w - total_w) * 0.5;
+            let max_nw = (col_w - 14.0).max(20.0);
             for (li, group) in groups.iter().enumerate() {
                 let count = group.len().max(1);
-                let slot_h = (rh - pad * 2.0) / count as f32;
-                let cx = rx + pad + col_w * (li as f32 + 0.5);
+                let slot_h = inner_h / count as f32;
+                let cx = start_x + col_w * (li as f32 + 0.5);
+                let max_nh = (slot_h - 8.0).max(16.0);
                 for (gi, &ni) in group.iter().enumerate() {
                     let tw = measurer.measure_text(FontStyle::Regular, &nodes[ni].label, font_size);
-                    let nw = (tw + 18.0).clamp(54.0, (col_w - 18.0).max(54.0));
-                    let nh = 26.0;
+                    let nw = (tw + 18.0).min(max_nw).max(max_nw.min(54.0));
+                    let nh = 26.0_f32.min(max_nh);
                     let cy = ry + pad + slot_h * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }
@@ -2662,7 +2649,7 @@ fn emit_flowchart_ops(
 #[allow(clippy::too_many_arguments)]
 fn emit_sequence_ops(
     ops: &mut Vec<PdfOp>,
-    measurer: &mut FontMeasurer,
+    measurer: &mut FontMeasurer<'_>,
     theme: ThemeSpec,
     rx: f32,
     ry: f32,
@@ -2672,22 +2659,21 @@ fn emit_sequence_ops(
     messages: &[SeqMessage],
 ) {
     let font_size = 9.0;
-    let msg_size = 8.4;
     let (asc, desc) = measurer.metrics(FontStyle::Bold, font_size);
-    let (_, mdesc) = measurer.metrics(FontStyle::Regular, msg_size);
 
     let pad_x = 16.0;
     let count = participants.len();
     let slot_w = (rw - pad_x * 2.0) / count as f32;
     let header_y = ry + 10.0;
     let header_h = 24.0;
+    let max_bw = (slot_w - 8.0).max(24.0);
     let mut xs = Vec::with_capacity(count);
 
     for (i, name) in participants.iter().enumerate() {
         let cx = rx + pad_x + slot_w * (i as f32 + 0.5);
         xs.push(cx);
         let tw = measurer.measure_text(FontStyle::Bold, name, font_size);
-        let bw = (tw + 16.0).clamp(52.0, (slot_w - 8.0).max(52.0));
+        let bw = (tw + 16.0).min(max_bw).max(max_bw.min(52.0));
         let bx = cx - bw * 0.5;
         ops.push(PdfOp::FillRect {
             x: bx,
@@ -2728,21 +2714,31 @@ fn emit_sequence_ops(
         });
     }
 
+    // Fit all messages strictly within the card bounds `[ry, ry + rh]`.
+    let body_top = header_y + header_h + 8.0;
+    let body_h = (ry + rh - 12.0 - body_top).max(16.0);
+    let msg_count = messages.len().max(1) as f32;
+    let msg_step = (body_h / msg_count).min(32.0);
+    let msg_size = (msg_step * 0.42).clamp(5.5, 8.4);
+    let (_, mdesc) = measurer.metrics(FontStyle::Regular, msg_size);
+
     for (mi, msg) in messages.iter().enumerate() {
         let (Some(&x0), Some(&x1)) = (xs.get(msg.from), xs.get(msg.to)) else {
             continue;
         };
-        let y = header_y + header_h + 24.0 + mi as f32 * 32.0;
+        let y = body_top + msg_step * (mi as f32 + 0.65);
         if (x0 - x1).abs() < 1.0 {
             continue;
         }
         emit_arrow(ops, (x0, y), (x1, y), theme.ui.accent, msg.dashed);
         if !msg.label.is_empty() {
-            let lw = measurer.measure_text(FontStyle::Regular, &msg.label, msg_size);
+            let max_lbl_w = ((x1 - x0).abs() - 10.0).max(24.0);
+            let lbl = truncate_text(measurer, FontStyle::Regular, &msg.label, msg_size, max_lbl_w);
+            let lw = measurer.measure_text(FontStyle::Regular, &lbl, msg_size);
             ops.push(PdfOp::Text {
                 x: (x0 + x1) * 0.5 - lw * 0.5,
-                baseline_y: y - 4.0 - mdesc,
-                text: msg.label.clone(),
+                baseline_y: y - 3.5 - mdesc,
+                text: lbl,
                 style: FontStyle::Regular,
                 font_size: msg_size,
                 color: theme.ui.foreground,
@@ -2781,5 +2777,133 @@ fn emit_arrow(ops: &mut Vec<PdfOp>, from: (f32, f32), to: (f32, f32), color: Col
             fill: Some(color),
             stroke: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::doc::parse_export_doc;
+    use crate::export::fonts::{FontMeasurer, PdfFontSet};
+    use crate::theme::BuiltinTheme;
+
+    fn plan_for(md: &str, opts: &ExportOptions) -> PdfPlan {
+        let doc = parse_export_doc("Test", md);
+        let fonts = PdfFontSet::global().expect("system fonts");
+        let mut measurer = FontMeasurer::new(&fonts);
+        layout_document(&doc, opts, &mut measurer, None, None)
+    }
+
+    #[test]
+    fn mermaid_diagrams_stay_strictly_within_page_and_card_bounds() {
+        let mut md = String::from("```mermaid\nsequenceDiagram\n");
+        for i in 0..20 {
+            let from = format!("Svc{}", i % 5);
+            let to = format!("Svc{}", (i + 1) % 5);
+            md.push_str(&format!("  {from}->>{to}: message payload number {i}\n"));
+        }
+        md.push_str("```\n\n```mermaid\nflowchart LR\n");
+        for i in 0..9 {
+            md.push_str(&format!("  N{i}[Step {i}] --> N{}[Step {}]\n", i + 1, i + 1));
+        }
+        md.push_str("```\n\n```mermaid\nflowchart TD\n");
+        for i in 0..12 {
+            md.push_str(&format!("  T{i}[Stage {i}] --> T{}[Stage {}]\n", i + 1, i + 1));
+        }
+        md.push_str("```\n");
+
+        let opts = ExportOptions::default();
+        let plan = plan_for(&md, &opts);
+        let min_x = plan.margin_x - 1.0;
+        let max_x = plan.page_w - plan.margin_x + 1.0;
+        let min_y = plan.margin_top - 1.0;
+        let max_y = plan.page_h - plan.margin_bottom + 1.0;
+
+        for (pi, page) in plan.pages.iter().enumerate() {
+            for op in &page.ops {
+                match op {
+                    PdfOp::FillRect { x, y, w, h, .. } | PdfOp::StrokeRect { x, y, w, h, .. } => {
+                        assert!(
+                            *x >= min_x && *x + *w <= max_x,
+                            "page {pi}: rect x={x}..{} outside [{min_x}, {max_x}]",
+                            *x + *w
+                        );
+                        assert!(
+                            *y >= min_y && *y + *h <= max_y,
+                            "page {pi}: rect y={y}..{} outside [{min_y}, {max_y}]",
+                            *y + *h
+                        );
+                    }
+                    PdfOp::Line { x0, y0, x1, y1, .. } => {
+                        assert!(
+                            *x0 >= min_x && *x0 <= max_x && *x1 >= min_x && *x1 <= max_x,
+                            "page {pi}: line x={x0}..{x1} outside [{min_x}, {max_x}]"
+                        );
+                        assert!(
+                            *y0 >= min_y && *y0 <= max_y && *y1 >= min_y && *y1 <= max_y,
+                            "page {pi}: line y={y0}..{y1} outside [{min_y}, {max_y}]"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frontmatter_long_keys_never_overlap_values() {
+        let md = "---\nlast_modified_timestamp_utc: 2026-12-28T20:00:00Z\nauthor: Vellir\n---\n\n正文\n";
+        let opts = ExportOptions {
+            include_frontmatter: true,
+            ..ExportOptions::default()
+        };
+        let fonts = PdfFontSet::global().expect("system fonts");
+        let mut measurer = FontMeasurer::new(&fonts);
+        let doc = parse_export_doc("FM", md);
+        let plan = layout_document(&doc, &opts, &mut measurer, None, None);
+
+        let texts: Vec<(f32, f32, &str, FontStyle, f32)> = plan.pages[0]
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PdfOp::Text {
+                    x,
+                    baseline_y,
+                    text,
+                    style,
+                    font_size,
+                    ..
+                } => Some((*x, *baseline_y, text.as_str(), *style, *font_size)),
+                _ => None,
+            })
+            .collect();
+        // First two text ops are the first frontmatter row's key and value on the same baseline.
+        let (kx, ky, kt, ks, ksz) = texts[0];
+        let (vx, vy, _, _, _) = texts[1];
+        assert!((ky - vy).abs() < 0.5);
+        let kw = measurer.measure_text(ks, kt, ksz);
+        assert!(
+            kx + kw + 4.0 <= vx,
+            "frontmatter key '{kt}' end ({}) overlaps value x ({vx})",
+            kx + kw
+        );
+    }
+
+    #[test]
+    fn callout_bg_uses_bg_layer_and_percent_encoded_anchor_resolves() {
+        let md = "# 第一章\n\n> [!NOTE] 提示\n> 内容\n\n[跳回](#%E7%AC%AC%E4%B8%80%E7%AB%A0)\n";
+        let opts = ExportOptions {
+            theme_spec: BuiltinTheme::Vue.spec(),
+            ..ExportOptions::default()
+        };
+        let plan = plan_for(md, &opts);
+        assert!(
+            plan.pages[0].bg_ops.len() >= 2,
+            "callout background and accent bar should be in bg_ops"
+        );
+        let has_internal_link = plan.pages[0].links.iter().any(|l| {
+            matches!(&l.target, LinkDest::InternalAnchor(slug) if plan.anchors.contains_key(slug))
+        });
+        assert!(has_internal_link, "percent-encoded CJK anchor should resolve to heading anchor");
     }
 }

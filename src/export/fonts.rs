@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use krilla::Data;
 use krilla::text::Font as KrillaFont;
@@ -67,28 +67,36 @@ impl LoadedFace {
 
     /// Parses a zero-copy `ttf_parser::Face` view from the cached bytes.
     #[inline]
-    fn ttf_face(&self) -> Option<ttf_parser::Face<'_>> {
+    pub(crate) fn ttf_face(&self) -> Option<ttf_parser::Face<'_>> {
         ttf_parser::Face::parse(&self.bytes, self.index).ok()
     }
 }
 
-/// Global immutable font catalog shared across PDF exports.
+/// Immutable font catalog shared across concurrent PDF exports and released when idle.
 pub struct PdfFontSet {
     pub faces: Vec<LoadedFace>,
     /// Ordered fallback chains of indices into `faces` for each `FontStyle`.
     chains: [Vec<usize>; FontStyle::COUNT],
 }
 
-static GLOBAL_FONT_SET: OnceLock<Result<Arc<PdfFontSet>, String>> = OnceLock::new();
+static ACTIVE_FONT_SET: Mutex<Weak<PdfFontSet>> = Mutex::new(Weak::new());
 
 impl PdfFontSet {
-    /// Returns the process-wide cached system font set, initializing it lazily on first PDF export.
+    /// Returns a shared system font set for the duration of an export.
+    ///
+    /// Uses a `Weak` cache so concurrent exports share one loaded catalog while idle memory
+    /// (typically 25–60 MB of system `.ttc` archives) is returned to the OS as soon as the export
+    /// finishes, and transient discovery failures are never permanently cached.
     pub fn global() -> io::Result<Arc<Self>> {
-        let res = GLOBAL_FONT_SET.get_or_init(|| Self::discover().map(Arc::new));
-        match res {
-            Ok(set) => Ok(Arc::clone(set)),
-            Err(msg) => Err(io::Error::other(msg.clone())),
+        let mut guard = ACTIVE_FONT_SET
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.upgrade() {
+            return Ok(existing);
         }
+        let discovered = Self::discover().map(Arc::new).map_err(io::Error::other)?;
+        *guard = Arc::downgrade(&discovered);
+        Ok(discovered)
     }
 
     /// Line ascent/descent ratios for the primary face of `style`.
@@ -118,9 +126,11 @@ impl PdfFontSet {
 }
 
 /// Per-export fast font measurer and fallback splitter.
-/// Uses an O(1) ASCII table plus a char HashMap so measuring long documents is nearly free.
-pub struct FontMeasurer {
-    fonts: Arc<PdfFontSet>,
+/// Pre-parses OpenType table directories once per face and uses an O(1) ASCII table plus
+/// a char HashMap so measuring long CJK documents requires zero per-character `Face::parse` calls.
+pub struct FontMeasurer<'a> {
+    fonts: &'a PdfFontSet,
+    ttf_faces: Vec<Option<ttf_parser::Face<'a>>>,
     /// ASCII fast-path: `(face_idx, advance_in_em)` per `FontStyle`.
     ascii: [[Option<(usize, f32)>; 128]; FontStyle::COUNT],
     /// Non-ASCII cache: `(FontStyle, char) -> (face_idx, advance_in_em)`.
@@ -135,10 +145,12 @@ pub struct FontRun<'a> {
     pub width: f32,
 }
 
-impl FontMeasurer {
-    pub fn new(fonts: Arc<PdfFontSet>) -> Self {
+impl<'a> FontMeasurer<'a> {
+    pub fn new(fonts: &'a PdfFontSet) -> Self {
+        let ttf_faces = fonts.faces.iter().map(LoadedFace::ttf_face).collect();
         Self {
             fonts,
+            ttf_faces,
             ascii: [[None; 128]; FontStyle::COUNT],
             non_ascii: HashMap::with_capacity(512),
         }
@@ -189,12 +201,12 @@ impl FontMeasurer {
     }
 
     /// Splits `text` into contiguous runs served by the same fallback face.
-    pub fn split_runs<'a>(
+    pub fn split_runs<'s>(
         &mut self,
         style: FontStyle,
-        text: &'a str,
+        text: &'s str,
         font_size: f32,
-    ) -> Vec<FontRun<'a>> {
+    ) -> Vec<FontRun<'s>> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -239,11 +251,11 @@ impl FontMeasurer {
     fn lookup_char_uncached(&self, style: FontStyle, ch: char) -> (usize, f32) {
         let chain = &self.fonts.chains[style as usize];
         for &face_idx in chain {
-            let face = &self.fonts.faces[face_idx];
-            if let Some(ttf) = face.ttf_face()
+            if let Some(ttf) = self.ttf_faces.get(face_idx).and_then(|f| f.as_ref())
                 && let Some(gid) = ttf.glyph_index(ch)
                 && gid.0 != 0
             {
+                let face = &self.fonts.faces[face_idx];
                 let adv = ttf
                     .glyph_hor_advance(gid)
                     .map(|a| a as f32 / face.units_per_em)
@@ -279,7 +291,8 @@ pub fn is_wide_cjk(ch: char) -> bool {
 
 #[derive(Default)]
 struct FontCatalogBuilder {
-    file_cache: HashMap<PathBuf, Arc<Vec<u8>>>,
+    file_cache: HashMap<PathBuf, Option<Arc<Vec<u8>>>>,
+    match_cache: HashMap<(PathBuf, bool, bool, String), Option<u32>>,
     faces: Vec<LoadedFace>,
     face_map: HashMap<(PathBuf, u32), usize>,
     chains: [Vec<usize>; FontStyle::COUNT],
@@ -288,12 +301,11 @@ struct FontCatalogBuilder {
 impl FontCatalogBuilder {
     fn read_file(&mut self, path: &Path) -> Option<Arc<Vec<u8>>> {
         if let Some(cached) = self.file_cache.get(path) {
-            return Some(Arc::clone(cached));
+            return cached.as_ref().map(Arc::clone);
         }
-        let bytes = std::fs::read(path).ok()?;
-        let arc = Arc::new(bytes);
-        self.file_cache.insert(path.to_path_buf(), Arc::clone(&arc));
-        Some(arc)
+        let loaded = std::fs::read(path).ok().map(Arc::new);
+        self.file_cache.insert(path.to_path_buf(), loaded.clone());
+        loaded
     }
 
     fn push_face_to(&mut self, style: FontStyle, path: &Path, index: u32) -> bool {
@@ -328,7 +340,17 @@ impl FontCatalogBuilder {
         want_italic: bool,
         preferred_substrings: &[&str],
     ) -> bool {
+        let cache_key = (
+            path.to_path_buf(),
+            want_bold,
+            want_italic,
+            preferred_substrings.join("\x1f"),
+        );
+        if let Some(&cached_idx) = self.match_cache.get(&cache_key) {
+            return cached_idx.is_some_and(|idx| self.push_face_to(style, path, idx));
+        }
         let Some(bytes) = self.read_file(path) else {
+            self.match_cache.insert(cache_key, None);
             return false;
         };
         let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
@@ -385,8 +407,10 @@ impl FontCatalogBuilder {
             }
         }
 
-        if let Some((_, best_idx)) = best {
-            self.push_face_to(style, path, best_idx)
+        let best_idx = best.map(|(_, idx)| idx);
+        self.match_cache.insert(cache_key, best_idx);
+        if let Some(idx) = best_idx {
+            self.push_face_to(style, path, idx)
         } else {
             false
         }
@@ -396,19 +420,23 @@ impl FontCatalogBuilder {
         if self.faces.is_empty() {
             return Err("未找到可用的系统字体以生成 PDF".to_owned());
         }
+        // Ensure Regular is always populated before other styles inherit from it.
+        if self.chains[FontStyle::Regular as usize].is_empty() {
+            self.chains[FontStyle::Regular as usize].push(0);
+        }
         // Ensure every style has a complete fallback chain inheriting from Regular.
         let regular_chain = self.chains[FontStyle::Regular as usize].clone();
-        for style_idx in 0..FontStyle::COUNT {
+        for (style_idx, chain) in self.chains.iter_mut().enumerate() {
             if style_idx == FontStyle::Regular as usize {
                 continue;
             }
             for &face_idx in &regular_chain {
-                if !self.chains[style_idx].contains(&face_idx) {
-                    self.chains[style_idx].push(face_idx);
+                if !chain.contains(&face_idx) {
+                    chain.push(face_idx);
                 }
             }
-            if self.chains[style_idx].is_empty() {
-                self.chains[style_idx].push(0);
+            if chain.is_empty() {
+                chain.push(0);
             }
         }
         Ok(PdfFontSet {
@@ -573,5 +601,54 @@ fn load_linux_fonts(b: &mut FontCatalogBuilder) {
     ];
     for (style, path, bold, italic) in candidates {
         b.push_matching_face(style, Path::new(path), bold, italic, &[]);
+    }
+
+    // Fallback directory scan for non-Debian distros (Fedora, Arch, NixOS, user fonts).
+    if b.faces.is_empty() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::from("/usr/share/fonts"), 0)];
+        if let Some(home) = std::env::var_os("HOME") {
+            stack.push((PathBuf::from(home).join(".local/share/fonts"), 0));
+        }
+        let mut visited = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 4 || visited > 256 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > 256 {
+                    break;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push((path, depth + 1));
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name.contains("mono") {
+                    b.push_matching_face(FontStyle::Mono, &path, false, false, &[]);
+                } else {
+                    b.push_matching_face(FontStyle::Regular, &path, false, false, &[]);
+                    b.push_matching_face(FontStyle::Bold, &path, true, false, &[]);
+                }
+                if b.faces.len() >= 4 {
+                    return;
+                }
+            }
+        }
     }
 }

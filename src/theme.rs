@@ -11,6 +11,18 @@ use std::path::Path;
 use cpui::{Appearance, Color, Theme};
 
 use crate::i18n::Locale;
+use crate::markdown::CalloutKind;
+
+/// Unified accent color for Obsidian / GitHub Callouts across editor, PDF, and HTML export.
+pub fn callout_accent_color(kind: CalloutKind, theme: Theme) -> Color {
+    match kind {
+        CalloutKind::Note => theme.accent,
+        CalloutKind::Tip => theme.success,
+        CalloutKind::Important => Color::hex(0xa855f7),
+        CalloutKind::Warning => theme.warning,
+        CalloutKind::Caution => theme.danger,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinTheme {
