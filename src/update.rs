@@ -259,7 +259,7 @@ fn check_latest_release(prefer_website_first: bool) -> Result<UpdateCheckOutcome
         fetch_latest_from_github().or_else(|_| fetch_latest_from_website())?
     };
     if is_newer_version(&latest, CURRENT_VERSION) {
-        let release = release::fetch_signed_release(&latest).map(Box::new);
+        let release = release::fetch_signed_release(&latest, prefer_website_first).map(Box::new);
         Ok(UpdateCheckOutcome::UpdateAvailable { latest, release })
     } else {
         Ok(UpdateCheckOutcome::UpToDate)
@@ -372,15 +372,15 @@ mod winhttp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 版本查询和包下载共享系统代理策略及连接、收发超时。
-    pub(super) fn open_session() -> Result<Handle, UpdateCheckError> {
+    /// 版本查询和包下载共享系统代理策略，按场景配置连接与收包超时。
+    pub(super) fn open_session(connect_ms: i32, receive_ms: i32) -> Result<Handle, UpdateCheckError> {
         let agent = to_wide(concat!("Vellir/", env!("CARGO_PKG_VERSION")));
         // 代理配置由系统提供，用户代理字符串在整个调用期间有效。
         unsafe {
             let session = [WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY].into_iter()
                 .find_map(|proxy| Handle::new(WinHttpOpen(agent.as_ptr(), proxy, null(), null(), 0)))
                 .ok_or(UpdateCheckError::Network)?;
-            if WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 6_000) == 0 {
+            if WinHttpSetTimeouts(session.0, connect_ms, connect_ms, 4_000, receive_ms) == 0 {
                 return Err(UpdateCheckError::Network);
             }
             Ok(session)
@@ -393,7 +393,7 @@ mod winhttp {
         let path = to_wide(WEBSITE_VERSION_PATH);
 
         unsafe {
-            let session = open_session()?;
+            let session = open_session(4_000, 6_000)?;
             let connect = Handle::new(WinHttpConnect(
                 session.0,
                 host.as_ptr(),
@@ -466,7 +466,7 @@ mod winhttp {
         let path = to_wide(RELEASES_LATEST_PATH);
 
         unsafe {
-            let session = open_session()?;
+            let session = open_session(4_000, 6_000)?;
             let connect = Handle::new(WinHttpConnect(
                 session.0,
                 host.as_ptr(),

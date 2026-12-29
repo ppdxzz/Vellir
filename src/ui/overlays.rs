@@ -1551,9 +1551,7 @@ pub fn show_update_dialog(
     let Some(latest) = state.latest_version.as_deref() else {
         return UpdateDialogDecision::None;
     };
-    if !ui.is_dialog_open("update_available") {
-        return UpdateDialogDecision::None;
-    }
+    let open = ui.is_dialog_open("update_available");
 
     let s = locale.strings();
     let theme = spec.ui.with_radius(8);
@@ -1575,8 +1573,10 @@ pub fn show_update_dialog(
     ui.with_theme(panel, |ui| {
         ui.dialog("update_available").children(|ui| {
             ui.with_theme(theme, |ui| {
+                let win_h = ui.window_size().1;
+                let compact = win_h > 0.0 && win_h < 540.0;
                 let tint = Gradient::linear(110.0, theme.accent.alpha(0.11), theme.success.alpha(0.08)).via(spec.elevated);
-                let header_height = (ui.window_size().1 - 292.0).clamp(76.0, 106.0);
+                let header_height = (win_h - 372.0).clamp(84.0, 106.0);
                 ui.stack().w_fill().h(header_height).rounded_t(16).bg_gradient(tint).overflow_hidden().children(|ui| {
                     ui.custom_area(UPDATE_LOGO_TAG, Sizing::FILL, Sizing::FILL).revision(theme_rev).pointer_events_none().response();
                     ui.column().fill().pl(102).pr(52).justify_center().gap(8).children(|ui| {
@@ -1596,7 +1596,8 @@ pub fn show_update_dialog(
                     });
                 });
                 ui.separator();
-                ui.column().w_fill().px(28).pt(20).pb(18).gap(14).children(|ui| {
+                let (pt, pb) = if compact { (16, 14) } else { (20, 18) };
+                ui.column().w_fill().px(28).pt(pt).pb(pb).gap(14).children(|ui| {
                     if !state.notes.is_empty() || matches!(state.phase, UpdatePhase::Available) {
                         ui.row().w_fill().items_center().children(|ui| {
                             ui.text(s.update_notes).text_size(15).font_bold().text_color(spec.heading);
@@ -1612,10 +1613,10 @@ pub fn show_update_dialog(
                     show_update_status(ui, state, locale, spec);
                 });
                 ui.separator();
-                let (px, py, gap) = if ui.window_size().0 < 510.0 || ui.window_size().1 < 410.0 { (12, 10, 6) } else { (20, 16, 10) };
+                let (px, py, gap) = if compact { (18, 12, 8) } else { (20, 16, 10) };
                 ui.row().w_fill().px(px).py(py).gap(gap).items_center().rounded_b(16).bg(theme.surface.alpha(0.66)).children(|ui| {
                     // 下载完成时换一组按钮标识，避免“后台下载”的松开事件误触安装。
-                    let action = ui.key(std::mem::discriminant(&state.phase), |ui| show_update_actions(ui, state, locale));
+                    let action = ui.key(std::mem::discriminant(&state.phase), |ui| show_update_actions(ui, state, locale, open));
                     if action != UpdateDialogDecision::None {
                         decision = action;
                     }
@@ -1623,7 +1624,7 @@ pub fn show_update_dialog(
             });
         });
     });
-    if ui.dialog_dismissed("update_available") {
+    if open && ui.dialog_dismissed("update_available") {
         decision = dismiss;
     }
     if !matches!(decision, UpdateDialogDecision::None | UpdateDialogDecision::Start) {
@@ -1768,7 +1769,7 @@ fn show_update_status(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Locale
 }
 
 /// 按当前阶段提供下载、取消或重启入口，只有主动确认才能安装。
-fn show_update_actions(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Locale) -> UpdateDialogDecision {
+fn show_update_actions(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Locale, open: bool) -> UpdateDialogDecision {
     let s = locale.strings();
     let mut action = UpdateDialogDecision::None;
     match state.phase {
@@ -1788,13 +1789,10 @@ fn show_update_actions(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Local
                 let website = (s.btn_download_website, UpdateDialogDecision::DownloadWebsite);
                 let github = (s.btn_download_github, UpdateDialogDecision::DownloadGitHub);
                 let (primary, secondary) = if locale == Locale::ZhCn { (website, github) } else { (github, website) };
-                let narrow = ui.window_size().0 < 510.0;
-                let extra = if narrow { ui.button(secondary.0) } else { ui.button(secondary.0).icon_end(IconName::ExternalLink) };
-                if extra.outline().clicked() {
+                if ui.button(secondary.0).icon_end(IconName::ExternalLink).outline().clicked() {
                     action = secondary.1;
                 }
-                let preferred = if narrow { ui.button(primary.0) } else { ui.button(primary.0).icon(IconName::Download) };
-                if preferred.primary().clicked() {
+                if ui.button(primary.0).icon(IconName::Download).primary().clicked() {
                     action = primary.1;
                 }
             }
@@ -1815,23 +1813,37 @@ fn show_update_actions(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Local
             }
         }
         UpdatePhase::Ready => {
+            if ui.button(s.btn_skip_version).ghost().small().clicked() {
+                action = UpdateDialogDecision::Skip;
+            }
             ui.spacer();
             if ui.button(s.btn_later).outline().clicked() {
                 action = UpdateDialogDecision::Hide;
             }
-            // 按钮控件也会接收回车，先消费按键以免下载结束时误触安装。
-            ui.take_key(Key::Enter);
+            // 按钮控件也会接收回车，仅在弹窗打开时消费按键以免下载结束误触安装，淡出期不吞掉按键。
+            if open {
+                ui.take_key(Key::Enter);
+            }
             if ui.button(s.btn_update_install).icon(IconName::Refresh).primary().clicked() {
                 action = UpdateDialogDecision::Install;
             }
         }
         UpdatePhase::Failed(_) => {
+            let manual = if locale == Locale::ZhCn {
+                UpdateDialogDecision::DownloadWebsite
+            } else {
+                UpdateDialogDecision::DownloadGitHub
+            };
             ui.spacer();
-            if ui.button(s.btn_update_manual).icon_end(IconName::ExternalLink).outline().clicked() {
-                action = UpdateDialogDecision::DownloadGitHub;
-            }
-            if ui.button(s.btn_update_retry).icon(IconName::Refresh).primary().clicked() {
-                action = UpdateDialogDecision::Start;
+            if state.can_install {
+                if ui.button(s.btn_update_manual).icon_end(IconName::ExternalLink).outline().clicked() {
+                    action = manual;
+                }
+                if ui.button(s.btn_update_retry).icon(IconName::Refresh).primary().clicked() {
+                    action = UpdateDialogDecision::Start;
+                }
+            } else if ui.button(s.btn_update_manual).icon_end(IconName::ExternalLink).primary().clicked() {
+                action = manual;
             }
         }
     }
@@ -1840,7 +1852,7 @@ fn show_update_actions(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Local
 
 /// 将发布说明排成悬挂缩进的条目，给固定的标题、状态提示和操作栏预留空间。
 fn show_update_notes(ui: &mut Ui<'_>, notes: &[String], spec: ThemeSpec) {
-    let max_height = (ui.window_size().1 - 322.0).clamp(56.0, 220.0);
+    let max_height = (ui.window_size().1 - 332.0).clamp(56.0, 220.0);
     ui.scroll().w_fill().max_h(max_height).scrollbar(cpui::Scrollbar::Auto).pr(12).gap(10).children(|ui| {
         for note in notes {
             ui.row().w_fill().items_start().gap(10).children(|ui| {
@@ -2027,4 +2039,69 @@ fn update_dialog_preserves_hidden_download_until_explicit_install() {
     assert_ne!(app.1, UpdateDialogDecision::Install);
     click(&mut ctx, &mut screen, &mut app, "重启并安装");
     assert_eq!(app.1, UpdateDialogDecision::Install);
+}
+
+/// 最小窗口下长说明与两行错误均不触发外层二次滚动，失败手动入口按语言匹配并隐藏无效重试。
+#[cfg(test)]
+#[test]
+fn update_dialog_min_window_layout_and_failed_manual_actions() {
+    use cpui::{App, Context, Offscreen, accesskit::Role};
+    use crate::theme::BuiltinTheme;
+
+    struct Preview(UpdateDialogState, Locale, UpdateDialogDecision);
+
+    impl App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let action = show_update_dialog(ui, &mut self.0, self.1, BuiltinTheme::Paper.spec(), 1);
+            if action != UpdateDialogDecision::None {
+                self.2 = action;
+            }
+        }
+    }
+
+    let long_notes = vec!["编辑体验：修复多标签页关闭时的保存确认问题。".repeat(3); 12];
+    for locale in [Locale::ZhCn, Locale::En] {
+        let two_line_err = "Download failed because the target installation directory is currently not writable. Please download manually.";
+        for (can_install, phase) in [
+            (false, UpdatePhase::Available),
+            (true, UpdatePhase::Downloading { received: 5_242_880, total: 10_485_760 }),
+            (true, UpdatePhase::Ready),
+            (false, UpdatePhase::Failed(two_line_err.to_owned())),
+        ] {
+            let mut state = UpdateDialogState::default();
+            state.open("9.9.9".to_owned());
+            state.can_install = can_install;
+            state.date = "2026-12-29".to_owned();
+            state.notes = long_notes.clone();
+            state.phase = phase;
+            let mut app = Preview(state, locale, UpdateDialogDecision::None);
+            let mut ctx = Context::new(BuiltinTheme::Paper.spec().ui);
+            let mut screen = Offscreen::new(680.0, 460.0, 1.0).unwrap();
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            let tree = ctx.accessibility();
+            let dlg = tree.nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).unwrap();
+            // 最小窗口 460px 减去上下 16px 边距与 2px 边框上限为 426px，避免出现嵌套滚动。
+            assert!(dlg.y1 - dlg.y0 <= 426.0, "弹窗高度超限 ({locale:?}): {:.1}", dlg.y1 - dlg.y0);
+            for (_, node) in &tree.nodes {
+                if node.role() == Role::Button {
+                    let b = node.bounds().unwrap();
+                    assert!(b.x0 >= dlg.x0 && b.x1 <= dlg.x1 && b.y0 >= dlg.y0 && b.y1 <= dlg.y1, "按钮 {:?} 越界: {b:?} vs {dlg:?}", node.label());
+                }
+            }
+            if matches!(app.0.phase, UpdatePhase::Failed(_)) && !can_install {
+                assert!(!tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some(locale.strings().btn_update_retry)));
+                let manual = tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some(locale.strings().btn_update_manual)).and_then(|(_, n)| n.bounds()).unwrap();
+                ctx.input.pointer = Some(((manual.x0 + manual.x1) as f32 * 0.5, (manual.y0 + manual.y1) as f32 * 0.5));
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                ctx.frame(&mut screen, &mut app);
+                ctx.input.released = true;
+                ctx.input.down = false;
+                ctx.frame(&mut screen, &mut app);
+                let expected = if locale == Locale::ZhCn { UpdateDialogDecision::DownloadWebsite } else { UpdateDialogDecision::DownloadGitHub };
+                assert_eq!(app.2, expected);
+            }
+        }
+    }
 }

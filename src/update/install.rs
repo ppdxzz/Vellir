@@ -96,6 +96,32 @@ impl Restart {
     }
 }
 
+/// 确认当前运行的是正式安装包且安装目录可写，提前避免无效的「立即更新」提示。
+pub fn can_install() -> bool {
+    let Ok(target) = install_target() else {
+        return false;
+    };
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(parent.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 })
+    }
+    #[cfg(windows)]
+    {
+        tempfile::tempfile_in(parent).is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = parent;
+        false
+    }
+}
+
 /// 定位正式安装包，禁止替换开发构建或网络位置的程序。
 fn install_target() -> io::Result<PathBuf> {
     #[cfg(any(target_os = "macos", windows))]
@@ -105,7 +131,7 @@ fn install_target() -> io::Result<PathBuf> {
         return Ok(exe.ancestors().nth(3).unwrap().to_owned());
     }
     #[cfg(windows)]
-    if exe.ends_with("Vellir.exe") && crate::workspace::is_local_path(&exe) {
+    if exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Vellir.exe")) && crate::workspace::is_local_path(&exe) {
         return Ok(exe);
     }
     Err(io::ErrorKind::Unsupported.into())

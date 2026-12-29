@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 只从 GitHub 发起请求，允许发布站点跳转到 HTTPS 文件服务器。
-pub(super) fn fetch(url: &str, limit: u64, timeout_secs: u64, cancel: &AtomicBool, consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn fetch(url: &str, limit: u64, connect_secs: u64, timeout_secs: u64, cancel: &AtomicBool, consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
     if !url.starts_with("https://github.com/") {
         return Err(ErrorKind::InvalidInput.into());
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(ErrorKind::Interrupted.into());
     }
-    download(url, limit, timeout_secs, cancel, consume)?;
+    download(url, limit, connect_secs, timeout_secs, cancel, consume)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ErrorKind::Interrupted.into());
     }
@@ -43,7 +43,7 @@ fn read_body(mut limit: u64, timeout_secs: u64, cancel: &AtomicBool, mut consume
 
 /// 用可超时的本地流接收 curl 正文，断流时也能响应取消并回收子进程。
 #[cfg(unix)]
-fn download(url: &str, limit: u64, timeout_secs: u64, cancel: &AtomicBool, consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+fn download(url: &str, limit: u64, connect_secs: u64, timeout_secs: u64, cancel: &AtomicBool, consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -51,11 +51,12 @@ fn download(url: &str, limit: u64, timeout_secs: u64, cancel: &AtomicBool, consu
 
     let (mut reader, writer) = UnixStream::pair()?;
     reader.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let speed_time = timeout_secs.min(12);
     // 禁用用户 curl 配置，最终状态码单独写到 stderr，避免混入二进制正文。
     let mut child = Command::new("/usr/bin/curl")
         .args([
             "-q", "-fsL", "--proto", "=https", "--max-redirs", "5",
-            "--connect-timeout", "6", "--max-time", &timeout_secs.to_string(), "--speed-limit", "1", "--speed-time", "12",
+            "--connect-timeout", &connect_secs.to_string(), "--max-time", &timeout_secs.to_string(), "--speed-limit", "1", "--speed-time", &speed_time.to_string(),
             "-A", concat!("Vellir/", env!("CARGO_PKG_VERSION")), "-w", "%{stderr}%{http_code}", url,
         ])
         .stdin(Stdio::null())
@@ -74,17 +75,19 @@ fn download(url: &str, limit: u64, timeout_secs: u64, cancel: &AtomicBool, consu
     Ok(())
 }
 
-/// 复用版本检查的 WinHTTP 会话配置和句柄管理，仅读取成功响应。
+/// 复用版本检查的 WinHTTP 会话配置和句柄管理，按用途设置连接与收包超时。
 #[cfg(windows)]
-fn download(url: &str, limit: u64, timeout_secs: u64, cancel: &AtomicBool, consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+fn download(url: &str, limit: u64, connect_secs: u64, timeout_secs: u64, cancel: &AtomicBool, consume: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Networking::WinHttp::*;
     use super::winhttp::{Handle, open_session, to_wide};
 
     let host = to_wide(super::GITHUB_HOST);
     let path = to_wide(&url["https://github.com".len()..]);
+    let connect_ms = (connect_secs.min(60) * 1_000) as i32;
+    let receive_ms = (timeout_secs.min(12) * 1_000) as i32;
     unsafe {
-        let session = open_session().map_err(|_| Error::last_os_error())?;
+        let session = open_session(connect_ms, receive_ms).map_err(|_| Error::last_os_error())?;
         let connect = Handle::new(WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)).ok_or_else(Error::last_os_error)?;
         let request = Handle::new(WinHttpOpenRequest(connect.0, null(), path.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE)).ok_or_else(Error::last_os_error)?;
         if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {

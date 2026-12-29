@@ -2026,7 +2026,15 @@ impl VellirApp {
 
     /// 手动检查更新；若后台静默检查正在进行则直接复用并升级为手动提示。
     fn start_manual_update_check(&mut self, waker: cpui::Waker) {
-        if self.download_job.is_some() || self.prepared_update.is_some() {
+        if let Some(job) = &self.download_job {
+            job.set_visible(true);
+            if let UpdatePhase::Downloading { received, .. } = &mut self.update_dialog.phase {
+                *received = job.received();
+            }
+            self.update_dialog.trigger = true;
+            return;
+        }
+        if self.prepared_update.is_some() {
             self.update_dialog.trigger = true;
             return;
         }
@@ -2074,11 +2082,11 @@ impl VellirApp {
                     && self.config.skipped_update_version.as_deref() == Some(latest.as_str());
                 if !skipped {
                     self.update_dialog.open(latest);
-                    self.update_package = release.map(|release| {
-                        self.update_dialog.can_install = true;
+                    self.update_package = release.and_then(|release| {
+                        self.update_dialog.can_install = release.can_install;
                         self.update_dialog.notes = release.notes;
                         self.update_dialog.date = release.date;
-                        release.package
+                        release.can_install.then_some(release.package)
                     });
                 }
             }
@@ -2199,17 +2207,19 @@ impl VellirApp {
         false
     }
 
-    /// 下载过程中允许收起弹窗，完成时再提示用户，安装始终需要单独确认。
+    /// 下载过程中允许收起弹窗，后台静默写入进度零唤醒，完成时再提示用户。
     fn poll_download(&mut self, ui: &Ui<'_>) {
-        let Some(event) = self.download_job.as_ref().and_then(DownloadJob::poll) else {
+        let Some(job) = self.download_job.as_ref() else {
+            return;
+        };
+        let open = ui.is_dialog_open("update_available") || self.update_dialog.trigger;
+        if open && let UpdatePhase::Downloading { received, .. } = &mut self.update_dialog.phase {
+            *received = job.received();
+        }
+        let Some(event) = job.poll(open) else {
             return;
         };
         match event {
-            DownloadEvent::Progress(bytes) => {
-                if let UpdatePhase::Downloading { received, .. } = &mut self.update_dialog.phase {
-                    *received = bytes;
-                }
-            }
             DownloadEvent::Verifying => self.update_dialog.phase = UpdatePhase::Verifying,
             DownloadEvent::Finished(result) => {
                 self.download_job = None;
@@ -2235,7 +2245,13 @@ impl VellirApp {
                 self.config.save();
             }
             UpdateDialogDecision::Later | UpdateDialogDecision::Cancel => {}
-            UpdateDialogDecision::None | UpdateDialogDecision::Hide => return,
+            UpdateDialogDecision::None => return,
+            UpdateDialogDecision::Hide => {
+                if let Some(job) = &self.download_job {
+                    job.set_visible(false);
+                }
+                return;
+            }
             UpdateDialogDecision::Start => {
                 if let Some(package) = &self.update_package && self.download_job.is_none() {
                     match DownloadJob::start(package.clone(), ui.waker()) {
@@ -2260,6 +2276,7 @@ impl VellirApp {
             }
         }
         self.download_job = None;
+        self.prepared_update = None;
         self.update_package = None;
         self.update_dialog = UpdateDialogState::default();
     }
@@ -2268,6 +2285,10 @@ impl VellirApp {
     fn fail_download(&mut self, err: std::io::Error) {
         use std::io::ErrorKind;
         let zh = self.config.locale == crate::i18n::Locale::ZhCn;
+        if matches!(err.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::Unsupported) {
+            self.update_dialog.can_install = false;
+            self.update_package = None;
+        }
         let message = match err.kind() {
             ErrorKind::InvalidData => if zh { "更新包校验失败，已停止安装。" } else { "Package verification failed. Installation stopped." },
             ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::Unsupported => if zh { "当前目录无法安装更新，请手动下载。" } else { "Can't update in this location. Download manually." },
@@ -2776,6 +2797,10 @@ impl App for VellirApp {
         }
 
         // Ensure any modal freshly triggered after layout opens immediately on the next frame.
+        let still_confirming = self.open_unsaved_dialog
+            || self.open_conflict_dialog
+            || ui.is_dialog_open("unsaved_changes")
+            || ui.is_dialog_open("external_conflict");
         if self.open_unsaved_dialog
             || self.open_conflict_dialog
             || self.open_appearance_dialog
@@ -2785,7 +2810,7 @@ impl App for VellirApp {
             || self.all_tabs.trigger
             || self.path_prompt.trigger
             || self.delete_confirm.trigger
-            || (self.update_dialog.trigger && !confirming && !any_modal_dialog_open(ui))
+            || (self.update_dialog.trigger && !still_confirming && !any_modal_dialog_open(ui))
         {
             ui.request_repaint();
         }
@@ -3874,5 +3899,52 @@ mod tests {
         click(&mut app, "保存");
         assert_eq!(app.restart.take().unwrap().paths, [dir.path().to_owned(), path.clone()]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    /// Ready 状态忽略版本会释放已下载包，取消确认弹窗当帧即重绘挂起的更新弹窗。
+    #[test]
+    fn ready_update_can_be_skipped_and_deferred_trigger_repaints_after_confirm_cancel() {
+        use cpui::accesskit::Role;
+
+        let mut app = test_app();
+        app.config.locale = crate::i18n::Locale::ZhCn;
+        app.update_dialog.open("999.0.0".to_owned());
+        app.update_dialog.phase = UpdatePhase::Ready;
+        app.prepared_update = Some(PreparedUpdate::for_dialog_test());
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        let click = |ctx: &mut cpui::Context, screen: &mut cpui::Offscreen, app: &mut VellirApp, label: &str| {
+            ctx.frame(screen, app);
+            ctx.frame(screen, app);
+            let tree = ctx.accessibility();
+            let rect = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(label)).and_then(|(_, node)| node.bounds()).unwrap_or_else(|| panic!("未找到按钮 {label}"));
+            ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 * 0.5, (rect.y0 + rect.y1) as f32 * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(screen, app);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(screen, app);
+        };
+
+        // 1. Ready 状态下点「忽略此版本」释放已下载包并持久化跳过版本。
+        click(&mut ctx, &mut screen, &mut app, "忽略此版本");
+        assert!(app.prepared_update.is_none());
+        assert!(app.update_dialog.latest_version.is_none());
+        assert_eq!(app.config.skipped_update_version.as_deref(), Some("999.0.0"));
+
+        // 2. 确认弹窗打开期间更新弹窗被挂起；取消确认弹窗后立即触发重绘并弹出更新弹窗。
+        app.editor.buffer.insert_text("草稿");
+        app.open_unsaved_dialog = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        app.update_dialog.open("999.1.0".to_owned());
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.update_dialog.trigger);
+        click(&mut ctx, &mut screen, &mut app, "取消");
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.update_dialog.trigger);
+        let tree = ctx.accessibility();
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("官网下载")));
     }
 }
