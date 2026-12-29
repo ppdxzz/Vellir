@@ -262,6 +262,7 @@ pub struct EditorView {
     font_scale: f32,
     outline_version: u64,
     outline: Arc<[OutlineItem]>,
+    outline_due: Option<Instant>,
     layout: LayoutCache,
     images: ImageStore,
     current_file: Option<PathBuf>,
@@ -308,6 +309,7 @@ impl EditorView {
             font_scale: 1.0,
             outline_version,
             outline,
+            outline_due: None,
             layout: LayoutCache::default(),
             images: ImageStore::default(),
             current_file: None,
@@ -647,7 +649,8 @@ impl EditorView {
         self.bump_paint();
     }
 
-    pub fn outline(&mut self) -> &[OutlineItem] {
+    /// 普通行编辑优先复用大纲，仅侧栏请求允许合并大文稿的全量重建。
+    fn refresh_outline(&mut self, sidebar: Option<&mut Ui<'_>>) {
         let ver = self.buffer.version();
         if self.outline_version != ver {
             // Fast path: if a single-line edit cannot affect any heading, skip cloning the full
@@ -688,27 +691,36 @@ impl EditorView {
                         });
                     if !may_affect_headings {
                         self.outline_version = ver;
-                        return &self.outline;
+                        self.outline_due = None;
+                        return;
                     }
                 }
             }
+            if let Some(ui) = sidebar && self.outline_version != 0 && self.buffer.len_bytes() >= 1024 * 1024 && !ui.input().pressed && !ui.input().released {
+                let now = Instant::now();
+                let due = *self.outline_due.get_or_insert_with(|| now + Duration::from_millis(120));
+                if now < due {
+                    ui.request_repaint_after(due - now);
+                    return;
+                }
+            }
+            self.outline_due = None;
             self.outline = extract_outline(&self.buffer.text()).into();
             self.outline_version = ver;
         }
-        &self.outline
     }
 
     pub fn outline_arc(&mut self) -> Arc<[OutlineItem]> {
-        let _ = self.outline();
+        self.refresh_outline(None);
         Arc::clone(&self.outline)
     }
 
-    pub fn active_outline_index(&mut self) -> Option<usize> {
+    /// 大文稿连续编辑时合并侧栏刷新，换文稿和点击跳转时立即使用最新大纲。
+    pub fn sidebar_outline(&mut self, ui: &mut Ui<'_>) -> (Arc<[OutlineItem]>, Option<usize>) {
         let (caret_line, _) = self.buffer.byte_to_line_col(self.buffer.caret());
-        let outline = self.outline();
-        outline
-            .partition_point(|item| item.line <= caret_line)
-            .checked_sub(1)
+        self.refresh_outline(Some(ui));
+        let active = self.outline.partition_point(|item| item.line <= caret_line).checked_sub(1);
+        (Arc::clone(&self.outline), active)
     }
 
     pub fn jump_to_line(&mut self, line_idx: usize) {
@@ -1000,4 +1012,45 @@ impl EditorView {
             self.scroll_y = (row.y - offset.max(1.0 - row.height)).clamp(0.0, self.max_scroll());
         }
     }
+
+    /// 标题跳转直接取当前版本，避免使用侧栏等待刷新时的旧行号。
+    pub fn outline(&mut self) -> &[OutlineItem] {
+        self.refresh_outline(None);
+        &self.outline
+    }
+}
+
+/// 合并大文稿的连续标题编辑，刷新到期或切换文稿时不得显示过期标题。
+#[test]
+fn large_outline_batches_edits_without_crossing_documents() {
+    struct Panel(EditorView);
+
+    impl cpui::App for Panel {
+        /// 仅触发侧栏所需的大纲查询，不测量正文。
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.sidebar_outline(ui);
+        }
+    }
+
+    let mut panel = Panel(EditorView::new(&format!("# A\n\n{}", "正文\n".repeat(150000)), Locale::ZhCn));
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut screen = cpui::Offscreen::new(300.0, 200.0, 1.0).unwrap();
+    panel.0.buffer.set_caret(3, false);
+    panel.0.buffer.insert_text("B");
+    ctx.frame(&mut screen, &mut panel);
+    assert_eq!(panel.0.outline[0].title, "A");
+    panel.0.buffer.insert_text("C");
+    panel.0.outline_due = Some(Instant::now());
+    ctx.frame(&mut screen, &mut panel);
+    assert_eq!(panel.0.outline[0].title, "ABC");
+    panel.0.buffer.insert_text("D");
+    ctx.frame(&mut screen, &mut panel);
+    ctx.input.pressed = true;
+    ctx.frame(&mut screen, &mut panel);
+    assert_eq!(panel.0.outline[0].title, "ABCD");
+    panel.0.buffer.insert_text("E");
+    ctx.frame(&mut screen, &mut panel);
+    panel.0.load_text("# 新文稿");
+    ctx.frame(&mut screen, &mut panel);
+    assert_eq!(panel.0.outline[0].title, "新文稿");
 }

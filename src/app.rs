@@ -425,10 +425,10 @@ impl VellirApp {
         self.last_edit_version = self.editor.buffer.version();
         self.sync_editor_paths();
         self.check_active_tab_disk_change();
-        let preserve_conflict_mtime = self
+        let preserve_conflict_stamp = self
             .active_session()
             .is_some_and(|s| s.external_conflict);
-        if preserve_conflict_mtime {
+        if preserve_conflict_stamp {
             let file = self.active_file_path().cloned();
             let _ = self.watcher.watch(file.as_deref());
         } else {
@@ -514,9 +514,9 @@ impl VellirApp {
 
     fn update_watch_target(&mut self) {
         let file = self.active_file_path().cloned();
-        let mtime = self.watcher.watch(file.as_deref());
+        let stamp = self.watcher.watch(file.as_deref());
         if let Some(sess) = self.active_session_mut() {
-            sess.last_known_mtime = mtime;
+            sess.last_known_stamp = stamp;
         }
     }
 
@@ -653,16 +653,16 @@ impl VellirApp {
         match read_document(&path) {
             Ok(content) => {
                 let reuse_active = self.tabs.active_is_pristine_untitled(&self.editor.buffer);
-                let mtime = self.watcher.watch(Some(&path));
+                let stamp = self.watcher.watch(Some(&path));
                 if reuse_active && let Some(tab) = self.tabs.active_tab_mut() {
                     let old_id = tab.id;
-                    *tab = TabSession::new_active_file(path.clone(), mtime);
+                    *tab = TabSession::new_active_file(path.clone(), stamp);
                     self.forget_tab_positions(old_id);
                     self.tabs.bump_revision();
                 } else {
                     self.stash_active_tab();
                     self.tabs
-                        .push_active(TabSession::new_active_file(path.clone(), mtime));
+                        .push_active(TabSession::new_active_file(path.clone(), stamp));
                 }
 
                 self.editor.load_text(&content);
@@ -793,9 +793,9 @@ impl VellirApp {
                 self.sidebar.note_disk_change(&self.workspace, &path);
                 self.editor.buffer.mark_saved();
                 let is_new_in_ws = self.workspace.contains_and_missing(&path);
-                let mtime = self.watcher.watch(Some(&path));
+                let stamp = self.watcher.watch(Some(&path));
                 if let Some(tab) = self.tabs.active_tab_mut() {
-                    tab.session.bind_file(path.clone(), mtime);
+                    tab.session.bind_file(path.clone(), stamp);
                     tab.title_override = None;
                     tab.is_guide = false;
                     self.tabs.bump_revision();
@@ -2240,8 +2240,7 @@ impl App for VellirApp {
             && self.sidebar.tab == SidebarTab::Outline
             && self.view == AppView::Editor
         {
-            let active = self.editor.active_outline_index();
-            let items = self.editor.outline_arc();
+            let (items, active) = self.editor.sidebar_outline(ui);
             (Some(items), active)
         } else {
             (None, None)
@@ -2999,12 +2998,12 @@ mod tests {
         assert!(app.open_file_path(file.clone()));
         app.editor.buffer.insert_text("私有草稿");
         let session = app.active_session_mut().unwrap();
-        session.last_known_mtime = Some(std::time::UNIX_EPOCH);
+        session.last_known_stamp = Some((std::time::UNIX_EPOCH, 0));
         session.external_conflict = true;
         let renamed = rename_entry(&file, "updated").unwrap();
         app.update_paths_after_rename(&file, &renamed, false);
         assert!(app.active_session().unwrap().external_conflict);
-        assert_eq!(app.active_session().unwrap().last_known_mtime, Some(std::time::UNIX_EPOCH));
+        assert_eq!(app.active_session().unwrap().last_known_stamp, Some((std::time::UNIX_EPOCH, 0)));
         app.active_session_mut().unwrap().external_conflict = false;
         assert!(app.active_session().unwrap().has_disk_conflict(&renamed));
         std::fs::remove_dir_all(dir).unwrap();
@@ -3637,5 +3636,94 @@ mod tests {
             }),
         });
         assert_eq!(app.update_dialog.latest_version.as_deref(), Some("9.9.9"));
+    }
+
+    /// 切换标签期间文件长度变化，即使时间戳不变也必须阻止直接保存。
+    #[test]
+    fn inactive_file_with_same_timestamp_keeps_disk_changes() {
+        let dir = std::env::temp_dir().join(format!("vellir-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "原文").unwrap();
+        let mut app = test_app();
+        assert!(app.open_file_path(path.clone()));
+        let (time, _) = app.active_session().unwrap().last_known_stamp.unwrap();
+        app.editor.buffer.insert_text("本地");
+        app.new_document_now();
+        std::fs::write(&path, "外部更新的正文").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), time);
+        app.mount_tab(0);
+        assert!(app.active_session().unwrap().external_conflict);
+        assert_eq!(app.editor.buffer.text(), "本地原文");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部更新的正文");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 即时预览按文本选区范围区分整篇替换、单格粘贴和多行表格粘贴。
+    #[test]
+    fn paste_respects_selection_and_table_boundaries() {
+        let doc = "文档开头\n\n| 姓名 | 金额 |\n| --- | --- |\n| 张三 | 500 |";
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        let mut app = test_app();
+        app.new_document_now();
+        for (paste, all, expected) in [
+            ("第一行\n第二行", true, "第一行\n第二行".to_owned()),
+            ("保留|竖线", true, "保留|竖线".to_owned()),
+            ("小王\n", false, doc.replace("张三", "小王")),
+            ("小王\r\n", false, doc.replace("张三", "小王")),
+            ("小王\r", false, doc.replace("张三", "小王")),
+            ("小王|李四\n", false, doc.replace("张三", "小王\\|李四")),
+            ("小王\t100\n李四\t200\n", false, doc.replace("张三 | 500", "小王 | 100 |\n| 李四 | 200")),
+        ] {
+            app.editor.load_text(doc);
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            if all {
+                ctx.input.push_key(Key::SelectAll);
+                ctx.frame(&mut screen, &mut app);
+                assert_eq!(app.editor.buffer.selected_text(), doc);
+            } else {
+                let pos = doc.find("张三").unwrap();
+                app.editor.buffer.set_selection(pos, pos + "张三".len());
+            }
+            ctx.input.text.push_str(paste);
+            ctx.input.shortcuts.push(Shortcut::command('v'));
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.editor.buffer.text(), expected, "{paste:?}");
+            assert!(app.editor.buffer.undo());
+            assert_eq!(app.editor.buffer.text(), doc);
+        }
+
+        // 文末为表格时，全选后按 Enter 应替换为换行、按 Tab 应缩进选中行，不能误操作表格。
+        app.editor.load_text(doc);
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_key(Key::SelectAll);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.buffer.text(), "\n");
+
+        app.editor.load_text(doc);
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_key(Key::SelectAll);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.push_key(Key::Tab);
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.editor.buffer.text().starts_with("  文档开头\n"));
+
+        // 单个单元格内选中文本后按 Tab 仍可连续跳转到下一格。
+        app.editor.load_text(doc);
+        app.editor.request_focus();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        let pos = doc.find("张三").unwrap();
+        app.editor.buffer.set_selection(pos, pos + "张三".len());
+        ctx.input.push_key(Key::Tab);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.buffer.selected_text(), "500");
     }
 }

@@ -517,13 +517,12 @@ impl EditorView {
         let baseline = ((row_h - raw_h) * 0.5 + metrics.ascent).round();
 
         let text_x = content_x + indent_px;
-        let right_pad = if matches!(
-            kind,
-            LineKind::CodeBlockLine { .. } | LineKind::MathBlockLine { .. }
-        ) {
-            18.0
-        } else {
-            0.0
+        let right_pad = match kind {
+            LineKind::CodeBlockLine { .. } | LineKind::MathBlockLine { .. } => 18.0,
+            LineKind::CalloutHeader { kind: ckind, .. } if self.mode == EditorMode::LivePreview => {
+                fonts.measure(font, ckind.icon_glyph()) + 8.0
+            }
+            _ => 0.0,
         };
         let wrap_width = (content_w - indent_px - right_pad).max(font.size);
 
@@ -2001,5 +2000,36 @@ mod tests {
         editor.buffer.set_caret(code_pos, false);
         editor.buffer.insert_text("\nlet c = 3;");
         compare_with_fresh(&mut editor, &fonts);
+    }
+
+    #[test]
+    fn narrow_callout_header_reserves_icon_width_on_first_row() {
+        let doc = "> [!NOTE] 这是一段在窄窗口下会折行的提示框标题文字用于检查首行不越界\n> 正文内容";
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let mut editor = EditorView::new(doc, Locale::ZhCn);
+        editor.viewport_size = (260.0, 400.0);
+        editor.ensure_layout(&fonts, 1.0);
+        let LineKind::CalloutHeader {
+            kind: ckind,
+            prefix_bytes,
+            ..
+        } = &editor.layout.line_kinds[0]
+        else {
+            panic!("expected CalloutHeader");
+        };
+        let first_row = &editor.layout.rows[0];
+        assert!(first_row.is_first_of_line);
+        assert!(!editor.is_last_row_of_line(first_row));
+        let start = first_row.byte_range.start.max(*prefix_bytes).min(first_row.byte_range.end);
+        let part = editor.layout.line_texts[0][start..first_row.byte_range.end].trim_start();
+        let drawn_end = first_row.text_x
+            + fonts.measure(first_row.font, ckind.icon_glyph())
+            + 8.0
+            + fonts.measure(first_row.font, part);
+        assert!(
+            drawn_end <= editor.layout.content_x + editor.layout.content_w + 0.5,
+            "drawn_end={drawn_end}, content_right={}",
+            editor.layout.content_x + editor.layout.content_w
+        );
     }
 }

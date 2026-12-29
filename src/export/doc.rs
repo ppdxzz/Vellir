@@ -18,7 +18,7 @@ use pulldown_cmark::{
     TagEnd,
 };
 
-use crate::markdown::{CalloutKind, TableAlign, frontmatter_byte_len, is_image_path_like};
+use crate::markdown::{CalloutKind, TableAlign, frontmatter_byte_len, is_closing_fence, is_image_path_like, parse_opening_fence};
 use crate::mermaid::{MermaidDiagram, parse_mermaid};
 
 const WIDTH_TITLE_PREFIX: &str = "\x1fvellir-w:";
@@ -182,14 +182,21 @@ pub fn unique_heading_slug(text: &str, counts: &mut HashMap<String, usize>) -> S
     if base.is_empty() {
         base.push_str("section");
     }
-    let count = counts.entry(base.clone()).or_insert(0);
-    let slug = if *count == 0 {
-        base
-    } else {
-        format!("{base}-{}", *count)
-    };
-    *count += 1;
-    slug
+    // 标题自身可能已经带有数字后缀，生成的完整锚点也要登记。
+    let mut next = counts.get(&base).copied().unwrap_or(0);
+    if next == 0 {
+        counts.insert(base.clone(), 1);
+        return base;
+    }
+    loop {
+        let slug = format!("{base}-{next}");
+        next += 1;
+        if !counts.contains_key(&slug) {
+            counts.insert(base, next);
+            counts.insert(slug.clone(), 1);
+            return slug;
+        }
+    }
 }
 
 fn extract_frontmatter(markdown: &str) -> (Vec<(String, String)>, &str) {
@@ -240,16 +247,14 @@ fn preprocess_markdown(md: &str) -> String {
         let trimmed = line_clean.trim();
 
         if let Some((fch, flen)) = in_fence {
-            if trimmed.len() >= flen && trimmed.chars().all(|c| c == fch) {
+            if is_closing_fence(trimmed, fch, flen) {
                 in_fence = None;
             }
             out.push_str(line_clean);
             out.push('\n');
             continue;
         }
-        if !in_display_math
-            && let Some((fch, flen)) = opening_fence_prefix(trimmed)
-        {
+        if !in_display_math && let Some((fch, flen, _)) = parse_opening_fence(trimmed) {
             in_fence = Some((fch, flen));
             out.push_str(line_clean);
             out.push('\n');
@@ -357,15 +362,6 @@ fn expand_obsidian_line(line: &str, out: &mut String) {
         out.push_str(&line[i..i + ch_len]);
         i += ch_len;
     }
-}
-
-fn opening_fence_prefix(trimmed: &str) -> Option<(char, usize)> {
-    let ch = trimmed.chars().next()?;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
-    (count >= 3).then_some((ch, count))
 }
 
 fn heading_level_u8(level: HeadingLevel) -> u8 {
@@ -1114,5 +1110,13 @@ See note[^1].
             _ => false,
         });
         assert!(has_labeled_footnote);
+    }
+
+    /// 重名标题的自动编号和手写编号按出现顺序避让。
+    #[test]
+    fn anchors_avoid_generated_and_explicit_suffixes() {
+        let doc = parse_export_doc("test", "## Foo\n## Foo\n## Foo-1\n## Foo-2\n## Foo");
+        let ids: Vec<_> = doc.headings.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["foo", "foo-1", "foo-1-1", "foo-2", "foo-3"]);
     }
 }

@@ -260,9 +260,9 @@ impl Workspace {
     }
 }
 
-type FileStamp = (SystemTime, u64);
+pub(crate) type FileStamp = (SystemTime, u64);
 
-fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn read_file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
     Some((mtime, meta.len()))
@@ -381,7 +381,7 @@ impl FileWatcher {
             });
     }
 
-    pub fn watch(&self, path: Option<&Path>) -> Option<SystemTime> {
+    pub fn watch(&self, path: Option<&Path>) -> Option<FileStamp> {
         let stamp = path.and_then(read_file_stamp);
         if let Ok(mut guard) = self.shared.state.lock() {
             guard.generation = guard.generation.wrapping_add(1);
@@ -389,7 +389,7 @@ impl FileWatcher {
             self.shared.changed.store(false, Ordering::Release);
             self.shared.cv.notify_one();
         }
-        stamp.map(|(mtime, _)| mtime)
+        stamp
     }
 
     pub fn take_changed(&self) -> bool {

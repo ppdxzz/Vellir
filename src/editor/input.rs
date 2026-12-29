@@ -664,11 +664,6 @@ impl EditorView {
         } else {
             None
         };
-        let mut in_live_table = if self.mode == EditorMode::LivePreview {
-            self.active_table_cell()
-        } else {
-            None
-        };
 
         if let Some(ime) = ui.ime_on(response) {
             let preedit = ime.preedit();
@@ -687,23 +682,24 @@ impl EditorView {
             }
             let pasted_flag = ime.pasted();
             if !committed.is_empty() {
-                if (table_sel.is_some() || in_live_table.is_some())
-                    && self.try_paste_tsv_into_table(committed)
-                {
+                // 文本选区末端落在表格内，不代表整个选区都在同一格内。
+                let cell_input = table_sel.is_some() || self.active_editing_table_cell().is_some();
+                if cell_input && self.try_paste_tsv_into_table(committed) {
                     edited = true;
-                } else if table_sel.is_some() {
-                    // 预编辑仅绘制候选文字，真正提交时才原子替换整个矩形选区。
-                    edited = self.replace_table_selection_cells(committed);
-                    self.table_selection = None;
                 } else {
-                    if in_live_table.is_some() && committed.contains('|') {
-                        // Escape raw pipe inside visual table cell so columns never break.
-                        let safe = committed.replace('|', "\\|");
-                        self.buffer.insert_text(&safe);
+                    // 多行数据已按网格处理，单格粘贴不写入剪贴板附带的行尾。
+                    let text = if cell_input { committed.trim_end_matches(['\r', '\n']) } else { committed };
+                    if table_sel.is_some() {
+                        edited = self.replace_table_selection_cells(text);
+                        self.table_selection = None;
                     } else {
-                        self.buffer.insert_text(committed);
+                        if cell_input && text.contains('|') {
+                            self.buffer.insert_text(&text.replace('|', "\\|"));
+                        } else {
+                            self.buffer.insert_text(text);
+                        }
+                        edited = true;
                     }
-                    edited = true;
                 }
             } else if pasted_flag
                 && let Some(clip_img) = ui.clipboard_image()
@@ -756,12 +752,21 @@ impl EditorView {
             } else {
                 None
             };
-            in_live_table = if self.mode == EditorMode::LivePreview {
-                self.active_table_cell()
-            } else {
-                None
-            };
         }
+        // 跨出单个单元格的流式文本选区（如文末为表格时的全选）不走单格按键拦截。
+        let in_live_table = if self.mode == EditorMode::LivePreview {
+            self.active_table_cell().filter(|cell| {
+                let sel = self.buffer.selection_range();
+                if sel.start == sel.end {
+                    return true;
+                }
+                let line_start = self.buffer.line_content_byte_range(cell.line_idx).start;
+                sel.start >= line_start + cell.content_range.start
+                    && sel.end <= line_start + cell.content_range.end
+            })
+        } else {
+            None
+        };
 
         if table_sel.is_some() && ui.key_pressed_on(response, Key::Escape) {
             self.table_selection = None;
@@ -1166,4 +1171,20 @@ impl EditorView {
         }
     }
 
+}
+
+/// 长围栏里的短围栏属于示例正文，整块复制和下一节标题都要保留。
+#[test]
+fn nested_fence_copy_preserves_example() {
+    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    for marker in ["~~~", "```"] {
+        let outer = format!("{marker}{}", &marker[..1]);
+        let example = format!("{marker}rust\nlet x = 1;\n{marker}\n示例说明");
+        let doc = format!("{outer}md\n{example}\n{outer}\n# 下一节");
+        let mut editor = EditorView::new(&doc, crate::i18n::Locale::ZhCn);
+        editor.ensure_layout(&fonts, 1.0);
+        editor.copy_code_block(0);
+        assert_eq!(editor.pending_copy_text.as_deref(), Some(example.as_str()));
+        assert!(matches!(editor.layout.line_kinds[6], LineKind::Heading { .. }));
+    }
 }

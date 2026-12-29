@@ -13,12 +13,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use crate::buffer::DocumentBuffer;
 use crate::editor::EditorMode;
 use crate::i18n::Locale;
-use crate::workspace::format_display_dir;
+use crate::workspace::{FileStamp, format_display_dir, read_file_stamp};
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,7 +31,7 @@ pub enum AppView {
 pub struct DocumentSession {
     pub file_path: Option<PathBuf>,
     canonical_path: Option<PathBuf>,
-    pub last_known_mtime: Option<SystemTime>,
+    pub last_known_stamp: Option<FileStamp>,
     pub external_conflict: bool,
 }
 
@@ -49,21 +48,20 @@ impl DocumentSession {
         if self.external_conflict {
             return true;
         }
-        let disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        self.last_known_mtime.is_some() && disk_mtime != self.last_known_mtime
+        self.last_known_stamp.is_some() && read_file_stamp(path) != self.last_known_stamp
     }
 
     pub fn reset_untitled(&mut self) {
         self.file_path = None;
         self.canonical_path = None;
-        self.last_known_mtime = None;
+        self.last_known_stamp = None;
         self.external_conflict = false;
     }
 
-    pub fn bind_file(&mut self, path: PathBuf, mtime: Option<SystemTime>) {
+    pub fn bind_file(&mut self, path: PathBuf, stamp: Option<FileStamp>) {
         self.canonical_path = std::fs::canonicalize(&path).ok();
         self.file_path = Some(path);
-        self.last_known_mtime = mtime;
+        self.last_known_stamp = stamp;
         self.external_conflict = false;
     }
 
@@ -124,9 +122,9 @@ impl TabSession {
         }
     }
 
-    pub fn new_active_file(path: PathBuf, mtime: Option<SystemTime>) -> Self {
+    pub fn new_active_file(path: PathBuf, stamp: Option<FileStamp>) -> Self {
         let mut session = DocumentSession::default();
-        session.bind_file(path, mtime);
+        session.bind_file(path, stamp);
         Self {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             session,

@@ -2,17 +2,25 @@ use std::ops::Range;
 
 use cpui::{Color, Font, Frame, Rect, TextDirection, Theme};
 
-use crate::markdown::{InlineSpan, LineKind, line_prefix_bytes, prefix_marker_range};
+use crate::markdown::{InlineSpan, LineKind, line_prefix_bytes, parse_inline_spans, prefix_marker_range};
 use crate::math::paint_display_math_nodes;
 use crate::mermaid::paint_prepared_mermaid;
-use crate::syntax::{highlight_line, token_color_with_palette};
+use crate::syntax::{SyntaxToken, highlight_line, token_color_with_palette};
 
-use super::inline::{build_row_runs, callout_accent_color, styled_font};
+use super::inline::{callout_accent_color, runs_from_spans, styled_font};
 use super::{
     BODY_FONT_SIZE, DisplayMathVisual, EditorMode, EditorView, IMAGE_PLACEHOLDER_H,
     IMAGE_SOURCE_BAR_H, ImageDisplay, MATH_SOURCE_BAR_H, MERMAID_HEADER_H, MermaidVisual,
     SOURCE_GUTTER_WIDTH, VisualRow,
 };
+
+/// 只在本帧保留当前逻辑行，滚动到折行中段时也从完整行开始解析。
+#[derive(Default)]
+struct LineTokens {
+    line: usize,
+    code: Option<Vec<SyntaxToken>>,
+    inline: Option<Vec<InlineSpan>>,
+}
 
 impl EditorView {
     /// Draws the visible portion of the document directly onto CPUI's CPU framebuffer.
@@ -42,6 +50,7 @@ impl EditorView {
             );
         }
 
+        let mut tokens = LineTokens::default();
         let start_idx = self.first_visible_row_idx(visible_top);
         for row in &self.layout.rows[start_idx..] {
             if row.height <= 0.0 {
@@ -56,6 +65,9 @@ impl EditorView {
 
             let screen_y = rect.y + row.y - self.scroll_y;
             let line_idx = row.line_idx;
+            if tokens.line != line_idx {
+                tokens = LineTokens { line: line_idx, ..LineTokens::default() };
+            }
             let line_text = &self.layout.line_texts[line_idx];
             let kind = &self.layout.line_kinds[line_idx];
             let is_active = self.is_line_active(line_idx, caret_line, &sel_range);
@@ -201,6 +213,7 @@ impl EditorView {
                     kind,
                     is_caret_row,
                     caret_col,
+                    &mut tokens,
                     theme,
                 );
             } else {
@@ -219,6 +232,7 @@ impl EditorView {
                     is_caret_row,
                     caret_col,
                     &sel_range,
+                    &mut tokens,
                     theme,
                 );
             }
@@ -654,6 +668,7 @@ impl EditorView {
         is_caret_row: bool,
         caret_col: usize,
         sel_range: &Range<usize>,
+        tokens: &mut LineTokens,
         theme: Theme,
     ) {
         let baseline_y = screen_y + row.baseline;
@@ -692,11 +707,24 @@ impl EditorView {
 
         // Frontmatter property row: crisp 2-column Key / Value card (with tag pills!) when inactive,
         // seamless editable monospace `key: value` when active!
-        if let LineKind::FrontmatterLine { key, value } = kind
-            && !is_active
-        {
+        if let LineKind::FrontmatterLine { key, value } = kind && !is_active {
             let key_font = Font::ui(12.5).bold();
             let val_font = Font::ui(13.0);
+            let pill_font = Font::ui(11.5);
+            let tags = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
+            let value_x = x0 + 116.0;
+            let available = clip.x + self.layout.content_x + self.layout.content_w - value_x;
+            // 两列和标签胶囊放不下时沿用编辑态的折行，保持文字与命中范围一致。
+            let fits = row.is_first_of_line && self.is_last_row_of_line(row) && frame.measure(key_font, key) + 8.0 <= value_x - x0
+                && match tags {
+                    Some(tags) => tags.split(',').map(|tag| frame.measure(pill_font, tag.trim()) + 20.0).sum::<f32>() <= available,
+                    None => frame.measure(val_font, value) <= available,
+                };
+            if !fits {
+                let slice = &line_text[row.byte_range.clone()];
+                frame.text(row.font, (x0, baseline_y), slice, theme.foreground, clip);
+                return;
+            }
             frame.text(
                 key_font,
                 (x0, baseline_y),
@@ -704,15 +732,13 @@ impl EditorView {
                 theme.muted_foreground,
                 clip,
             );
-            let trimmed = value.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-                let pill_font = Font::ui(11.5);
+            if let Some(tags) = tags {
                 let pm = frame.metrics(pill_font);
                 let pill_h = (row.height - 6.0).max(16.0);
                 let pill_y = screen_y + (row.height - pill_h) * 0.5;
                 let pill_base = pill_y + (pill_h - pm.ascent - pm.descent) * 0.5 + pm.ascent;
-                let mut tx = x0 + 116.0;
-                for raw_tag in trimmed[1..trimmed.len() - 1].split(',') {
+                let mut tx = value_x;
+                for raw_tag in tags.split(',') {
                     let tag = raw_tag.trim().trim_matches('"').trim_matches('\'');
                     if tag.is_empty() {
                         continue;
@@ -736,7 +762,7 @@ impl EditorView {
             } else {
                 frame.text(
                     val_font,
-                    (x0 + 116.0, baseline_y),
+                    (value_x, baseline_y),
                     value,
                     theme.foreground.alpha(0.92),
                     clip,
@@ -748,15 +774,25 @@ impl EditorView {
         // Obsidian/GitHub Callout header: colored icon + bold title when inactive,
         // editable raw `> [!TYPE] Title` when active!
         if let LineKind::CalloutHeader {
-            kind: ckind, title, ..
+            kind: ckind, title, prefix_bytes, ..
         } = kind
             && !is_active
         {
             let fa = if self.typography.focus_mode { 0.35 } else { 1.0 };
             let accent = callout_accent_color(*ckind, theme).alpha(fa);
-            let title_font = Font::ui(14.5 * self.font_scale).bold();
-            let ix = frame.text(title_font, (x0, baseline_y), ckind.icon_glyph(), accent, clip);
-            frame.text(title_font, (ix + 8.0, baseline_y), title, accent, clip);
+            // 首行用图标替代语法前缀，续行只绘制本行对应的标题片段。
+            let x = if row.is_first_of_line {
+                frame.text(row.font, (x0, baseline_y), ckind.icon_glyph(), accent, clip) + 8.0
+            } else {
+                x0
+            };
+            let part = if row.is_first_of_line && self.is_last_row_of_line(row) {
+                title.as_str()
+            } else {
+                let start = row.byte_range.start.max(*prefix_bytes).min(row.byte_range.end);
+                line_text[start..row.byte_range.end].trim_start()
+            };
+            frame.text(row.font, (x, baseline_y), part, accent, clip);
             return;
         }
 
@@ -789,6 +825,7 @@ impl EditorView {
                 kind,
                 is_caret_row,
                 caret_col,
+                tokens,
                 theme,
             );
             return;
@@ -835,8 +872,9 @@ impl EditorView {
         };
 
         let content_start = line_prefix_bytes(kind).min(line_text.len());
-        let runs = build_row_runs(
-            line_text,
+        let spans = tokens.inline.get_or_insert_with(|| parse_inline_spans(&line_text[content_start..]));
+        let runs = runs_from_spans(
+            spans,
             content_start,
             row.byte_range.clone(),
             row.font,
@@ -1198,6 +1236,7 @@ impl EditorView {
         kind: &LineKind,
         is_caret_row: bool,
         caret_col: usize,
+        tokens: &mut LineTokens,
         theme: Theme,
     ) {
         let slice = &line_text[row.byte_range.clone()];
@@ -1278,15 +1317,12 @@ impl EditorView {
             && !lang.is_empty()
             && !slice.is_empty()
         {
-            // Highlight the full logical line so wrapped strings/comments stay intact across sub-rows.
-            let tokens = highlight_line(lang, line_text);
+            let tokens = tokens.code.get_or_insert_with(|| highlight_line(lang, line_text));
             let row_start = row.byte_range.start;
             let row_end = row.byte_range.end;
             let mut x = x0;
-            for tok in tokens {
-                if tok.range.end <= row_start {
-                    continue;
-                }
+            let first = tokens.partition_point(|tok| tok.range.end <= row_start);
+            for tok in &tokens[first..] {
                 if tok.range.start >= row_end {
                     break;
                 }
@@ -1431,11 +1467,9 @@ impl EditorView {
                 let accent = callout_accent_color(*ckind, theme);
                 let card_x = content_x - 10.0;
                 let card_w = content_w + 20.0;
-                let corners = if *is_last {
-                    [6.0, 6.0, 6.0, 6.0]
-                } else {
-                    [6.0, 6.0, 0.0, 0.0]
-                };
+                let top = if row.is_first_of_line { 6.0 } else { 0.0 };
+                let bottom = if *is_last && self.is_last_row_of_line(row) { 6.0 } else { 0.0 };
+                let corners = [top, top, bottom, bottom];
                 frame.rounded(
                     Rect::new(card_x, screen_y, card_w, row.height),
                     corners,

@@ -2,13 +2,14 @@ use std::ops::Range;
 
 use cpui::{Font, FontKind, FontSystem};
 
-use crate::markdown::{InlineStyle, LineKind, parse_inline_spans};
+use crate::markdown::{InlineSpan, InlineStyle, LineKind, parse_inline_spans};
 use crate::math::{MathNode, measure_display_math_nodes, parse_display_math};
 
 use super::{RenderRun, SpecialBlockRange};
 
-pub(super) fn build_row_runs(
-    line_text: &str,
+/// 只处理与当前折行相交的片段，同一逻辑行可共用整行的解析结果。
+pub(super) fn runs_from_spans(
+    spans: &[InlineSpan],
     content_start: usize,
     row_range: Range<usize>,
     base_font: Font,
@@ -18,8 +19,8 @@ pub(super) fn build_row_runs(
     if row_range.start >= row_range.end {
         return Vec::new();
     }
-    let content_start = content_start.min(line_text.len());
-    let spans = parse_inline_spans(&line_text[content_start..]);
+    let first = spans.partition_point(|span| content_start + span.full_range.end <= row_range.start);
+    let spans = &spans[first..];
     let mut runs = Vec::with_capacity(spans.len().min(32) * 2);
 
     let clip_to_row = |r: Range<usize>| -> Option<Range<usize>> {
@@ -34,8 +35,8 @@ pub(super) fn build_row_runs(
 
     for span in spans {
         let full = (content_start + span.full_range.start)..(content_start + span.full_range.end);
-        if full.end <= row_range.start || full.start >= row_range.end {
-            continue;
+        if full.start >= row_range.end {
+            break;
         }
         let inner =
             (content_start + span.inner_range.start)..(content_start + span.inner_range.end);
@@ -122,13 +123,13 @@ pub(super) fn build_row_runs(
             {
                 runs.push(RenderRun {
                     slice_range: sr,
-                    display_override: Some(span.text),
+                    display_override: Some(span.text.clone()),
                     font,
                     style: span.style,
                     is_marker: false,
                     pad_left: pill_pad,
                     pad_right: pill_pad,
-                    target: span.target,
+                    target: span.target.clone(),
                 });
             }
         } else if let Some(sr) = clip_to_row(inner) {
@@ -140,7 +141,7 @@ pub(super) fn build_row_runs(
                 is_marker: false,
                 pad_left: pill_pad,
                 pad_right: pill_pad,
-                target: span.target,
+                target: span.target.clone(),
             });
         }
     }
@@ -370,6 +371,20 @@ pub(super) fn adjust_cjk_break(text: &str, offsets: &[usize], start: usize, spli
         }
     }
     split
+}
+
+/// 命中测试与光标定位只请求一个折行，直接解析对应逻辑行。
+pub(super) fn build_row_runs(
+    line_text: &str,
+    content_start: usize,
+    row_range: Range<usize>,
+    base_font: Font,
+    line_caret: Option<usize>,
+    line_sel: Option<&Range<usize>>,
+) -> Vec<RenderRun> {
+    let content_start = content_start.min(line_text.len());
+    let spans = parse_inline_spans(&line_text[content_start..]);
+    runs_from_spans(&spans, content_start, row_range, base_font, line_caret, line_sel)
 }
 
 #[cfg(test)]

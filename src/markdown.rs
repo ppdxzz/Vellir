@@ -297,7 +297,7 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
 
     let mut result = vec![LineKind::Paragraph; raw_lines.len()];
     let mut tables = Vec::new();
-    let mut in_fence: Option<(char, String)> = None;
+    let mut in_fence: Option<(char, usize, &str)> = None;
     let mut in_math_block: Option<usize> = None;
     let mut next_math_block_id = 0usize;
     let mut i = 0usize;
@@ -331,8 +331,8 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
         let line = raw_lines[i];
         let trimmed = line.trim_start();
 
-        if let Some((fence_ch, ref fence_lang)) = in_fence {
-            if is_closing_fence(trimmed, fence_ch) {
+        if let Some((fence_ch, fence_len, fence_lang)) = in_fence {
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
                 in_fence = None;
                 result[i] = LineKind::CodeFence {
                     opening: false,
@@ -340,7 +340,7 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
                 };
             } else {
                 result[i] = LineKind::CodeBlockLine {
-                    lang: fence_lang.clone(),
+                    lang: fence_lang.to_owned(),
                 };
             }
             i += 1;
@@ -361,11 +361,11 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
             continue;
         }
 
-        if let Some((fence_ch, lang)) = parse_opening_fence(trimmed) {
-            in_fence = Some((fence_ch, lang.clone()));
+        if let Some((fence_ch, fence_len, lang)) = parse_opening_fence(trimmed) {
+            in_fence = Some((fence_ch, fence_len, lang));
             result[i] = LineKind::CodeFence {
                 opening: true,
-                lang,
+                lang: lang.to_owned(),
             };
             i += 1;
             continue;
@@ -1204,7 +1204,8 @@ fn is_thematic_break(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn parse_opening_fence(trimmed: &str) -> Option<(char, String)> {
+/// 预览和导出共用围栏符号、起始长度及语言标识。
+pub(crate) fn parse_opening_fence(trimmed: &str) -> Option<(char, usize, &str)> {
     let ch = trimmed.chars().next()?;
     if ch != '`' && ch != '~' {
         return None;
@@ -1217,13 +1218,14 @@ fn parse_opening_fence(trimmed: &str) -> Option<(char, String)> {
     if ch == '`' && info.contains('`') {
         return None;
     }
-    let lang = info.split_whitespace().next().unwrap_or("").to_owned();
-    Some((ch, lang))
+    let lang = info.split_whitespace().next().unwrap_or("");
+    Some((ch, count, lang))
 }
 
-fn is_closing_fence(trimmed: &str, fence_ch: char) -> bool {
+/// 结束围栏必须与起始符号一致且长度不短于起始围栏。
+pub(crate) fn is_closing_fence(trimmed: &str, fence_ch: char, fence_len: usize) -> bool {
     let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
-    count >= 3 && trimmed[count..].trim().is_empty()
+    count >= fence_len && trimmed[count..].trim().is_empty()
 }
 
 fn heading_level_num(level: HeadingLevel) -> u8 {

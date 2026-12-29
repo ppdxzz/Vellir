@@ -714,53 +714,28 @@ impl DocumentBuffer {
         }
         let mut matches = Vec::new();
         if case_sensitive {
+            if query.len() > self.len_bytes() {
+                return matches;
+            }
             let needle = query.as_bytes();
             let finder = memchr::memmem::Finder::new(needle);
-            let overlap_max = needle.len().saturating_sub(1);
-            let mut carry: Vec<u8> = Vec::with_capacity(overlap_max * 2);
-            let mut doc_offset = 0usize;
-            let mut next_allowed = 0usize;
-
-            for chunk in self.rope.chunks() {
-                let bytes = chunk.as_bytes();
-                let chunk_start = doc_offset;
-                if !carry.is_empty() {
-                    let carry_len = carry.len();
-                    let carry_start = chunk_start - carry_len;
-                    let take = overlap_max.min(bytes.len());
-                    carry.extend_from_slice(&bytes[..take]);
-                    let mut pos = 0usize;
-                    while let Some(rel) = finder.find(&carry[pos..]) {
-                        let abs_start = carry_start + pos + rel;
-                        let abs_end = abs_start + needle.len();
-                        if abs_start >= next_allowed && abs_end > chunk_start {
-                            matches.push(abs_start..abs_end);
-                            next_allowed = abs_end;
-                            pos += rel + needle.len();
-                        } else {
-                            pos += rel + 1;
-                        }
-                    }
+            // 合并短块后再查找，保留可能跨越任意多个块的尾部，已命中部分不再参与匹配。
+            let mut window = Vec::new();
+            let mut offset = 0;
+            let mut chunks = self.rope.chunks().peekable();
+            while let Some(chunk) = chunks.next() {
+                window.extend_from_slice(chunk.as_bytes());
+                if window.len() < needle.len() * 2 && chunks.peek().is_some() {
+                    continue;
                 }
-
-                let mut pos = next_allowed.saturating_sub(chunk_start);
-                while pos < bytes.len() {
-                    let Some(rel) = finder.find(&bytes[pos..]) else {
-                        break;
-                    };
-                    let abs_start = chunk_start + pos + rel;
-                    let abs_end = abs_start + needle.len();
-                    matches.push(abs_start..abs_end);
-                    next_allowed = abs_end;
-                    pos += rel + needle.len();
+                let mut consumed = window.len().saturating_sub(needle.len() - 1);
+                for pos in finder.find_iter(&window) {
+                    let end = pos + needle.len();
+                    matches.push(offset + pos..offset + end);
+                    consumed = consumed.max(end);
                 }
-
-                carry.clear();
-                if overlap_max > 0 {
-                    let keep = overlap_max.min(bytes.len());
-                    carry.extend_from_slice(&bytes[bytes.len() - keep..]);
-                }
-                doc_offset += bytes.len();
+                window.drain(..consumed);
+                offset += consumed;
             }
             return matches;
         }
@@ -1042,8 +1017,14 @@ impl DocumentBuffer {
         col_start: usize,
         col_end: usize,
     ) {
+        let sep_line = header_line + 1;
         let header_cells = split_table_cells_with_ranges(&self.line_text(header_line));
-        let total_cols = header_cells.len();
+        let sep_cols = if sep_line <= last_line {
+            split_table_cells_with_ranges(&self.line_text(sep_line)).len()
+        } else {
+            0
+        };
+        let total_cols = header_cells.len().max(sep_cols);
         if total_cols <= 1 || col_start > col_end || col_start >= total_cols {
             return;
         }
@@ -1067,10 +1048,16 @@ impl DocumentBuffer {
                 .into_iter()
                 .map(|c| escape_table_cell(&c.text))
                 .collect();
-            let hi = clamped_end.min(cells.len().saturating_sub(1));
-            if col_start <= hi && cells.len() > 1 {
-                cells.drain(col_start..=hi);
+            // 与预览一致，短行先补足表格列数（分隔行补 `---` 保持表结构有效），保留超出列数的原有数据。
+            if cells.len() < total_cols {
+                let filler = if line_i == sep_line {
+                    "---".to_owned()
+                } else {
+                    String::new()
+                };
+                cells.resize(total_cols, filler);
             }
+            cells.drain(col_start..=clamped_end);
             rebuilt.push(format_table_row(&cells));
         }
         let replacement = rebuilt.join("\n");
@@ -2075,5 +2062,46 @@ mod tests {
         assert!(!buf.is_dirty());
         assert!(buf.undo());
         assert_eq!(buf.text(), "- [x] Task\nSecond line");
+    }
+
+    /// 删列按表头对齐短行，同时保留多出的单元格、修复短分隔行并支持整步撤销。
+    #[test]
+    fn deleting_column_keeps_short_and_long_rows_aligned() {
+        let doc = "| 姓名 | 金额 |\n| --- | --- |\n| 张三 |\n| 李四 | 500 | 备注 |";
+        let mut buf = DocumentBuffer::new(doc);
+        buf.table_delete_column(0, 3, 0);
+        assert_eq!(buf.text(), "| 金额 |\n| --- |\n|  |\n| 500 | 备注 |");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), doc);
+
+        // 分隔行列数少于表头时，删列后分隔行仍须保持有效（不能补成空单元格）。
+        let short_sep = "| A | B | C |\n| --- | --- |\n| 1 | 2 | 3 |";
+        let mut buf2 = DocumentBuffer::new(short_sep);
+        buf2.table_delete_column(0, 2, 0);
+        assert_eq!(buf2.text(), "| B | C |\n| --- | --- |\n| 2 | 3 |");
+
+        // 分隔行列数多于表头时，按最大列数对齐删列。
+        let wide_sep = "| A |\n| --- | --- |\n| 1 | 2 |";
+        let mut buf3 = DocumentBuffer::new(wide_sep);
+        buf3.table_delete_column(0, 2, 0);
+        assert_eq!(buf3.text(), "|  |\n| --- |\n| 2 |");
+    }
+
+    /// 长查询跨多个块时，查找和全部替换都按原文的非重叠字节范围执行。
+    #[test]
+    fn exact_search_across_many_chunks() {
+        let word = "甲".repeat(800);
+        let doc = format!("A{word}{word}甲");
+        let mut buf = DocumentBuffer::new(&doc);
+        assert!(buf.text_snapshot().chunks().count() > 3);
+        assert_eq!(buf.find_matches(&word, true), vec![1..2401, 2401..4801]);
+        assert_eq!(buf.replace_all(&word, "乙", true), 2);
+        assert_eq!(buf.text(), "A乙乙甲");
+        assert!(buf.undo());
+        for size in [1, 2, 30, 331, 700, 1600, 1602] {
+            let query = "甲".repeat(size);
+            let expected: Vec<_> = doc.match_indices(&query).map(|(i, _)| i..i + query.len()).collect();
+            assert_eq!(buf.find_matches(&query, true), expected);
+        }
     }
 }

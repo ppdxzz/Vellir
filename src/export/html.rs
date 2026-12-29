@@ -298,10 +298,20 @@ fn build_theme_css(opts: &ExportOptions) -> String {
       --code-header: #eef1f4;
       --code-border: #d8dee4;
       --inline-code-bg: #f0f2f5;
-      --table-header: #f6f8fa;
-      --table-stripe: #fafbfc;
-      --table-border: #d0d7de;
-      --table-grid: #e5e8ec;
+      --inline-code-fg: #1e40af;
+      --tok-kw: #6d28d9;
+      --tok-ty: #0369a1;
+      --tok-str: #116329;
+      --tok-num: #953800;
+      --tok-cmt: #59636e;
+      --tok-fn: #1d4ed8;
+      --tok-attr: #be185d;
+      --tok-punc: #59636e;
+      --tbl-head: #f6f8fa;
+      --tbl-stripe: #fafbfc;
+      --tbl-border: #d0d7de;
+      --accent: #1e40af;
+      --link: #1e40af;
     }}
     body {{ padding: 0; background: #ffffff; color: #1f2328; }}
     pre, pre code {{ white-space: pre-wrap; overflow-wrap: anywhere; }}

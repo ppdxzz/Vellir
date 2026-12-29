@@ -688,8 +688,16 @@ mod tests {
             ..ExportOptions::default()
         };
         let html = render_standalone_html("Report", &md, None, None, &dark_html_opts);
-        assert!(html.contains("@media print"));
-        assert!(html.contains("--bg: #ffffff;"));
+        let (screen, print) = html.split_once("@media print").unwrap();
+        assert!(print.contains("--bg: #ffffff;"));
+        assert!(print.contains("--tbl-stripe: #fafbfc;"));
+        // 打印用白底时，所有代码文字和表格背景必须覆盖屏幕上的深色主题变量。
+        for line in screen.lines().map(str::trim) {
+            if line.starts_with("--tok-") || line.starts_with("--tbl-") || line.starts_with("--inline-code-") {
+                let (key, _) = line.split_once(':').unwrap();
+                assert!(print.contains(&format!("{key}:")), "{key}");
+            }
+        }
 
         let pdf_opts = ExportOptions {
             format: ExportFormat::Pdf,
