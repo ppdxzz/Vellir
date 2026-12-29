@@ -55,9 +55,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let options = options.app_id("io.github.vellir.app").icon(cpui::Bitmap::from_png(include_bytes!("../packaging/windows/window.png"))?);
 
-    cpui::run(
-        options,
-        VellirApp::with_config_and_paths(config, themes, initial_paths),
-    )?;
+    let app = VellirApp::with_config_and_paths(config, themes, initial_paths);
+    let restart = app.restart.clone();
+    cpui::run(options, app)?;
+    if let Some(update) = restart.take() {
+        update.install()?;
+    }
     Ok(())
 }

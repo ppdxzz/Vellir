@@ -27,7 +27,7 @@ use crate::ui::overlays::{
     AllTabsState, AppearanceDialogProps, ConflictDecision, DeleteConfirmState,
     ExportCompleteDecision, ExportCompleteState, ExportDialogDecision, ExportDialogState,
     PathPromptKind, PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision,
-    UpdateDialogDecision, UpdateDialogState, any_modal_dialog_open, paint_theme_swatch,
+    UpdateDialogDecision, UpdateDialogState, UpdatePhase, any_modal_dialog_open, paint_theme_swatch,
     show_all_tabs_dialog, show_appearance_dialog, show_conflict_dialog,
     show_delete_confirm_dialog, show_export_complete_dialog, show_export_dialog,
     show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog, show_update_dialog,
@@ -42,7 +42,7 @@ use crate::ui::{
 };
 use crate::update::{
     CURRENT_VERSION, GITHUB_DOWNLOAD_URL, UpdateCheckInterval, UpdateCheckJob, UpdateCheckOutcome,
-    WEBSITE_DOWNLOAD_URL,
+    WEBSITE_DOWNLOAD_URL, DownloadEvent, DownloadJob, Package, PreparedUpdate, Restart,
 };
 use crate::workspace::{
     FileWatcher, Workspace, atomic_write_file, create_folder_in_dir, create_note_in_dir,
@@ -193,7 +193,7 @@ fn main() {
 
 #[derive(Debug, Clone)]
 enum PendingAction {
-    Quit(Vec<(u64, u64)>),
+    Quit { discarded: Vec<(u64, u64)>, install: bool },
     CloseTabs(Vec<u64>),
     ReloadFromDisk,
     SaveConflict,
@@ -264,6 +264,10 @@ pub struct VellirApp {
     back: VecDeque<JumpLocation>,
     forward: VecDeque<JumpLocation>,
     find_origin: Option<JumpLocation>,
+    update_package: Option<Package>,
+    download_job: Option<DownloadJob>,
+    prepared_update: Option<PreparedUpdate>,
+    pub restart: std::rc::Rc<std::cell::Cell<Option<Restart>>>,
 }
 
 impl VellirApp {
@@ -335,8 +339,13 @@ impl VellirApp {
             back: VecDeque::new(),
             forward: VecDeque::new(),
             find_origin: None,
+            update_package: None,
+            download_job: None,
+            prepared_update: None,
+            restart: Default::default(),
         };
 
+        let update_failed = std::env::var_os("VELLIR_UPDATE_FAILED").is_some();
         for p in initial_paths {
             #[cfg(windows)]
             if !app.allow_local_path(&p) {
@@ -344,11 +353,17 @@ impl VellirApp {
             }
             if p.is_dir() {
                 app.set_workspace_dir(p);
-                app.config.sidebar_visible = true;
+                if !update_failed && std::env::var_os("VELLIR_UPDATE_STAGE").is_none() {
+                    app.config.sidebar_visible = true;
+                }
                 app.sidebar.tab = SidebarTab::Files;
             } else if p.is_file() {
                 app.open_file_path(p);
             }
+        }
+        if update_failed {
+            let msg = if app.config.locale == crate::i18n::Locale::ZhCn { "更新失败，已保留原版本。请尝试手动下载。" } else { "Update failed. Your previous version is still installed. Please download manually." };
+            app.set_notice(msg, NoticeKind::Error);
         }
         app
     }
@@ -998,15 +1013,26 @@ impl VellirApp {
 
     fn execute_pending_action(&mut self, action: PendingAction, ui: &mut Ui<'_>, discard_active: bool) {
         match action {
-            PendingAction::Quit(mut discarded) => {
+            PendingAction::Quit { mut discarded, install } => {
                 if discard_active && let Some(tab) = self.tabs.active_tab() {
                     discarded.push((tab.id, self.editor.buffer.version()));
                 }
                 if let Some(next_dirty) = self.tabs.first_dirty_index(&self.editor.buffer, &discarded) {
                     self.mount_tab(next_dirty);
-                    self.pending_action = Some(PendingAction::Quit(discarded));
+                    self.pending_action = Some(PendingAction::Quit { discarded, install });
                     self.open_unsaved_dialog = true;
                 } else {
+                    if install {
+                        let Some(staged) = self.prepared_update.take() else {
+                            return;
+                        };
+                        let mut paths: Vec<_> = self.workspace.root.iter().chain(self.tabs.iter().filter_map(|tab| tab.session.file_path.as_ref())).cloned().collect();
+                        // 再次传入活动路径会切回已打开的标签，不会重复加载文件。
+                        if let Some(active) = self.active_file_path() && paths.last() != Some(active) {
+                            paths.push(active.clone());
+                        }
+                        self.restart.set(Some(Restart { staged, paths }));
+                    }
                     self.config.save();
                     ui.quit();
                 }
@@ -1984,9 +2010,6 @@ impl VellirApp {
 
     /// 仅在用户主动开启低频检查且达到间隔时，在会话启动后静默触发一次检查。
     fn maybe_start_silent_update_check(&mut self, waker: cpui::Waker) {
-        if self.silent_update_checked {
-            return;
-        }
         self.silent_update_checked = true;
         if cfg!(test) || self.update_job.is_some() {
             return;
@@ -2003,6 +2026,10 @@ impl VellirApp {
 
     /// 手动检查更新；若后台静默检查正在进行则直接复用并升级为手动提示。
     fn start_manual_update_check(&mut self, waker: cpui::Waker) {
+        if self.download_job.is_some() || self.prepared_update.is_some() {
+            self.update_dialog.trigger = true;
+            return;
+        }
         if let Some(job) = &mut self.update_job {
             job.promote_to_manual();
         } else {
@@ -2040,13 +2067,19 @@ impl VellirApp {
         }
 
         match result.outcome {
-            Ok(UpdateCheckOutcome::UpdateAvailable { latest }) => {
+            Ok(UpdateCheckOutcome::UpdateAvailable { latest, release }) => {
                 self.config.last_update_check_secs = now_unix_secs();
                 self.config.save();
                 let skipped = !result.manual
                     && self.config.skipped_update_version.as_deref() == Some(latest.as_str());
                 if !skipped {
                     self.update_dialog.open(latest);
+                    self.update_package = release.map(|release| {
+                        self.update_dialog.can_install = true;
+                        self.update_dialog.notes = release.notes;
+                        self.update_dialog.date = release.date;
+                        release.package
+                    });
                 }
             }
             Ok(UpdateCheckOutcome::UpToDate) => {
@@ -2165,6 +2198,84 @@ impl VellirApp {
         self.set_notice(message.to_owned(), NoticeKind::Warning);
         false
     }
+
+    /// 下载过程中允许收起弹窗，完成时再提示用户，安装始终需要单独确认。
+    fn poll_download(&mut self, ui: &Ui<'_>) {
+        let Some(event) = self.download_job.as_ref().and_then(DownloadJob::poll) else {
+            return;
+        };
+        match event {
+            DownloadEvent::Progress(bytes) => {
+                if let UpdatePhase::Downloading { received, .. } = &mut self.update_dialog.phase {
+                    *received = bytes;
+                }
+            }
+            DownloadEvent::Verifying => self.update_dialog.phase = UpdatePhase::Verifying,
+            DownloadEvent::Finished(result) => {
+                self.download_job = None;
+                match result {
+                    Ok(staged) => {
+                        self.prepared_update = Some(staged);
+                        self.update_dialog.phase = UpdatePhase::Ready;
+                    }
+                    Err(err) => self.fail_download(err),
+                }
+                self.update_dialog.trigger = !ui.is_dialog_open("update_available");
+            }
+        }
+    }
+
+    /// 手动下载、取消和忽略均释放本次更新；重启复用原有逐标签保存确认。
+    fn handle_update_decision(&mut self, decision: UpdateDialogDecision, ui: &mut Ui<'_>) {
+        match decision {
+            UpdateDialogDecision::DownloadWebsite => self.open_external(Target::Url(WEBSITE_DOWNLOAD_URL)),
+            UpdateDialogDecision::DownloadGitHub => self.open_external(Target::Url(GITHUB_DOWNLOAD_URL)),
+            UpdateDialogDecision::Skip => {
+                self.config.skipped_update_version = self.update_dialog.latest_version.take();
+                self.config.save();
+            }
+            UpdateDialogDecision::Later | UpdateDialogDecision::Cancel => {}
+            UpdateDialogDecision::None | UpdateDialogDecision::Hide => return,
+            UpdateDialogDecision::Start => {
+                if let Some(package) = &self.update_package && self.download_job.is_none() {
+                    match DownloadJob::start(package.clone(), ui.waker()) {
+                        Ok(job) => {
+                            self.download_job = Some(job);
+                            self.update_dialog.phase = UpdatePhase::Downloading { received: 0, total: package.size };
+                        }
+                        Err(err) => self.fail_download(err),
+                    }
+                    ui.request_repaint();
+                }
+                return;
+            }
+            UpdateDialogDecision::Install => {
+                if self.export_job.is_some() || self.pending_export.is_some() {
+                    let msg = if self.config.locale == crate::i18n::Locale::ZhCn { "请等待导出完成，再从“检查更新”重启安装。" } else { "Wait for export to finish, then choose Check for Updates to restart." };
+                    self.set_notice(msg, NoticeKind::Warning);
+                } else if self.prepared_update.is_some() && self.pending_action.is_none() && self.save_dialog_tab.is_none() {
+                    self.execute_pending_action(PendingAction::Quit { discarded: Vec::new(), install: true }, ui, false);
+                }
+                return;
+            }
+        }
+        self.download_job = None;
+        self.update_package = None;
+        self.update_dialog = UpdateDialogState::default();
+    }
+
+    /// 区分校验、安装位置和网络错误，保留重试及手动下载入口。
+    fn fail_download(&mut self, err: std::io::Error) {
+        use std::io::ErrorKind;
+        let zh = self.config.locale == crate::i18n::Locale::ZhCn;
+        let message = match err.kind() {
+            ErrorKind::InvalidData => if zh { "更新包校验失败，已停止安装。" } else { "Package verification failed. Installation stopped." },
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::Unsupported => if zh { "当前目录无法安装更新，请手动下载。" } else { "Can't update in this location. Download manually." },
+            ErrorKind::StorageFull => if zh { "磁盘空间不足，请清理后重试。" } else { "Not enough disk space. Free up space and retry." },
+            _ => if zh { "下载失败，请检查网络后重试。" } else { "Download failed. Check your connection and retry." },
+        };
+        self.update_dialog.phase = UpdatePhase::Failed(message.to_owned());
+    }
 }
 
 impl App for VellirApp {
@@ -2178,8 +2289,8 @@ impl App for VellirApp {
             self.handle_external_file_change();
         }
         self.poll_export();
-        self.maybe_start_silent_update_check(ui.waker());
         self.poll_update_check();
+        self.poll_download(ui);
         let refreshing = self.workspace.is_refreshing();
         match self.workspace.poll_scan(ui.waker()) {
             Ok(true) => {
@@ -2424,7 +2535,7 @@ impl App for VellirApp {
             );
             export_complete_decision =
                 show_export_complete_dialog(ui, &mut self.export_complete, locale);
-            if !confirming {
+            if !confirming && (!self.update_dialog.trigger || !any_modal_dialog_open(ui)) {
                 update_decision = show_update_dialog(
                     ui,
                     &mut self.update_dialog,
@@ -2505,24 +2616,8 @@ impl App for VellirApp {
             ExportCompleteDecision::None => {}
         }
 
-        // Process Update Available Modal Actions
-        match update_decision {
-            UpdateDialogDecision::DownloadWebsite => {
-                self.update_dialog.latest_version = None;
-                self.open_external(Target::Url(WEBSITE_DOWNLOAD_URL));
-            }
-            UpdateDialogDecision::DownloadGitHub => {
-                self.update_dialog.latest_version = None;
-                self.open_external(Target::Url(GITHUB_DOWNLOAD_URL));
-            }
-            UpdateDialogDecision::Skip => {
-                self.config.skipped_update_version = self.update_dialog.latest_version.take();
-                self.config.save();
-            }
-            UpdateDialogDecision::Later => {
-                self.update_dialog.latest_version = None;
-            }
-            UpdateDialogDecision::None => {}
+        if update_decision != UpdateDialogDecision::None {
+            self.handle_update_decision(update_decision, ui);
         }
 
         // Process Path Prompt (New Note / New Folder / Rename)
@@ -2690,7 +2785,7 @@ impl App for VellirApp {
             || self.all_tabs.trigger
             || self.path_prompt.trigger
             || self.delete_confirm.trigger
-            || self.update_dialog.trigger
+            || (self.update_dialog.trigger && !confirming && !any_modal_dialog_open(ui))
         {
             ui.request_repaint();
         }
@@ -2722,6 +2817,10 @@ impl App for VellirApp {
             },
             &self.themes,
         );
+        if !self.silent_update_checked {
+            crate::update::confirm_startup();
+            self.maybe_start_silent_update_check(ui.waker());
+        }
     }
 
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
@@ -2745,7 +2844,7 @@ impl App for VellirApp {
         }
         if let Some(dirty_idx) = self.tabs.first_dirty_index(&self.editor.buffer, &[]) {
             self.mount_tab(dirty_idx);
-            self.pending_action = Some(PendingAction::Quit(Vec::new()));
+            self.pending_action = Some(PendingAction::Quit { discarded: Vec::new(), install: false });
             self.open_unsaved_dialog = true;
             false
         } else {
@@ -3580,6 +3679,7 @@ mod tests {
             manual: false,
             outcome: Ok(UpdateCheckOutcome::UpdateAvailable {
                 latest: "9.9.9".to_owned(),
+                release: None,
             }),
         });
         assert_eq!(app.update_dialog.latest_version.as_deref(), Some("9.9.9"));
@@ -3624,6 +3724,7 @@ mod tests {
             manual: false,
             outcome: Ok(UpdateCheckOutcome::UpdateAvailable {
                 latest: "9.9.9".to_owned(),
+                release: None,
             }),
         });
         assert!(app.update_dialog.latest_version.is_none());
@@ -3633,6 +3734,7 @@ mod tests {
             manual: true,
             outcome: Ok(UpdateCheckOutcome::UpdateAvailable {
                 latest: "9.9.9".to_owned(),
+                release: None,
             }),
         });
         assert_eq!(app.update_dialog.latest_version.as_deref(), Some("9.9.9"));
@@ -3725,5 +3827,52 @@ mod tests {
         ctx.input.push_key(Key::Tab);
         ctx.frame(&mut screen, &mut app);
         assert_eq!(app.editor.buffer.selected_text(), "500");
+    }
+
+    /// 重启安装遇到未保存的文稿必须等待确认，取消后仍可从菜单恢复并保存再重启。
+    #[test]
+    fn update_restart_can_be_cancelled_before_saving() {
+        use cpui::accesskit::Role;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("文稿.md");
+        std::fs::write(&path, "正文").unwrap();
+        let mut app = test_app();
+        app.config.locale = crate::i18n::Locale::ZhCn;
+        assert!(app.open_file_path(path.clone()));
+        app.editor.buffer.insert_text("改动");
+        let edited = app.editor.buffer.text();
+        app.update_dialog.open("999.0.0".to_owned());
+        app.update_dialog.phase = UpdatePhase::Ready;
+        app.prepared_update = Some(PreparedUpdate::for_dialog_test());
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        // 在同一窗口中依次点击安装和保存对话框的按钮。
+        let mut click = |app: &mut VellirApp, label: &str| {
+            ctx.frame(&mut screen, app);
+            ctx.frame(&mut screen, app);
+            let tree = ctx.accessibility();
+            let rect = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(label)).and_then(|(_, node)| node.bounds()).unwrap_or_else(|| panic!("未找到按钮 {label}"));
+            ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 * 0.5, (rect.y0 + rect.y1) as f32 * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, app);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut screen, app);
+        };
+        click(&mut app, "重启并安装");
+        assert!(matches!(app.pending_action, Some(PendingAction::Quit { install: true, .. })));
+        click(&mut app, "取消");
+        assert!(app.pending_action.is_none());
+        assert!(app.restart.take().is_none());
+        assert!(app.editor.buffer.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "正文");
+        app.start_manual_update_check(cpui::Waker::new(|| {}));
+        assert!(app.update_job.is_none());
+        click(&mut app, "重启并安装");
+        click(&mut app, "保存");
+        assert_eq!(app.restart.take().unwrap().paths, [dir.path().to_owned(), path.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
     }
 }

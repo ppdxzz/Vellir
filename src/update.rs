@@ -1,7 +1,6 @@
-//! Zero-dependency, non-blocking release update checker.
+//! 后台检查稳定版本；用户确认后才下载经过发布密钥认证的更新包。
 //!
-//! - Uses OS-native HTTPS stacks (`WinHttp` on Windows, `/usr/bin/curl` on macOS/Unix) to avoid
-//!   bundling TLS/HTTP/JSON crates (~0 KB binary size overhead).
+//! - 沿用系统 HTTPS 客户端，签名和摘要在本地验证。
 //! - Supports dual update sources with automatic fallback: the official website's plain-text
 //!   `/version.txt` and GitHub's `/releases/latest` redirect header (no REST API rate limits).
 //! - Runs on a single one-shot `std::thread` and wakes the UI via `cpui::Waker`, leaving zero
@@ -11,6 +10,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use cpui::Waker;
+
+mod install;
+mod release;
+mod transport;
+
+pub use install::{PreparedUpdate, Restart, confirm_startup};
+pub use release::{DownloadEvent, DownloadJob, Package, Release};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WEBSITE_DOWNLOAD_URL: &str = "https://vellir.cloud.run/";
@@ -85,7 +91,7 @@ impl UpdateCheckInterval {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckOutcome {
     UpToDate,
-    UpdateAvailable { latest: String },
+    UpdateAvailable { latest: String, release: Option<Box<Release>> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,7 +259,8 @@ fn check_latest_release(prefer_website_first: bool) -> Result<UpdateCheckOutcome
         fetch_latest_from_github().or_else(|_| fetch_latest_from_website())?
     };
     if is_newer_version(&latest, CURRENT_VERSION) {
-        Ok(UpdateCheckOutcome::UpdateAvailable { latest })
+        let release = release::fetch_signed_release(&latest).map(Box::new);
+        Ok(UpdateCheckOutcome::UpdateAvailable { latest, release })
     } else {
         Ok(UpdateCheckOutcome::UpToDate)
     }
@@ -345,10 +352,10 @@ mod winhttp {
         WEBSITE_VERSION_PATH,
     };
 
-    struct Handle(*mut c_void);
+    pub(super) struct Handle(pub(super) *mut c_void);
 
     impl Handle {
-        fn new(raw: *mut c_void) -> Option<Self> {
+        pub(super) fn new(raw: *mut c_void) -> Option<Self> {
             (!raw.is_null()).then_some(Self(raw))
         }
     }
@@ -361,31 +368,23 @@ mod winhttp {
         }
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
+    pub(super) fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    unsafe fn open_session() -> Result<Handle, UpdateCheckError> {
+    /// 版本查询和包下载共享系统代理策略及连接、收发超时。
+    pub(super) fn open_session() -> Result<Handle, UpdateCheckError> {
         let agent = to_wide(concat!("Vellir/", env!("CARGO_PKG_VERSION")));
-        let session = Handle::new(WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        ))
-        .or_else(|| {
-            Handle::new(WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                null(),
-                null(),
-                0,
-            ))
-        })
-        .ok_or(UpdateCheckError::Network)?;
-        let _ = WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 6_000);
-        Ok(session)
+        // 代理配置由系统提供，用户代理字符串在整个调用期间有效。
+        unsafe {
+            let session = [WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY].into_iter()
+                .find_map(|proxy| Handle::new(WinHttpOpen(agent.as_ptr(), proxy, null(), null(), 0)))
+                .ok_or(UpdateCheckError::Network)?;
+            if WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 6_000) == 0 {
+                return Err(UpdateCheckError::Network);
+            }
+            Ok(session)
+        }
     }
 
     pub(super) fn fetch_website_version_body() -> Result<String, UpdateCheckError> {

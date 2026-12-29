@@ -97,6 +97,11 @@ sed "s/__VERSION__/$VERSION/g" "$PKG_DIR/Info.plist" > "$APP_DIR/Contents/Info.p
 # Ad-hoc sign so Apple Silicon macOS launches cleanly without signature errors
 codesign --force --deep --sign - "$APP_DIR"
 
+# 更新包只含已签名的应用，避免额外的 AppleDouble 文件或“应用程序”链接。
+if [[ -n "${VELLIR_UPDATE_PUBLIC_KEY:-}" ]]; then
+  COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata -czf "$DIST_DIR/Vellir-v${VERSION}-macos-${ARCH_LABEL}.tar.gz" -C "$DIST_DIR" Vellir.app
+fi
+
 # 4. Build compressed drag-to-Applications .dmg installer
 STAGE_DIR="$(mktemp -d)"
 cp -R "$APP_DIR" "$STAGE_DIR/Vellir.app"

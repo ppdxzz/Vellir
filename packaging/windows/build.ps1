@@ -83,6 +83,9 @@ if ((Get-Item $exe).VersionInfo.ProductVersion -cne $Version) {
 }
 $zip = Join-Path $dist "Vellir-v$Version-windows-x64.zip"
 Compress-Archive -LiteralPath $exe -DestinationPath $zip -CompressionLevel Optimal -Force
+if ($env:VELLIR_UPDATE_PUBLIC_KEY) {
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $dist "Vellir-v$Version-windows-x64.exe") -Force
+}
 if ($env:GITHUB_OUTPUT) {
     "version=$Version" >> $env:GITHUB_OUTPUT
 }

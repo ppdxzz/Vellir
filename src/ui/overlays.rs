@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cpui::{CursorIcon, Frame, IconName, Key, Rect, Sizing, StrokeStyle, Ui};
+use cpui::{CursorIcon, Frame, Gradient, IconName, Key, Rect, Sizing, StrokeStyle, Ui};
 
 use crate::command::Command;
 use crate::config::RecentFile;
@@ -1500,13 +1500,27 @@ pub fn show_delete_confirm_dialog(
 pub struct UpdateDialogState {
     pub trigger: bool,
     pub latest_version: Option<String>,
+    pub phase: UpdatePhase,
+    pub notes: Vec<String>,
+    pub date: String,
+    pub can_install: bool,
 }
 
 impl UpdateDialogState {
+    /// 打开新版本提示，清除上个版本的说明及下载状态。
     pub fn open(&mut self, latest: String) {
-        self.latest_version = Some(latest);
-        self.trigger = true;
+        *self = Self { trigger: true, latest_version: Some(latest), ..Self::default() };
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum UpdatePhase {
+    #[default]
+    Available,
+    Downloading { received: u64, total: u64 },
+    Verifying,
+    Ready,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1516,9 +1530,13 @@ pub enum UpdateDialogDecision {
     DownloadGitHub,
     Skip,
     Later,
+    Start,
+    Cancel,
+    Install,
+    Hide,
 }
 
-/// Minimalist centered update modal inspired by modern native macOS software updaters.
+/// 更新弹窗将可滚动的版本说明与固定操作区分开，后台下载期间允许收起。
 pub fn show_update_dialog(
     ui: &mut Ui<'_>,
     state: &mut UpdateDialogState,
@@ -1530,149 +1548,86 @@ pub fn show_update_dialog(
         close_other_dialogs(ui, Some("update_available"));
         ui.open_dialog("update_available");
     }
-    let Some(latest) = state.latest_version.clone() else {
+    let Some(latest) = state.latest_version.as_deref() else {
         return UpdateDialogDecision::None;
     };
+    if !ui.is_dialog_open("update_available") {
+        return UpdateDialogDecision::None;
+    }
+
     let s = locale.strings();
-    let zh = locale == Locale::ZhCn;
-    let theme = spec.ui;
+    let theme = spec.ui.with_radius(8);
+    let title = match state.phase {
+        UpdatePhase::Available => s.update_available,
+        UpdatePhase::Downloading { .. } => s.update_downloading,
+        UpdatePhase::Verifying => s.update_verifying,
+        UpdatePhase::Ready => s.update_ready,
+        UpdatePhase::Failed(_) => s.update_failed,
+    };
+    let dismiss = match state.phase {
+        UpdatePhase::Available | UpdatePhase::Failed(_) => UpdateDialogDecision::Later,
+        _ => UpdateDialogDecision::Hide,
+    };
     let mut decision = UpdateDialogDecision::None;
 
-    ui.dialog("update_available").children(|ui| {
-        ui.column()
-            .w_fill()
-            .pt(4)
-            .pb(2)
-            .gap(12)
-            .items_center()
-            .children(|ui| {
-                // 1. Static vector celebratory brand hero (zero animation / 0% idle CPU)
-                ui.custom_area(UPDATE_LOGO_TAG, Sizing::FILL, Sizing::Fixed(98.0))
-                    .revision(theme_rev)
-                    .response();
-
-                // 2. Refined borderless version transition pill + calm headline & subtitle
-                ui.column().w_fill().gap(8).items_center().children(|ui| {
-                    ui.row()
-                        .px(11)
-                        .py(3)
-                        .rounded(99)
-                        .bg(theme.accent.alpha(if theme.is_dark() { 0.16 } else { 0.09 }))
-                        .gap(6)
-                        .items_center()
-                        .children(|ui| {
-                            ui.text(format!("v{CURRENT_VERSION}"))
-                                .text_size(11.5)
-                                .text_color(theme.muted_foreground);
-                            ui.icon(IconName::ArrowRight)
-                                .size(11)
-                                .text_color(theme.accent.alpha(0.75));
-                            ui.text(format!("v{latest}"))
-                                .text_size(11.5)
-                                .font_semibold()
-                                .text_color(theme.accent);
+    // 只调整弹窗外层的内边距，横幅与底栏贴边，内部控件仍使用常规间距。
+    let panel = cpui::Theme { spacing: 0.0, radius_lg: 16.0, surface: spec.elevated, ..theme };
+    ui.with_theme(panel, |ui| {
+        ui.dialog("update_available").children(|ui| {
+            ui.with_theme(theme, |ui| {
+                let tint = Gradient::linear(110.0, theme.accent.alpha(0.11), theme.success.alpha(0.08)).via(spec.elevated);
+                let header_height = (ui.window_size().1 - 292.0).clamp(76.0, 106.0);
+                ui.stack().w_fill().h(header_height).rounded_t(16).bg_gradient(tint).overflow_hidden().children(|ui| {
+                    ui.custom_area(UPDATE_LOGO_TAG, Sizing::FILL, Sizing::FILL).revision(theme_rev).pointer_events_none().response();
+                    ui.column().fill().pl(102).pr(52).justify_center().gap(8).children(|ui| {
+                        ui.heading(title).text_size(20).font_bold().text_color(spec.heading);
+                        ui.row().items_center().gap(8).children(|ui| {
+                            ui.text(format_args!("Vellir {CURRENT_VERSION}")).text_size(13).muted();
+                            ui.icon(IconName::ArrowRight).size(14).text_color(theme.muted_foreground);
+                            ui.row().px(10).py(3).rounded_full().bg(theme.accent.alpha(0.12)).children(|ui| {
+                                ui.text(format_args!("v{latest}")).text_size(13).font_semibold().text_color(spec.link).truncate();
+                            });
                         });
-
-                    ui.column().w_fill().gap(5).items_center().children(|ui| {
-                        let headline = if zh {
-                            format!("Vellir {latest} 已发布")
-                        } else {
-                            format!("Vellir {latest} is here")
-                        };
-                        ui.text(headline)
-                            .text_size(20)
-                            .font_bold()
-                            .text_color(spec.heading);
-
-                        ui.text(s.dlg_update_subtitle)
-                            .text_size(12.5)
-                            .text_color(theme.muted_foreground);
                     });
-                });
-
-                // 3. Clean paired download buttons (soft secondary + crisp primary)
-                ui.row()
-                    .w(356)
-                    .pt(8)
-                    .gap(10)
-                    .items_center()
-                    .children(|ui| {
-                        if zh {
-                            if ui
-                                .button(s.btn_download_github)
-                                .icon_end(IconName::ExternalLink)
-                                .w_fill()
-                                .clicked()
-                            {
-                                decision = UpdateDialogDecision::DownloadGitHub;
-                            }
-                            if ui
-                                .button(s.btn_download_website)
-                                .icon(IconName::Download)
-                                .primary()
-                                .w_fill()
-                                .clicked()
-                            {
-                                decision = UpdateDialogDecision::DownloadWebsite;
-                            }
-                        } else {
-                            if ui
-                                .button(s.btn_download_website)
-                                .icon_end(IconName::ExternalLink)
-                                .w_fill()
-                                .clicked()
-                            {
-                                decision = UpdateDialogDecision::DownloadWebsite;
-                            }
-                            if ui
-                                .button(s.btn_download_github)
-                                .icon(IconName::Download)
-                                .primary()
-                                .w_fill()
-                                .clicked()
-                            {
-                                decision = UpdateDialogDecision::DownloadGitHub;
-                            }
-                        }
-                    });
-
-                // 4. Whisper-quiet centered secondary actions
-                let mut quiet_theme = theme;
-                quiet_theme.foreground = theme.muted_foreground;
-                ui.with_theme(quiet_theme, |ui| {
-                    ui.row().pt(2).gap(6).items_center().children(|ui| {
-                        if ui.button(s.btn_skip_version).ghost().small().clicked() {
-                            decision = UpdateDialogDecision::Skip;
-                        }
-                        ui.text("·")
-                            .text_size(12)
-                            .text_color(theme.muted_foreground.alpha(0.55));
-                        if ui.button(s.btn_later).ghost().small().clicked() {
-                            decision = UpdateDialogDecision::Later;
+                    ui.row().absolute().right(12).top(12).rounded_full().bg(spec.elevated.alpha(0.92)).children(|ui| {
+                        if ui.button(s.close_tip).small().ghost().icon(IconName::Close).icon_only().tooltip(s.close_tip).clicked() {
+                            decision = dismiss;
                         }
                     });
                 });
-
-                if decision == UpdateDialogDecision::None
-                    && ui.input().preedit.is_empty()
-                    && ui.take_key(Key::Enter)
-                {
-                    decision = if zh {
-                        UpdateDialogDecision::DownloadWebsite
-                    } else {
-                        UpdateDialogDecision::DownloadGitHub
-                    };
-                }
+                ui.separator();
+                ui.column().w_fill().px(28).pt(20).pb(18).gap(14).children(|ui| {
+                    if !state.notes.is_empty() || matches!(state.phase, UpdatePhase::Available) {
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.text(s.update_notes).text_size(15).font_bold().text_color(spec.heading);
+                            ui.spacer();
+                            ui.text(&state.date).text_size(12).muted();
+                        });
+                    }
+                    if !state.notes.is_empty() {
+                        ui.key(latest, |ui| show_update_notes(ui, &state.notes, spec));
+                    } else if matches!(state.phase, UpdatePhase::Available) && ui.button(s.update_details).link().icon_end(IconName::ExternalLink).clicked() {
+                        decision = UpdateDialogDecision::DownloadGitHub;
+                    }
+                    show_update_status(ui, state, locale, spec);
+                });
+                ui.separator();
+                let (px, py, gap) = if ui.window_size().0 < 510.0 || ui.window_size().1 < 410.0 { (12, 10, 6) } else { (20, 16, 10) };
+                ui.row().w_fill().px(px).py(py).gap(gap).items_center().rounded_b(16).bg(theme.surface.alpha(0.66)).children(|ui| {
+                    // 下载完成时换一组按钮标识，避免“后台下载”的松开事件误触安装。
+                    let action = ui.key(std::mem::discriminant(&state.phase), |ui| show_update_actions(ui, state, locale));
+                    if action != UpdateDialogDecision::None {
+                        decision = action;
+                    }
+                });
             });
+        });
     });
-
-    if decision != UpdateDialogDecision::None || ui.dialog_dismissed("update_available") {
+    if ui.dialog_dismissed("update_available") {
+        decision = dismiss;
+    }
+    if !matches!(decision, UpdateDialogDecision::None | UpdateDialogDecision::Start) {
         ui.close_dialog("update_available");
-        if decision == UpdateDialogDecision::None {
-            decision = UpdateDialogDecision::Later;
-        }
-    } else if !ui.is_dialog_open("update_available") {
-        state.latest_version = None;
     }
     decision
 }
@@ -1780,6 +1735,128 @@ fn quick_heading_rows(items: &[OutlineItem], query: &str) -> Vec<QuickOpenRow> {
             target: QuickTarget::Heading { line: item.line, level: item.level },
         }
     }).collect()
+}
+
+/// 下载时显示真实字节进度，其他阶段只展示对应的操作提示。
+fn show_update_status(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Locale, spec: ThemeSpec) {
+    let s = locale.strings();
+    let theme = spec.ui;
+    let (icon, text, color) = match &state.phase {
+        UpdatePhase::Available if state.can_install => (IconName::Refresh, s.dlg_update_subtitle, theme.muted_foreground),
+        UpdatePhase::Available => (IconName::Info, s.update_manual, theme.muted_foreground),
+        UpdatePhase::Downloading { received, total } => {
+            ui.column().w_fill().gap(8).children(|ui| {
+                let fraction = *received as f64 / *total as f64;
+                let mib = 1_048_576.0;
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text(format_args!("{:.1} / {:.1} MiB", *received as f64 / mib, *total as f64 / mib)).text_sm().muted();
+                    ui.spacer();
+                    ui.text(format_args!("{:.0}%", fraction * 100.0)).text_sm().font_semibold().text_color(spec.link);
+                });
+                ui.progress(fraction);
+            });
+            return;
+        }
+        UpdatePhase::Verifying => (IconName::ShieldCheck, s.update_checking_package, theme.muted_foreground),
+        UpdatePhase::Ready => (IconName::Success, s.update_verified, spec.link),
+        UpdatePhase::Failed(error) => (IconName::Alert, error.as_str(), theme.danger),
+    };
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.icon(icon).size(15).text_color(color);
+        ui.text(text).text_size(13).line_height(20).text_color(color);
+    });
+}
+
+/// 按当前阶段提供下载、取消或重启入口，只有主动确认才能安装。
+fn show_update_actions(ui: &mut Ui<'_>, state: &UpdateDialogState, locale: Locale) -> UpdateDialogDecision {
+    let s = locale.strings();
+    let mut action = UpdateDialogDecision::None;
+    match state.phase {
+        UpdatePhase::Available => {
+            if ui.button(s.btn_skip_version).ghost().small().clicked() {
+                action = UpdateDialogDecision::Skip;
+            }
+            ui.spacer();
+            if ui.button(s.btn_later).outline().clicked() {
+                action = UpdateDialogDecision::Later;
+            }
+            if state.can_install {
+                if ui.button(s.btn_update_now).icon(IconName::Download).primary().clicked() {
+                    action = UpdateDialogDecision::Start;
+                }
+            } else {
+                let website = (s.btn_download_website, UpdateDialogDecision::DownloadWebsite);
+                let github = (s.btn_download_github, UpdateDialogDecision::DownloadGitHub);
+                let (primary, secondary) = if locale == Locale::ZhCn { (website, github) } else { (github, website) };
+                let narrow = ui.window_size().0 < 510.0;
+                let extra = if narrow { ui.button(secondary.0) } else { ui.button(secondary.0).icon_end(IconName::ExternalLink) };
+                if extra.outline().clicked() {
+                    action = secondary.1;
+                }
+                let preferred = if narrow { ui.button(primary.0) } else { ui.button(primary.0).icon(IconName::Download) };
+                if preferred.primary().clicked() {
+                    action = primary.1;
+                }
+            }
+        }
+        UpdatePhase::Downloading { .. } => {
+            if ui.button(s.btn_update_cancel).ghost().clicked() {
+                action = UpdateDialogDecision::Cancel;
+            }
+            ui.spacer();
+            if ui.button(s.btn_update_background).primary().clicked() {
+                action = UpdateDialogDecision::Hide;
+            }
+        }
+        UpdatePhase::Verifying => {
+            ui.spacer();
+            if ui.button(s.btn_update_hide).primary().clicked() {
+                action = UpdateDialogDecision::Hide;
+            }
+        }
+        UpdatePhase::Ready => {
+            ui.spacer();
+            if ui.button(s.btn_later).outline().clicked() {
+                action = UpdateDialogDecision::Hide;
+            }
+            // 按钮控件也会接收回车，先消费按键以免下载结束时误触安装。
+            ui.take_key(Key::Enter);
+            if ui.button(s.btn_update_install).icon(IconName::Refresh).primary().clicked() {
+                action = UpdateDialogDecision::Install;
+            }
+        }
+        UpdatePhase::Failed(_) => {
+            ui.spacer();
+            if ui.button(s.btn_update_manual).icon_end(IconName::ExternalLink).outline().clicked() {
+                action = UpdateDialogDecision::DownloadGitHub;
+            }
+            if ui.button(s.btn_update_retry).icon(IconName::Refresh).primary().clicked() {
+                action = UpdateDialogDecision::Start;
+            }
+        }
+    }
+    action
+}
+
+/// 将发布说明排成悬挂缩进的条目，给固定的标题、状态提示和操作栏预留空间。
+fn show_update_notes(ui: &mut Ui<'_>, notes: &[String], spec: ThemeSpec) {
+    let max_height = (ui.window_size().1 - 322.0).clamp(56.0, 220.0);
+    ui.scroll().w_fill().max_h(max_height).scrollbar(cpui::Scrollbar::Auto).pr(12).gap(10).children(|ui| {
+        for note in notes {
+            ui.row().w_fill().items_start().gap(10).children(|ui| {
+                ui.row().mt(8).size(5, 5).rounded_full().bg(spec.ui.accent);
+                ui.rich_text::<()>(|line| {
+                    // 保留正文原样，只加粗简短的条目标题。
+                    if let Some((label, body)) = note.split_once(['：', ':']) && label.chars().count() <= 24 && !body.starts_with("//") {
+                        line.bold(label).text_color(spec.heading);
+                        line.text(&note[label.len()..]);
+                    } else {
+                        line.text(note);
+                    }
+                }).w_fill().text_size(13.5).line_height(22);
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1891,4 +1968,63 @@ mod quick_open_tests {
         assert!(refresh(&mut state, None));
         assert!(!refresh(&mut state, None));
     }
+}
+
+/// 最小窗口里关闭进度、后台完成并重新打开时，须明确点击安装才能重启。
+#[cfg(test)]
+#[test]
+fn update_dialog_preserves_hidden_download_until_explicit_install() {
+    use cpui::{App, Context, Offscreen, accesskit::Role};
+    use crate::theme::BuiltinTheme;
+
+    struct Preview(UpdateDialogState, UpdateDialogDecision);
+
+    impl App for Preview {
+        /// 仅渲染更新弹窗，记录本帧的按钮操作。
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let action = show_update_dialog(ui, &mut self.0, Locale::ZhCn, BuiltinTheme::Paper.spec(), 1);
+            if action != UpdateDialogDecision::None {
+                self.1 = action;
+            }
+        }
+    }
+
+    let mut app = Preview(UpdateDialogState::default(), UpdateDialogDecision::None);
+    app.0.open("9.9.9".to_owned());
+    app.0.can_install = true;
+    app.0.notes = vec!["编辑体验：修复多标签页关闭时的保存确认问题。".repeat(4); 12];
+    let mut ctx = Context::new(BuiltinTheme::Paper.spec().ui);
+    let mut screen = Offscreen::new(680.0, 460.0, 1.0).unwrap();
+
+    // 按实际按钮坐标点击，同时检查长日志没有把底栏挤出可见区域。
+    let click = |ctx: &mut Context, screen: &mut Offscreen, app: &mut Preview, label: &str| {
+        ctx.frame(screen, app);
+        ctx.frame(screen, app);
+        let tree = ctx.accessibility();
+        let rect = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(label)).and_then(|(_, node)| node.bounds()).unwrap_or_else(|| panic!("找不到按钮 {label}"));
+        assert!(rect.x0 >= 0.0 && rect.y0 >= 0.0 && rect.x1 <= 680.0 && rect.y1 <= 460.0, "{label} 坐标超出窗口 {rect:?}");
+        ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 * 0.5, (rect.y0 + rect.y1) as f32 * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(screen, app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(screen, app);
+    };
+    click(&mut ctx, &mut screen, &mut app, "立即更新");
+    assert_eq!(app.1, UpdateDialogDecision::Start);
+    app.0.phase = UpdatePhase::Downloading { received: 1, total: 2 };
+    click(&mut ctx, &mut screen, &mut app, "后台下载");
+    assert_eq!(app.1, UpdateDialogDecision::Hide);
+    app.0.phase = UpdatePhase::Ready;
+    ctx.frame(&mut screen, &mut app);
+    assert_eq!(app.0.latest_version.as_deref(), Some("9.9.9"));
+    assert_eq!(app.0.notes.len(), 12);
+    app.0.trigger = true;
+    ctx.frame(&mut screen, &mut app);
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut screen, &mut app);
+    assert_ne!(app.1, UpdateDialogDecision::Install);
+    click(&mut ctx, &mut screen, &mut app, "重启并安装");
+    assert_eq!(app.1, UpdateDialogDecision::Install);
 }
