@@ -12,8 +12,17 @@ pub enum MathNode {
     Frac { num: String, den: String },
 }
 
+const MAX_LATEX_DEPTH: usize = 32;
+
 /// Converts inline LaTeX math (without surrounding `$`) into crisp Unicode mathematical text.
 pub fn format_latex_inline(raw: &str) -> String {
+    format_latex_inline_depth(raw, 0)
+}
+
+fn format_latex_inline_depth(raw: &str, depth: usize) -> String {
+    if depth >= MAX_LATEX_DEPTH {
+        return raw.to_owned();
+    }
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0usize;
@@ -45,13 +54,13 @@ pub fn format_latex_inline(raw: &str) -> String {
                     "frac" | "dfrac" | "tfrac" => {
                         let num = read_group(&chars, &mut i);
                         let den = read_group(&chars, &mut i);
-                        let fnum = format_latex_inline(&num);
-                        let fden = format_latex_inline(&den);
+                        let fnum = format_latex_inline_depth(&num, depth + 1);
+                        let fden = format_latex_inline_depth(&den, depth + 1);
                         out.push_str(&format!("({fnum})/({fden})"));
                     }
                     "sqrt" => {
                         let inner = read_group(&chars, &mut i);
-                        let formatted = format_latex_inline(&inner);
+                        let formatted = format_latex_inline_depth(&inner, depth + 1);
                         out.push('√');
                         if formatted.chars().count() > 1 {
                             out.push('(');
@@ -85,7 +94,7 @@ pub fn format_latex_inline(raw: &str) -> String {
             '^' => {
                 i += 1;
                 let group = read_group(&chars, &mut i);
-                let formatted = format_latex_inline(&group);
+                let formatted = format_latex_inline_depth(&group, depth + 1);
                 if let Some(sup) = to_superscript(&formatted) {
                     out.push_str(&sup);
                 } else {
@@ -96,7 +105,7 @@ pub fn format_latex_inline(raw: &str) -> String {
             '_' => {
                 i += 1;
                 let group = read_group(&chars, &mut i);
-                let formatted = format_latex_inline(&group);
+                let formatted = format_latex_inline_depth(&group, depth + 1);
                 if let Some(sub) = to_subscript(&formatted) {
                     out.push_str(&sub);
                 } else {
@@ -169,15 +178,14 @@ pub fn parse_display_math(raw: &str) -> Vec<MathNode> {
     nodes
 }
 
-/// Computes display height for a block math expression.
-pub fn measure_display_math(fonts: &FontSystem, raw: &str) -> (f32, f32) {
-    let nodes = parse_display_math(raw);
+/// Computes display width and height for pre-parsed display math nodes.
+pub fn measure_display_math_nodes(fonts: &FontSystem, nodes: &[MathNode]) -> (f32, f32) {
     let main_font = Font::new(FontKind::Math, 18.0);
     let frac_font = Font::new(FontKind::Math, 14.5);
     let mut width = 0.0f32;
     let mut has_frac = false;
 
-    for node in &nodes {
+    for node in nodes {
         match node {
             MathNode::Text(s) => {
                 width += fonts.measure(main_font, s) + 2.0;
@@ -195,25 +203,27 @@ pub fn measure_display_math(fonts: &FontSystem, raw: &str) -> (f32, f32) {
     (width, height)
 }
 
-/// Paints a centered display math block directly onto `cpui::Frame`.
-pub fn paint_display_math(
+/// Paints pre-parsed display math nodes onto `cpui::Frame` without re-parsing LaTeX.
+pub fn paint_display_math_nodes(
     frame: &mut Frame<'_>,
     box_rect: Rect,
     clip: Rect,
-    raw: &str,
+    nodes: &[MathNode],
     theme: Theme,
 ) {
-    let nodes = parse_display_math(raw);
     let main_font = Font::new(FontKind::Math, 18.0);
     let frac_font = Font::new(FontKind::Math, 14.5);
 
+    let mut frac_widths: Vec<(f32, f32)> = Vec::new();
     let mut total_w = 0.0f32;
-    for node in &nodes {
+    for node in nodes {
         match node {
             MathNode::Text(s) => total_w += frame.measure(main_font, s) + 2.0,
             MathNode::Frac { num, den } => {
-                let w = frame.measure(frac_font, num).max(frame.measure(frac_font, den));
-                total_w += w + 16.0;
+                let nw = frame.measure(frac_font, num);
+                let dw = frame.measure(frac_font, den);
+                frac_widths.push((nw, dw));
+                total_w += nw.max(dw) + 16.0;
             }
         }
     }
@@ -224,15 +234,16 @@ pub fn paint_display_math(
     let main_baseline = mid_y + (main_m.ascent - main_m.descent) * 0.5;
     let mut x = box_rect.x + ((box_rect.w - total_w) * 0.5).max(12.0);
     let ink: Color = theme.foreground;
+    let mut frac_idx = 0usize;
 
-    for node in &nodes {
+    for node in nodes {
         match node {
             MathNode::Text(s) => {
                 x = frame.text(main_font, (x, main_baseline), s, ink, clip) + 2.0;
             }
             MathNode::Frac { num, den } => {
-                let nw = frame.measure(frac_font, num);
-                let dw = frame.measure(frac_font, den);
+                let (nw, dw) = frac_widths[frac_idx];
+                frac_idx += 1;
                 let bar_w = nw.max(dw) + 10.0;
                 let bar_x = x + 3.0;
                 // Horizontal fraction bar
@@ -505,5 +516,15 @@ mod tests {
         let nodes = parse_display_math(r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}");
         assert_eq!(nodes.len(), 2);
         assert!(matches!(nodes[1], MathNode::Frac { .. }));
+    }
+
+    #[test]
+    fn deeply_nested_latex_never_overflows_stack() {
+        let mut expr = String::from("x");
+        for _ in 0..200 {
+            expr = format!("^{{{expr}}}");
+        }
+        let out = format_latex_inline(&expr);
+        assert!(!out.is_empty());
     }
 }

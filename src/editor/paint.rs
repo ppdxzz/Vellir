@@ -3,8 +3,8 @@ use std::ops::Range;
 use cpui::{Color, Font, Frame, Rect, TextDirection, Theme};
 
 use crate::markdown::{InlineSpan, LineKind, line_prefix_bytes, prefix_marker_range};
-use crate::math::paint_display_math;
-use crate::mermaid::paint_mermaid;
+use crate::math::paint_display_math_nodes;
+use crate::mermaid::paint_prepared_mermaid;
 use crate::syntax::{highlight_line, token_color_with_palette};
 
 use super::inline::{build_row_runs, callout_accent_color, styled_font};
@@ -133,7 +133,7 @@ impl EditorView {
 
             // Standalone image line in Live Preview: render decoded RGBA pixels directly!
             if self.mode == EditorMode::LivePreview
-                && let Some(img_display) = &row.image
+                && let Some(img_display) = row.image()
             {
                 let is_caret_row =
                     self.focused && line_idx == caret_line && self.caret_is_on_row(row, caret_col);
@@ -155,7 +155,7 @@ impl EditorView {
 
             // Display math card (`$$ ... $$`) in Live Preview: stacked vertical fractions + live edit!
             if self.mode == EditorMode::LivePreview
-                && let Some(math_vis) = &row.display_math
+                && let Some(math_vis) = row.display_math()
             {
                 let is_caret_row =
                     self.focused && line_idx == caret_line && self.caret_is_on_row(row, caret_col);
@@ -177,7 +177,7 @@ impl EditorView {
 
             // Pure-Rust offline Mermaid diagram card (` ```mermaid `) in Live Preview!
             if self.mode == EditorMode::LivePreview
-                && let Some(mermaid_vis) = &row.mermaid
+                && let Some(mermaid_vis) = row.mermaid()
             {
                 self.paint_mermaid_row(frame, rect, row, screen_y, mermaid_vis, theme);
                 continue;
@@ -434,14 +434,8 @@ impl EditorView {
             clip,
         );
 
-        // Render each non-empty math line stacked cleanly inside the card.
-        let math_lines: Vec<&str> = math_vis
-            .expr
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if math_lines.is_empty() {
+        // Render each pre-parsed math line stacked cleanly inside the card (zero per-frame parsing).
+        if math_vis.parsed_lines.is_empty() {
             let font = Font::ui(12.5);
             let m = frame.metrics(font);
             frame.text(
@@ -455,11 +449,11 @@ impl EditorView {
                 clip,
             );
         } else {
-            let per_h = math_vis.formula_h / math_lines.len() as f32;
+            let per_h = math_vis.formula_h / math_vis.parsed_lines.len() as f32;
             let mut ly = card_rect.y + 7.0;
-            for expr_line in math_lines {
+            for nodes in &math_vis.parsed_lines {
                 let box_rect = Rect::new(card_rect.x + 8.0, ly, card_rect.w - 16.0, per_h);
-                paint_display_math(frame, box_rect, card_rect.intersect(clip), expr_line, theme);
+                paint_display_math_nodes(frame, box_rect, card_rect.intersect(clip), nodes, theme);
                 ly += per_h;
             }
         }
@@ -631,18 +625,18 @@ impl EditorView {
             clip,
         );
 
-        // Paint the pure-Rust vector diagram inside the card body!
+        // Paint the pre-parsed vector diagram inside the card body (zero per-frame parsing/layering).
         let diag_rect = Rect::new(
             card_rect.x + 6.0,
             card_rect.y + MERMAID_HEADER_H + 4.0,
             card_rect.w - 12.0,
             mermaid_vis.diagram_h,
         );
-        paint_mermaid(
+        paint_prepared_mermaid(
             frame,
             diag_rect,
             diag_rect.intersect(clip),
-            &mermaid_vis.source,
+            &mermaid_vis.prepared,
             theme,
         );
     }
@@ -1284,11 +1278,24 @@ impl EditorView {
             && !lang.is_empty()
             && !slice.is_empty()
         {
-            let tokens = highlight_line(lang, slice);
+            // Highlight the full logical line so wrapped strings/comments stay intact across sub-rows.
+            let tokens = highlight_line(lang, line_text);
+            let row_start = row.byte_range.start;
+            let row_end = row.byte_range.end;
             let mut x = x0;
             for tok in tokens {
-                let col = token_color_with_palette(tok.kind, self.theme_spec.code, theme.foreground);
-                x = frame.text(row.font, (x, baseline_y), &slice[tok.range], col, clip);
+                if tok.range.end <= row_start {
+                    continue;
+                }
+                if tok.range.start >= row_end {
+                    break;
+                }
+                let s = tok.range.start.max(row_start);
+                let e = tok.range.end.min(row_end);
+                if s < e {
+                    let col = token_color_with_palette(tok.kind, self.theme_spec.code, theme.foreground);
+                    x = frame.text(row.font, (x, baseline_y), &line_text[s..e], col, clip);
+                }
             }
         } else if let Some(mrange) = marker_range
             && mrange.end <= row.byte_range.end

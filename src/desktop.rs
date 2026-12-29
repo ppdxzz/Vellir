@@ -11,7 +11,7 @@ pub enum Target<'a> {
     Reveal(&'a Path),
 }
 
-/// 沿用 macOS 系统打开方式。
+/// 沿用 macOS 系统打开方式，并异步回收子进程避免僵尸进程累积。
 #[cfg(not(windows))]
 pub fn open(target: Target<'_>) -> io::Result<()> {
     let mut command = std::process::Command::new("/usr/bin/open");
@@ -22,7 +22,13 @@ pub fn open(target: Target<'_>) -> io::Result<()> {
         }
         Target::Reveal(path) => command.arg("-R").arg(path),
     };
-    command.spawn().map(|_| ())
+    let mut child = command.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("vellir-open-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// 将本地路径或受支持的链接直接交给 Windows 外壳，不拼接命令行。
@@ -32,7 +38,7 @@ pub fn open(target: Target<'_>) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize};
-    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let (value, reveal) = match target {
@@ -48,10 +54,12 @@ pub fn open(target: Target<'_>) -> io::Result<()> {
     }
     wide.push(0);
 
-    // 路径缓冲在调用期间有效，两个分支都在退出前释放本次初始化和外壳分配的资源。
+    // 路径缓冲在调用期间有效，按 COM 初始化结果成对释放资源（兼容调用线程已为 MTA 的场景）。
     unsafe {
+        const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
         let hr = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
-        if hr < 0 {
+        let should_uninit = hr >= 0;
+        if hr < 0 && hr != RPC_E_CHANGED_MODE {
             return Err(io::Error::from_raw_os_error(hr));
         }
         let result = if reveal {
@@ -70,7 +78,7 @@ pub fn open(target: Target<'_>) -> io::Result<()> {
         } else {
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                fMask: SEE_MASK_FLAG_NO_UI,
                 lpVerb: windows_sys::w!("open"),
                 lpFile: wide.as_ptr(),
                 nShow: SW_SHOWNORMAL,
@@ -82,7 +90,9 @@ pub fn open(target: Target<'_>) -> io::Result<()> {
                 Ok(())
             }
         };
-        CoUninitialize();
+        if should_uninit {
+            CoUninitialize();
+        }
         result
     }
 }

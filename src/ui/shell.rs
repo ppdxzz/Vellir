@@ -50,16 +50,20 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
 
     let mut palette_resp = None;
 
-    ui.row()
+    let mut toolbar = ui
+        .row()
         .w_fill()
         .h(bar_h)
         .pl(pad_l)
         .pr(pad_r)
         .gap(4)
         .items_center()
-        .bg(theme.background)
-        .drag_window()
-        .children(|ui| {
+        .bg(theme.background);
+    #[cfg(target_os = "macos")]
+    {
+        toolbar = toolbar.drag_window();
+    }
+    toolbar.children(|ui| {
             #[cfg(windows)]
             super::windows_menu::show(ui, props, out);
 

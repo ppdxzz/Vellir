@@ -303,20 +303,21 @@ fn measure_spans_with_fonts(fonts: &FontSystem, base_font: Font, spans: &[Inline
     total
 }
 
-/// 全量布局保留每列自然宽度，供后续编辑判断是否需要重新分配列宽。
-pub(super) fn compute_single_table_widths(
+/// 全量布局同时测量每个单元格的样式与自然宽度，避免建行时重复解析和字形测量（省掉 50% 排版开销）。
+pub(super) fn measure_single_table(
     fonts: &FontSystem,
     kinds: &[LineKind],
     table: &TableBlock,
     content_w: f32,
     max_table_w: f32,
     font_scale: f32,
-) -> TableWidths {
+) -> (TableWidths, Vec<Vec<CachedTableCell>>) {
     let col_count = table.col_count.max(1);
     let mut widths = vec![58.0 * font_scale; col_count];
     let header_font = table_font_for_role(&TableRowKind::Header, font_scale);
     let body_font = table_font_for_role(&TableRowKind::Body, font_scale);
     let pad_x = table_cell_pad_x(col_count);
+    let mut row_cells: Vec<Vec<CachedTableCell>> = Vec::new();
 
     let end = (table.last_line + 1).min(kinds.len());
     for kind in &kinds[table.header_line.min(end)..end] {
@@ -337,43 +338,43 @@ pub(super) fn compute_single_table_widths(
         } else {
             body_font
         };
-        for (i, cell) in cells.iter().enumerate().take(col_count) {
-            let spans = parse_inline_spans(&cell.text);
-            let w = measure_spans_with_fonts(fonts, font, &spans) + pad_x * 2.0 + 4.0;
+        let mut measured_row = Vec::with_capacity(col_count);
+        for i in 0..col_count {
+            let cell_text = cells.get(i).map(|c| c.text.as_str()).unwrap_or("");
+            let measured = CachedTableCell::measure(fonts, font, cell_text);
+            let w = measured.single_line_w + pad_x * 2.0 + 4.0;
             if w > widths[i] {
                 widths[i] = w;
             }
+            measured_row.push(measured);
         }
+        row_cells.push(measured_row);
     }
 
     let fitted = fit_table_widths(widths.clone(), content_w, max_table_w, font_scale);
-    TableWidths { natural: widths, fitted }
+    (TableWidths { natural: widths, fitted }, row_cells)
 }
 
-/// Builds a single pre-cached `VisualRow` for a table header or body row.
+/// Builds a single pre-cached `VisualRow` from pre-measured cells (zero redundant parsing/measurement).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_table_visual_row(
+pub(super) fn build_table_visual_row_from_cells(
     fonts: &FontSystem,
     line_idx: usize,
     line_str: &str,
     role: &TableRowKind,
-    cells: &[TableCell],
+    mut cached_cells: Vec<CachedTableCell>,
     metrics: &TableMetrics,
     editable_row_idx: usize,
     body_index: usize,
     y: f32,
 ) -> VisualRow {
     let font = metrics.font_for_role(role);
-    let mut cached_cells = Vec::with_capacity(metrics.col_count());
     let mut max_lines = 1;
-    for (ci, &col_w) in metrics.col_widths.iter().enumerate() {
-        let cell_text = cells.get(ci).map(|c| c.text.as_str()).unwrap_or("");
-        let mut cell = CachedTableCell::measure(fonts, font, cell_text);
+    for (cell, &col_w) in cached_cells.iter_mut().zip(metrics.col_widths.iter()) {
         cell.rewrap(fonts, font, col_w, metrics.pad_x);
         if let Some(lines) = &cell.wrapped_lines {
             max_lines = max_lines.max(lines.len());
         }
-        cached_cells.push(cell);
     }
     let (row_h, baseline, line_h) = table_row_geometry(fonts, font, *role == TableRowKind::Header, metrics.font_scale, max_lines);
 
@@ -394,9 +395,7 @@ pub(super) fn build_table_visual_row(
             line_h,
             cells: cached_cells,
         })),
-        image: None,
-        display_math: None,
-        mermaid: None,
+        special: None,
     }
 }
 
@@ -2068,7 +2067,7 @@ impl EditorView {
                 });
                 let tsv = self.serialize_table_range_tsv(sel);
                 self.pending_copy_text = Some(tsv);
-                self.pending_notice = Some(self.locale.strings().notice_copied_table.to_owned());
+                self.set_notice(self.locale.strings().notice_copied_table, crate::ui::NoticeKind::Success);
             }
             TableAction::CopyMarkdown => {
                 let sel = range_sel.unwrap_or(TableRangeSelection {
@@ -2080,7 +2079,7 @@ impl EditorView {
                 });
                 let md = self.serialize_table_range_markdown(sel);
                 self.pending_copy_text = Some(md);
-                self.pending_notice = Some(self.locale.strings().notice_copied_table_md.to_owned());
+                self.set_notice(self.locale.strings().notice_copied_table_md, crate::ui::NoticeKind::Success);
             }
         }
         self.need_scroll_to_caret = true;

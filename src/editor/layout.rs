@@ -6,19 +6,19 @@ use crate::markdown::{
     LineKind, TableRowKind, classify_lines, classify_non_code_line, line_prefix_bytes,
 };
 
-use super::inline::{build_row_runs, collect_special_blocks, measure_multiline_math_height, wrap_line};
+use super::inline::{build_row_runs, collect_special_blocks, prepare_multiline_math, wrap_line};
 use super::table::{
-    TABLE_BOTTOM_GAP, TABLE_TOP_GAP, TableMetrics, build_table_visual_row,
-    compute_single_table_widths, table_body_font_size, table_origin_x_for,
+    TABLE_BOTTOM_GAP, TABLE_TOP_GAP, TableMetrics, build_table_visual_row_from_cells,
+    measure_single_table, table_body_font_size, table_origin_x_for,
 };
 use super::{
     BODY_FONT_SIZE, BOTTOM_PADDING, CODE_FONT_SIZE, DisplayMathVisual, EditorMode, EditorView,
     HORIZONTAL_MARGIN, IMAGE_MAX_HEIGHT, IMAGE_PLACEHOLDER_H, IMAGE_SOURCE_BAR_H, ImageDisplay,
     LayoutCache, MATH_SOURCE_BAR_H, MERMAID_HEADER_H, MermaidVisual, SOURCE_FONT_SIZE,
-    SOURCE_GUTTER_WIDTH, TOP_PADDING, VisualRow,
+    SOURCE_GUTTER_WIDTH, SpecialVisual, TOP_PADDING, VisualRow,
 };
-use crate::math::measure_display_math;
-use crate::mermaid::measure_mermaid_height;
+use crate::math::{measure_display_math_nodes, parse_display_math};
+use crate::mermaid::{measure_prepared_mermaid_height, prepare_mermaid};
 
 /// 只保留最近切出的文稿的折行边界，不保存正文、图片或完整视觉行。
 pub(super) struct WrapCache {
@@ -118,31 +118,32 @@ impl EditorView {
         let max_table_w = (viewport_w - 56.0).max(content_w);
         // 源码模式按普通文本折行，不生成预览专用的列宽和单元格坐标。
         let preview_tables = if self.mode == EditorMode::LivePreview { tables.as_slice() } else { &[] };
-        let mut table_metrics: Vec<TableMetrics> = preview_tables
-            .iter()
-            .map(|table| {
-                let widths = compute_single_table_widths(
-                    fonts,
-                    &line_kinds,
-                    table,
-                    content_w,
-                    max_table_w,
-                    self.font_scale,
-                );
-                let total_w: f32 = widths.fitted.iter().sum();
-                let origin_x = table_origin_x_for(total_w, content_x, content_w, viewport_w);
-                let editable_lines: Vec<usize> = (table.header_line..=table.last_line)
-                    .filter(|&l| l != table.separator_line)
-                    .collect();
-                TableMetrics::new(
-                    table.table_id,
-                    origin_x,
-                    widths,
-                    editable_lines,
-                    self.font_scale,
-                )
-            })
-            .collect();
+        let mut table_metrics: Vec<TableMetrics> = Vec::with_capacity(preview_tables.len());
+        let mut table_row_cells: Vec<std::collections::VecDeque<Vec<super::table::CachedTableCell>>> =
+            Vec::with_capacity(preview_tables.len());
+        for table in preview_tables {
+            let (widths, measured_rows) = measure_single_table(
+                fonts,
+                &line_kinds,
+                table,
+                content_w,
+                max_table_w,
+                self.font_scale,
+            );
+            let total_w: f32 = widths.fitted.iter().sum();
+            let origin_x = table_origin_x_for(total_w, content_x, content_w, viewport_w);
+            let editable_lines: Vec<usize> = (table.header_line..=table.last_line)
+                .filter(|&l| l != table.separator_line)
+                .collect();
+            table_metrics.push(TableMetrics::new(
+                table.table_id,
+                origin_x,
+                widths,
+                editable_lines,
+                self.font_scale,
+            ));
+            table_row_cells.push(measured_rows.into());
+        }
 
         let mut rows = Vec::with_capacity(line_count + 16);
         let mut line_first_row = Vec::with_capacity(line_count);
@@ -184,9 +185,7 @@ impl EditorView {
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
                     table_row: None,
-                    image: None,
-                    display_math: None,
-                    mermaid: None,
+                    special: None,
                 });
                 continue;
             }
@@ -202,7 +201,8 @@ impl EditorView {
             {
                 y += 6.0;
                 let source = line_texts[(blk.open_line + 1)..blk.close_line].join("\n");
-                let diagram_h = measure_mermaid_height(fonts, &source, content_w);
+                let prepared = prepare_mermaid(&source);
+                let diagram_h = measure_prepared_mermaid_height(&prepared);
                 let total_h = MERMAID_HEADER_H + diagram_h + 10.0;
                 rows.push(VisualRow {
                     line_idx,
@@ -215,9 +215,10 @@ impl EditorView {
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
                     table_row: None,
-                    image: None,
-                    display_math: None,
-                    mermaid: Some(MermaidVisual { source, diagram_h }),
+                    special: Some(Box::new(SpecialVisual::Mermaid(MermaidVisual {
+                        prepared,
+                        diagram_h,
+                    }))),
                 });
                 y += total_h;
                 if active_special_block != Some(blk.open_line) {
@@ -233,7 +234,7 @@ impl EditorView {
             {
                 y += 6.0;
                 let expr = line_texts[(blk.open_line + 1)..blk.close_line].join("\n");
-                let formula_h = measure_multiline_math_height(fonts, &expr);
+                let (parsed_lines, formula_h) = prepare_multiline_math(fonts, &expr);
                 let total_h = formula_h + 18.0;
                 rows.push(VisualRow {
                     line_idx,
@@ -246,13 +247,11 @@ impl EditorView {
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
                     table_row: None,
-                    image: None,
-                    display_math: Some(DisplayMathVisual {
-                        expr,
+                    special: Some(Box::new(SpecialVisual::DisplayMath(DisplayMathVisual {
+                        parsed_lines,
                         formula_h,
                         single_line: false,
-                    }),
-                    mermaid: None,
+                    }))),
                 });
                 y += total_h;
                 if active_special_block != Some(blk.open_line) {
@@ -266,7 +265,13 @@ impl EditorView {
                 && let LineKind::SingleLineMath { expr } = kind
             {
                 y += 4.0;
-                let (_, formula_h) = measure_display_math(fonts, expr);
+                let nodes = parse_display_math(expr);
+                let (_, formula_h) = measure_display_math_nodes(fonts, &nodes);
+                let parsed_lines = if expr.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![nodes]
+                };
                 let total_h = formula_h + MATH_SOURCE_BAR_H + 18.0;
                 rows.push(VisualRow {
                     line_idx,
@@ -279,13 +284,11 @@ impl EditorView {
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
                     table_row: None,
-                    image: None,
-                    display_math: Some(DisplayMathVisual {
-                        expr: expr.clone(),
+                    special: Some(Box::new(SpecialVisual::DisplayMath(DisplayMathVisual {
+                        parsed_lines,
                         formula_h,
                         single_line: true,
-                    }),
-                    mermaid: None,
+                    }))),
                 });
                 y += total_h + 4.0;
                 continue;
@@ -335,7 +338,7 @@ impl EditorView {
                     is_first_of_line: true,
                     hanging_prefix_bytes: 0,
                     table_row: None,
-                    image: Some(ImageDisplay {
+                    special: Some(Box::new(SpecialVisual::Image(ImageDisplay {
                         resolved_path,
                         phys_w,
                         phys_h,
@@ -343,9 +346,7 @@ impl EditorView {
                         img_h,
                         alt: alt.clone(),
                         target: target.clone(),
-                    }),
-                    display_math: None,
-                    mermaid: None,
+                    }))),
                 });
                 y += total_h + 4.0;
                 continue;
@@ -356,7 +357,6 @@ impl EditorView {
                     table_id,
                     role,
                     is_last_row,
-                    cells,
                     ..
                 } = kind
             {
@@ -375,9 +375,7 @@ impl EditorView {
                             is_first_of_line: true,
                             hanging_prefix_bytes: 0,
                             table_row: None,
-                            image: None,
-                            display_math: None,
-                            mermaid: None,
+                            special: None,
                         });
                         continue;
                     }
@@ -394,12 +392,13 @@ impl EditorView {
                             table_body_counters[tid] += 1;
                             (idx + 1, idx)
                         };
-                        let vrow = build_table_visual_row(
+                        let measured_cells = table_row_cells[tid].pop_front().unwrap_or_default();
+                        let vrow = build_table_visual_row_from_cells(
                             fonts,
                             line_idx,
                             line_str,
                             role,
-                            cells,
+                            measured_cells,
                             &table_metrics[tid],
                             editable_row_idx,
                             body_idx,
@@ -421,7 +420,21 @@ impl EditorView {
             let ranges = if let Some(wrap) = cached {
                 let end = wrap.first.get(line_idx + 1).copied().unwrap_or(wrap.ranges.len());
                 Some(&wrap.ranges[wrap.first[line_idx]..end])
-            } else if reuse_lines && matches!(kind, LineKind::Paragraph | LineKind::Empty | LineKind::Heading { .. }) {
+            } else if reuse_lines
+                && matches!(
+                    kind,
+                    LineKind::Paragraph
+                        | LineKind::Empty
+                        | LineKind::Heading { .. }
+                        | LineKind::BulletItem { .. }
+                        | LineKind::TaskItem { .. }
+                        | LineKind::OrderedItem { .. }
+                        | LineKind::Quote { .. }
+                        | LineKind::CodeBlockLine { .. }
+                        | LineKind::CalloutBody { .. }
+                        | LineKind::FrontmatterLine { .. }
+                )
+            {
                 // 结构变化时已重新分类，按原行号或距文末的行数定位内容和样式都未变的行。
                 let old_count = self.layout.line_texts.len();
                 let shifted = old_count.checked_sub(line_count - line_idx).filter(|&i| i != line_idx);
@@ -540,9 +553,7 @@ impl EditorView {
                 is_first_of_line: sub_idx == 0,
                 hanging_prefix_bytes: if sub_idx == 0 { hanging_prefix } else { 0 },
                 table_row: None,
-                image: None,
-                display_math: None,
-                mermaid: None,
+                special: None,
             });
             y += row_h;
         }
@@ -624,6 +635,37 @@ impl EditorView {
                     return false;
                 }
                 old_kind.clone()
+            }
+            LineKind::CalloutBody { kind, is_last, .. } => {
+                if !trimmed.starts_with('>') || trimmed.contains("[!") {
+                    return false;
+                }
+                let prefix_bytes = new_str
+                    .find('>')
+                    .map(|p| {
+                        let after = p + 1;
+                        if new_str.as_bytes().get(after) == Some(&b' ') {
+                            after + 1
+                        } else {
+                            after
+                        }
+                    })
+                    .unwrap_or(0);
+                LineKind::CalloutBody {
+                    kind: *kind,
+                    prefix_bytes,
+                    is_last: *is_last,
+                }
+            }
+            LineKind::FrontmatterLine { .. } => {
+                if trimmed == "---" || trimmed == "..." {
+                    return false;
+                }
+                let (key, value) = match new_str.split_once(':') {
+                    Some((k, v)) => (k.trim().to_owned(), v.trim().to_owned()),
+                    None => (String::new(), trimmed.to_owned()),
+                };
+                LineKind::FrontmatterLine { key, value }
             }
             LineKind::Empty
             | LineKind::Paragraph
@@ -934,7 +976,7 @@ impl EditorView {
         let slice = &line_text[row.byte_range.clone()];
 
         // Clicking a Mermaid diagram card opens its live source drawer on the first code line!
-        if self.mode == EditorMode::LivePreview && row.mermaid.is_some() {
+        if self.mode == EditorMode::LivePreview && row.mermaid().is_some() {
             let next_line = row.line_idx + 1;
             if next_line < self.buffer.line_count()
                 && matches!(
@@ -949,7 +991,7 @@ impl EditorView {
 
         // Clicking a display math card: single-line hit-tests its editable bar; multi-line opens its source drawer.
         if self.mode == EditorMode::LivePreview
-            && let Some(math_vis) = &row.display_math
+            && let Some(math_vis) = row.display_math()
         {
             if math_vis.single_line {
                 let rel_x = (local_x - row.text_x).max(0.0);
@@ -969,7 +1011,7 @@ impl EditorView {
         }
 
         // Hit-test an image line's editable source bar cleanly.
-        if self.mode == EditorMode::LivePreview && row.image.is_some() {
+        if self.mode == EditorMode::LivePreview && row.image().is_some() {
             let rel_x = (local_x - row.text_x).max(0.0);
             let rel_byte = fonts.index_at(row.font, line_text, TextDirection::Ltr, rel_x);
             return line_start + rel_byte;
@@ -1052,19 +1094,35 @@ impl EditorView {
             return self.table_ime_caret_rect(fonts, cell_row, &cell, caret_col);
         }
 
-        if self.mode == EditorMode::LivePreview && row.image.is_some() {
+        if self.mode == EditorMode::LivePreview && row.image().is_some() {
             let local_caret = caret_col.min(line_text.len());
-            let x = row.text_x + fonts.caret_x(row.font, line_text, TextDirection::Ltr, local_caret);
+            let mut x =
+                row.text_x + fonts.caret_x(row.font, line_text, TextDirection::Ltr, local_caret);
+            if !self.preedit.is_empty() {
+                let before = match &self.preedit_cursor {
+                    Some(cursor) => &self.preedit[..cursor.end.min(self.preedit.len())],
+                    None => &self.preedit,
+                };
+                x += fonts.measure(row.font, before);
+            }
             let bar_y = row.y + row.height - IMAGE_SOURCE_BAR_H - 2.0 - self.scroll_y;
             return Some(Rect::new(x, bar_y, 2.0, IMAGE_SOURCE_BAR_H));
         }
 
         if self.mode == EditorMode::LivePreview
-            && let Some(math_vis) = &row.display_math
+            && let Some(math_vis) = row.display_math()
             && math_vis.single_line
         {
             let local_caret = caret_col.min(line_text.len());
-            let x = row.text_x + fonts.caret_x(row.font, line_text, TextDirection::Ltr, local_caret);
+            let mut x =
+                row.text_x + fonts.caret_x(row.font, line_text, TextDirection::Ltr, local_caret);
+            if !self.preedit.is_empty() {
+                let before = match &self.preedit_cursor {
+                    Some(cursor) => &self.preedit[..cursor.end.min(self.preedit.len())],
+                    None => &self.preedit,
+                };
+                x += fonts.measure(row.font, before);
+            }
             let bar_y = row.y + row.height - MATH_SOURCE_BAR_H - 2.0 - self.scroll_y;
             return Some(Rect::new(x, bar_y, 2.0, MATH_SOURCE_BAR_H));
         }
@@ -1179,15 +1237,42 @@ impl EditorView {
         }
     }
 
-    /// 普通段落与 ATX 标题拆行或合并后只测量受影响的行，结构语法及相邻块边界交给完整排版。
+    /// 普通段落、列表、引用、代码块与 ATX 标题拆行或合并后只测量受影响的行，结构语法及相邻块边界交给完整排版。
     fn rewrap_paragraphs(&mut self, fonts: &FontSystem, first: usize, old: usize, new: usize) -> bool {
         let layout = &self.layout;
         let end = first + old;
-        if layout.active_special_block.is_some() || layout.line_texts[0].trim() == "---" || old.max(new) > 32 {
+        if layout.active_special_block.is_some()
+            || old.max(new) > 32
+            || (first < 20 && layout.line_kinds.first() == Some(&LineKind::Rule))
+        {
             return false;
         }
         let around = first.saturating_sub(1)..(end + 1).min(layout.line_kinds.len());
-        if !layout.line_kinds[around].iter().all(|kind| matches!(kind, LineKind::Paragraph | LineKind::Empty | LineKind::Heading { .. })) {
+        let is_code_block_edit = layout.line_kinds[first..end].iter().all(|kind| {
+            matches!(kind, LineKind::CodeBlockLine { lang } if !lang.eq_ignore_ascii_case("mermaid"))
+        });
+        let code_lang = if is_code_block_edit {
+            match &layout.line_kinds[first] {
+                LineKind::CodeBlockLine { lang } => Some(lang.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let is_plain_flow_edit = !is_code_block_edit
+            && layout.line_kinds[around].iter().all(|kind| {
+                matches!(
+                    kind,
+                    LineKind::Paragraph
+                        | LineKind::Empty
+                        | LineKind::Heading { .. }
+                        | LineKind::BulletItem { .. }
+                        | LineKind::TaskItem { .. }
+                        | LineKind::OrderedItem { .. }
+                        | LineKind::Quote { .. }
+                )
+            });
+        if !is_code_block_edit && !is_plain_flow_edit {
             return false;
         }
         let mut texts = Vec::with_capacity(new);
@@ -1202,10 +1287,41 @@ impl EditorView {
         for line in first..first + new {
             let text = self.buffer.line_text(line);
             let trimmed = text.trim();
-            let kind = classify_non_code_line(&text);
-            if !matches!(kind, LineKind::Paragraph | LineKind::Empty | LineKind::Heading { .. }) || text.contains('|') || trimmed.starts_with('>') || trimmed.starts_with("```") || trimmed.starts_with("~~~") || trimmed.starts_with("$$") {
-                return false;
-            }
+            let kind = if let Some(ref lang) = code_lang {
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    return false;
+                }
+                LineKind::CodeBlockLine { lang: lang.clone() }
+            } else {
+                if text.contains('|')
+                    || trimmed.starts_with("```")
+                    || trimmed.starts_with("~~~")
+                    || trimmed.starts_with("$$")
+                    || trimmed == "..."
+                    || (trimmed.starts_with('>') && trimmed.contains("[!"))
+                    || (line == 0 && trimmed == "---")
+                    || (!trimmed.is_empty()
+                        && trimmed
+                            .bytes()
+                            .all(|b| matches!(b, b'-' | b':' | b'=' | b' ' | b'\t')))
+                {
+                    return false;
+                }
+                let classified = classify_non_code_line(&text);
+                if !matches!(
+                    classified,
+                    LineKind::Paragraph
+                        | LineKind::Empty
+                        | LineKind::Heading { .. }
+                        | LineKind::BulletItem { .. }
+                        | LineKind::TaskItem { .. }
+                        | LineKind::OrderedItem { .. }
+                        | LineKind::Quote { .. }
+                ) {
+                    return false;
+                }
+                classified
+            };
             starts.push(start_row + rows.len());
             y = self.append_text_line_rows(fonts, line, &kind, &text, layout.content_x, layout.content_w, y, &mut rows, None);
             texts.push(text);
@@ -1298,7 +1414,7 @@ impl EditorView {
         };
         let line = self.buffer.line_content_byte_range(row.line_idx);
         let y = row.y + row.height * 0.5;
-        let mut byte = if row.mermaid.is_some() || row.display_math.as_ref().is_some_and(|math| !math.single_line) {
+        let mut byte = if row.mermaid().is_some() || row.display_math().is_some_and(|math| !math.single_line) {
             // 键盘先落在块首，避免点击卡片的展开逻辑把光标送回原来的源码行。
             line.end
         } else {
@@ -1370,9 +1486,7 @@ mod tests {
             is_first_of_line: true,
             hanging_prefix_bytes: 0,
             table_row: None,
-            image: None,
-            display_math: None,
-            mermaid: None,
+            special: None,
         }
     }
 
@@ -1861,5 +1975,31 @@ mod tests {
             editor.buffer.insert_text(line);
             assert!(std::sync::Arc::ptr_eq(&outline, &editor.outline_arc()));
         }
+    }
+
+    #[test]
+    fn incremental_rewrap_works_with_frontmatter_lists_and_code_blocks() {
+        let doc = "---\ntitle: Demo\n---\n\n# Heading\n\n- item one\n- item two\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\nParagraph text.\n";
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let mut editor = EditorView::new(doc, Locale::En);
+        editor.ensure_layout(&fonts, 1.0);
+
+        // Splitting a paragraph in a document WITH YAML frontmatter must match fresh layout.
+        let p_pos = doc.find("Paragraph").unwrap() + 5;
+        editor.buffer.set_caret(p_pos, false);
+        editor.buffer.insert_text("\n");
+        compare_with_fresh(&mut editor, &fonts);
+
+        // Splitting a bullet item must also match fresh layout.
+        let li_pos = editor.buffer.text().find("item one").unwrap() + 4;
+        editor.buffer.set_caret(li_pos, false);
+        editor.buffer.insert_newline_smart();
+        compare_with_fresh(&mut editor, &fonts);
+
+        // Splitting inside a code block must stay CodeBlockLine and match fresh layout.
+        let code_pos = editor.buffer.text().find("let a = 1;").unwrap() + 10;
+        editor.buffer.set_caret(code_pos, false);
+        editor.buffer.insert_text("\nlet c = 3;");
+        compare_with_fresh(&mut editor, &fonts);
     }
 }

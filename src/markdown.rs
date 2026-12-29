@@ -500,10 +500,20 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
 /// `~~strike~~`, `==highlight==`, `[[WikiLink|Alias]]`, `[label](url)`) while preserving exact
 /// byte offsets for smart Live Preview.
 pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
+    const NO_CODE: u8 = 1 << 0;
+    const NO_MATH: u8 = 1 << 1;
+    const NO_HIGHLIGHT: u8 = 1 << 2;
+    const NO_BOLD: u8 = 1 << 3;
+    const NO_STRIKE: u8 = 1 << 4;
+    const NO_WIKILINK: u8 = 1 << 5;
+    const NO_LINK: u8 = 1 << 6;
+    const NO_ITALIC: u8 = 1 << 7;
+
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut plain_start = 0;
+    let mut exhausted: u8 = 0;
 
     let flush_plain = |spans: &mut Vec<InlineSpan>, start: usize, end: usize| {
         if start < end {
@@ -519,194 +529,219 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
 
     while i < bytes.len() {
         // Inline code: `...`
-        if bytes[i] == b'`'
-            && let Some(rel_end) = text[i + 1..].find('`')
-            && rel_end > 0
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let inner_start = i + 1;
-            let inner_end = inner_start + rel_end;
-            let full_end = inner_end + 1;
-            spans.push(InlineSpan {
-                text: text[inner_start..inner_end].to_owned(),
-                style: InlineStyle {
-                    code: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..full_end,
-                inner_range: inner_start..inner_end,
-                target: None,
-            });
-            i = full_end;
-            plain_start = i;
-            continue;
+        if bytes[i] == b'`' && (exhausted & NO_CODE) == 0 {
+            if let Some(rel_end) = text[i + 1..].find('`') {
+                if rel_end > 0 {
+                    flush_plain(&mut spans, plain_start, i);
+                    let inner_start = i + 1;
+                    let inner_end = inner_start + rel_end;
+                    let full_end = inner_end + 1;
+                    spans.push(InlineSpan {
+                        text: text[inner_start..inner_end].to_owned(),
+                        style: InlineStyle {
+                            code: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..full_end,
+                        inner_range: inner_start..inner_end,
+                        target: None,
+                    });
+                    i = full_end;
+                    plain_start = i;
+                    continue;
+                }
+            } else {
+                exhausted |= NO_CODE;
+            }
         }
 
         // Inline math: `$...$` (not `$$`, and non-empty without leading/trailing space)
-        if bytes[i] == b'$'
-            && !text[i..].starts_with("$$")
-            && let Some(rel_end) = text[i + 1..].find('$')
-            && rel_end > 0
-            && !text[i + 1..i + 1 + rel_end].starts_with(' ')
-            && !text[i + 1..i + 1 + rel_end].ends_with(' ')
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let inner_start = i + 1;
-            let inner_end = inner_start + rel_end;
-            let full_end = inner_end + 1;
-            let formatted = crate::math::format_latex_inline(&text[inner_start..inner_end]);
-            spans.push(InlineSpan {
-                text: formatted,
-                style: InlineStyle {
-                    math: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..full_end,
-                inner_range: inner_start..inner_end,
-                target: None,
-            });
-            i = full_end;
-            plain_start = i;
-            continue;
+        if bytes[i] == b'$' && !text[i..].starts_with("$$") && (exhausted & NO_MATH) == 0 {
+            if let Some(rel_end) = text[i + 1..].find('$') {
+                if rel_end > 0
+                    && !text[i + 1..i + 1 + rel_end].starts_with(' ')
+                    && !text[i + 1..i + 1 + rel_end].ends_with(' ')
+                {
+                    flush_plain(&mut spans, plain_start, i);
+                    let inner_start = i + 1;
+                    let inner_end = inner_start + rel_end;
+                    let full_end = inner_end + 1;
+                    let formatted = crate::math::format_latex_inline(&text[inner_start..inner_end]);
+                    spans.push(InlineSpan {
+                        text: formatted,
+                        style: InlineStyle {
+                            math: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..full_end,
+                        inner_range: inner_start..inner_end,
+                        target: None,
+                    });
+                    i = full_end;
+                    plain_start = i;
+                    continue;
+                }
+            } else {
+                exhausted |= NO_MATH;
+            }
         }
 
         // Obsidian highlight: ==...==
-        if text[i..].starts_with("==")
-            && let Some(rel_end) = text[i + 2..].find("==")
-            && rel_end > 0
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let inner_start = i + 2;
-            let inner_end = inner_start + rel_end;
-            let full_end = inner_end + 2;
-            spans.push(InlineSpan {
-                text: text[inner_start..inner_end].to_owned(),
-                style: InlineStyle {
-                    highlight: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..full_end,
-                inner_range: inner_start..inner_end,
-                target: None,
-            });
-            i = full_end;
-            plain_start = i;
-            continue;
+        if text[i..].starts_with("==") && (exhausted & NO_HIGHLIGHT) == 0 {
+            if let Some(rel_end) = text[i + 2..].find("==") {
+                if rel_end > 0 {
+                    flush_plain(&mut spans, plain_start, i);
+                    let inner_start = i + 2;
+                    let inner_end = inner_start + rel_end;
+                    let full_end = inner_end + 2;
+                    spans.push(InlineSpan {
+                        text: text[inner_start..inner_end].to_owned(),
+                        style: InlineStyle {
+                            highlight: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..full_end,
+                        inner_range: inner_start..inner_end,
+                        target: None,
+                    });
+                    i = full_end;
+                    plain_start = i;
+                    continue;
+                }
+            } else {
+                exhausted |= NO_HIGHLIGHT;
+            }
         }
 
         // Bold: **...**
-        if text[i..].starts_with("**")
-            && let Some(rel_end) = text[i + 2..].find("**")
-            && rel_end > 0
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let inner_start = i + 2;
-            let inner_end = inner_start + rel_end;
-            let full_end = inner_end + 2;
-            spans.push(InlineSpan {
-                text: text[inner_start..inner_end].to_owned(),
-                style: InlineStyle {
-                    bold: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..full_end,
-                inner_range: inner_start..inner_end,
-                target: None,
-            });
-            i = full_end;
-            plain_start = i;
-            continue;
+        if text[i..].starts_with("**") && (exhausted & NO_BOLD) == 0 {
+            if let Some(rel_end) = text[i + 2..].find("**") {
+                if rel_end > 0 {
+                    flush_plain(&mut spans, plain_start, i);
+                    let inner_start = i + 2;
+                    let inner_end = inner_start + rel_end;
+                    let full_end = inner_end + 2;
+                    spans.push(InlineSpan {
+                        text: text[inner_start..inner_end].to_owned(),
+                        style: InlineStyle {
+                            bold: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..full_end,
+                        inner_range: inner_start..inner_end,
+                        target: None,
+                    });
+                    i = full_end;
+                    plain_start = i;
+                    continue;
+                }
+            } else {
+                exhausted |= NO_BOLD;
+            }
         }
 
         // Strikethrough: ~~...~~
-        if text[i..].starts_with("~~")
-            && let Some(rel_end) = text[i + 2..].find("~~")
-            && rel_end > 0
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let inner_start = i + 2;
-            let inner_end = inner_start + rel_end;
-            let full_end = inner_end + 2;
-            spans.push(InlineSpan {
-                text: text[inner_start..inner_end].to_owned(),
-                style: InlineStyle {
-                    strikethrough: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..full_end,
-                inner_range: inner_start..inner_end,
-                target: None,
-            });
-            i = full_end;
-            plain_start = i;
-            continue;
+        if text[i..].starts_with("~~") && (exhausted & NO_STRIKE) == 0 {
+            if let Some(rel_end) = text[i + 2..].find("~~") {
+                if rel_end > 0 {
+                    flush_plain(&mut spans, plain_start, i);
+                    let inner_start = i + 2;
+                    let inner_end = inner_start + rel_end;
+                    let full_end = inner_end + 2;
+                    spans.push(InlineSpan {
+                        text: text[inner_start..inner_end].to_owned(),
+                        style: InlineStyle {
+                            strikethrough: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..full_end,
+                        inner_range: inner_start..inner_end,
+                        target: None,
+                    });
+                    i = full_end;
+                    plain_start = i;
+                    continue;
+                }
+            } else {
+                exhausted |= NO_STRIKE;
+            }
         }
 
         // Obsidian WikiLink: [[Target]] or [[Target|Alias]] (not preceded by `!`)
         if text[i..].starts_with("[[")
             && (i == 0 || bytes[i - 1] != b'!')
-            && let Some((inner_range, target, end_idx)) = parse_wikilink_at(text, i)
+            && (exhausted & NO_WIKILINK) == 0
         {
-            flush_plain(&mut spans, plain_start, i);
-            spans.push(InlineSpan {
-                text: text[inner_range.clone()].to_owned(),
-                style: InlineStyle {
-                    wikilink: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..end_idx,
-                inner_range,
-                target: Some(target),
-            });
-            i = end_idx;
-            plain_start = i;
-            continue;
+            if let Some((inner_range, target, end_idx)) = parse_wikilink_at(text, i) {
+                flush_plain(&mut spans, plain_start, i);
+                spans.push(InlineSpan {
+                    text: text[inner_range.clone()].to_owned(),
+                    style: InlineStyle {
+                        wikilink: true,
+                        ..InlineStyle::default()
+                    },
+                    full_range: i..end_idx,
+                    inner_range,
+                    target: Some(target),
+                });
+                i = end_idx;
+                plain_start = i;
+                continue;
+            } else if !text[i + 2..].contains("]]") {
+                exhausted |= NO_WIKILINK;
+            }
         }
 
         // Link: [label](url)
         if bytes[i] == b'['
             && (i == 0 || bytes[i - 1] != b'!')
-            && let Some((label_range, url, end_idx)) = parse_link_at(text, i)
+            && (exhausted & NO_LINK) == 0
         {
-            flush_plain(&mut spans, plain_start, i);
-            spans.push(InlineSpan {
-                text: text[label_range.clone()].to_owned(),
-                style: InlineStyle {
-                    link: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..end_idx,
-                inner_range: label_range,
-                target: Some(url),
-            });
-            i = end_idx;
-            plain_start = i;
-            continue;
+            if let Some((label_range, url, end_idx)) = parse_link_at(text, i) {
+                flush_plain(&mut spans, plain_start, i);
+                spans.push(InlineSpan {
+                    text: text[label_range.clone()].to_owned(),
+                    style: InlineStyle {
+                        link: true,
+                        ..InlineStyle::default()
+                    },
+                    full_range: i..end_idx,
+                    inner_range: label_range,
+                    target: Some(url),
+                });
+                i = end_idx;
+                plain_start = i;
+                continue;
+            } else if !text[i + 1..].contains("](") {
+                exhausted |= NO_LINK;
+            }
         }
 
         // Italic: *...*
-        if bytes[i] == b'*'
-            && !text[i..].starts_with("**")
-            && let Some(rel_end) = text[i + 1..].find('*')
-            && rel_end > 0
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let inner_start = i + 1;
-            let inner_end = inner_start + rel_end;
-            let full_end = inner_end + 1;
-            spans.push(InlineSpan {
-                text: text[inner_start..inner_end].to_owned(),
-                style: InlineStyle {
-                    italic: true,
-                    ..InlineStyle::default()
-                },
-                full_range: i..full_end,
-                inner_range: inner_start..inner_end,
-                target: None,
-            });
-            i = full_end;
-            plain_start = i;
-            continue;
+        if bytes[i] == b'*' && !text[i..].starts_with("**") && (exhausted & NO_ITALIC) == 0 {
+            if let Some(rel_end) = text[i + 1..].find('*') {
+                if rel_end > 0 {
+                    flush_plain(&mut spans, plain_start, i);
+                    let inner_start = i + 1;
+                    let inner_end = inner_start + rel_end;
+                    let full_end = inner_end + 1;
+                    spans.push(InlineSpan {
+                        text: text[inner_start..inner_end].to_owned(),
+                        style: InlineStyle {
+                            italic: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..full_end,
+                        inner_range: inner_start..inner_end,
+                        target: None,
+                    });
+                    i = full_end;
+                    plain_start = i;
+                    continue;
+                }
+            } else {
+                exhausted |= NO_ITALIC;
+            }
         }
 
         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
@@ -1429,5 +1464,13 @@ mod tests {
             assert!(matches!(kinds[1], LineKind::CalloutBody { .. }));
             assert_eq!(&body[line_prefix_bytes(&kinds[1])..], "正文");
         }
+    }
+
+    #[test]
+    fn unmatched_delimiters_stay_linear_and_lossless() {
+        let line = "[a $b *c `d ".repeat(2000);
+        let spans = parse_inline_spans(&line);
+        let reconstructed: String = spans.iter().map(|s| &line[s.full_range.clone()]).collect();
+        assert_eq!(reconstructed, line);
     }
 }

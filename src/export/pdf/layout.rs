@@ -1203,14 +1203,47 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         max_w: f32,
         depth: usize,
     ) {
-        let marker_w = 18.0;
-        let item_indent = indent + marker_w;
-        let item_w = (max_w - marker_w).max(60.0);
+        let marker_w = if let Some(start) = ordered {
+            let max_num = start.saturating_add(items.len().saturating_sub(1) as u64);
+            let sample = format!("{max_num}.");
+            (self
+                .measurer
+                .measure_text(FontStyle::Regular, &sample, BASE_FONT_SIZE)
+                + 6.0)
+                .max(18.0)
+        } else {
+            18.0
+        };
+        // Cap cumulative nesting indent so deeply nested lists never overflow the right page margin,
+        // while still honoring narrower parent widths (such as inside Callouts / BlockQuotes).
+        let max_indent = (self.content_w() * 0.55).max(0.0);
+        let effective_indent = indent.min(max_indent);
+        let item_indent = (effective_indent + marker_w).min(max_indent + marker_w);
+        let added_indent = (item_indent - effective_indent).max(0.0);
+        let item_w = (max_w - added_indent)
+            .min(self.content_w() - item_indent)
+            .max(60.0);
         let (asc, _) = self.measurer.metrics(FontStyle::Regular, BASE_FONT_SIZE);
+        let lh = self.line_height(BASE_FONT_SIZE);
 
         for (i, item) in items.iter().enumerate() {
-            self.ensure_space(self.line_height(BASE_FONT_SIZE));
-            let marker_x = self.margin_x + indent + 2.0;
+            // Keep list marker paired with the first line of its content across page breaks:
+            // match `layout_paragraph`'s 2-line orphan guard BEFORE committing the marker!
+            if let Some(Block::Paragraph(first_runs)) = item.blocks.first() {
+                let first_lines = self.wrap_inlines(
+                    first_runs,
+                    item_w,
+                    BASE_FONT_SIZE,
+                    false,
+                    self.theme.ui.foreground,
+                    lh,
+                );
+                let needed = if first_lines.len() >= 2 { lh * 2.0 } else { lh };
+                self.ensure_space(needed);
+            } else {
+                self.ensure_space(lh);
+            }
+            let marker_x = self.margin_x + effective_indent + 2.0;
             let marker_y = self.y;
 
             if let Some(checked) = item.task {
@@ -1324,7 +1357,13 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         if col_count == 0 {
             return;
         }
-        let pad_x = 7.0;
+        let pad_x = if col_count > 10 {
+            3.0
+        } else if col_count > 6 {
+            5.0
+        } else {
+            7.0
+        };
         let pad_y = 5.5;
         let lh = TABLE_FONT_SIZE * 1.42;
 
@@ -1441,7 +1480,9 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         };
         (0..col_widths.len())
             .map(|c| {
-                let inner_w = (col_widths[c] - pad_x * 2.0).max(16.0);
+                let inner_w = (col_widths[c] - pad_x * 2.0)
+                    .max(col_widths[c] * 0.5)
+                    .max(8.0);
                 if let Some(runs) = row.get(c) {
                     self.wrap_inlines(runs, inner_w, TABLE_FONT_SIZE, is_header, fg, lh)
                 } else {

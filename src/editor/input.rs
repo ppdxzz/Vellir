@@ -4,6 +4,7 @@ use cpui::{Key, Rect, Response, Ui, Waker};
 
 use crate::images::save_pasted_png;
 use crate::markdown::{LineKind, TableRowKind, line_prefix_bytes};
+use crate::ui::NoticeKind;
 
 use super::inline::build_row_runs;
 use super::table::{TableDragMode, TableHandle, TableRangeSelection};
@@ -131,7 +132,7 @@ impl EditorView {
 
     pub(super) fn code_copy_button_rect(&self, row: &VisualRow) -> Rect {
         let btn_w = 48.0;
-        let header_h = if row.mermaid.is_some() {
+        let header_h = if row.mermaid().is_some() {
             MERMAID_HEADER_H
         } else {
             row.height
@@ -175,7 +176,7 @@ impl EditorView {
         }
         self.pending_copy_text = Some(lines.join("\n"));
         self.copied_fence = Some((opening_line, Instant::now()));
-        self.pending_notice = Some(self.locale.strings().notice_copied_code.to_owned());
+        self.set_notice(self.locale.strings().notice_copied_code, NoticeKind::Success);
         self.bump_paint();
     }
 
@@ -189,7 +190,7 @@ impl EditorView {
         let local_y = py - rect.y;
         let doc_y = local_y + self.scroll_y;
         let row = self.row_at_doc_y(doc_y)?;
-        if row.image.is_some() || row.display_math.is_some() || row.mermaid.is_some() {
+        if row.special.is_some() {
             return None;
         }
         let kind = self.layout.line_kinds.get(row.line_idx)?;
@@ -298,8 +299,13 @@ impl EditorView {
             "[ ]"
         };
         let start = line_start + bracket_pos;
-        self.buffer.set_selection(start, start + 3);
-        self.buffer.insert_text(replacement);
+        let was_in_prefix = self.buffer.caret() >= line_start
+            && self.buffer.caret() < line_start + prefix_end;
+        self.buffer
+            .replace_range_preserving_caret(start..start + 3, replacement);
+        if was_in_prefix {
+            self.buffer.set_caret(line_start + prefix_end, false);
+        }
         self.bump_paint();
     }
 
@@ -653,12 +659,12 @@ impl EditorView {
         let mut vertical = false;
         let mut reveal = true;
         let mut composing = !self.preedit.is_empty();
-        let table_sel = if self.mode == EditorMode::LivePreview {
+        let mut table_sel = if self.mode == EditorMode::LivePreview {
             self.valid_table_selection()
         } else {
             None
         };
-        let in_live_table = if self.mode == EditorMode::LivePreview {
+        let mut in_live_table = if self.mode == EditorMode::LivePreview {
             self.active_table_cell()
         } else {
             None
@@ -718,14 +724,14 @@ impl EditorView {
                         };
                         self.buffer.insert_text(&snippet);
                         self.images.clear_resolution_cache();
-                        self.pending_notice = Some(format!(
-                            "{}{rel_path}",
-                            self.locale.strings().notice_pasted_image
-                        ));
+                        self.set_notice(
+                            format!("{}{rel_path}", self.locale.strings().notice_pasted_image),
+                            NoticeKind::Success,
+                        );
                         edited = true;
                     }
                     Err(err) => {
-                        self.pending_notice = Some(err);
+                        self.set_notice(err, NoticeKind::Error);
                     }
                 }
             }
@@ -739,6 +745,22 @@ impl EditorView {
                 self.bump_paint();
             }
             return;
+        }
+
+        // Refresh layout & table cell coordinates if IME commit mutated the buffer in this frame,
+        // so subsequent key handlers in the same frame never operate on stale byte ranges.
+        if edited {
+            self.ensure_layout(ui.font_system(), ui.scale_factor());
+            table_sel = if self.mode == EditorMode::LivePreview {
+                self.valid_table_selection()
+            } else {
+                None
+            };
+            in_live_table = if self.mode == EditorMode::LivePreview {
+                self.active_table_cell()
+            } else {
+                None
+            };
         }
 
         if table_sel.is_some() && ui.key_pressed_on(response, Key::Escape) {
@@ -826,10 +848,33 @@ impl EditorView {
             if table_sel.is_some() || in_live_table.is_some() {
                 self.table_selection = None;
                 self.navigate_table_tab(shift, true, true);
+                edited = true;
+            } else if shift {
+                if self.buffer.indent_lines(true) {
+                    edited = true;
+                }
             } else {
-                self.buffer.insert_text("  ");
+                let sel = self.buffer.selection_range();
+                let (first_line, _) = self.buffer.byte_to_line_col(sel.start);
+                let (last_line, _) = self.buffer.byte_to_line_col(sel.end);
+                let is_list_line = !self.buffer.has_selection()
+                    && matches!(
+                        self.layout.line_kinds.get(first_line),
+                        Some(
+                            LineKind::BulletItem { .. }
+                                | LineKind::TaskItem { .. }
+                                | LineKind::OrderedItem { .. }
+                        )
+                    );
+                if (self.buffer.has_selection() && last_line > first_line) || is_list_line {
+                    if self.buffer.indent_lines(false) {
+                        edited = true;
+                    }
+                } else {
+                    self.buffer.insert_text("  ");
+                    edited = true;
+                }
             }
-            edited = true;
         }
         if ui.key_pressed_on(response, Key::Left) {
             if shift && table_sel.is_some() {
@@ -909,6 +954,30 @@ impl EditorView {
                     self.buffer.move_right(false);
                 }
                 edited = true;
+            } else if self.mode == EditorMode::LivePreview
+                && !shift
+                && !self.buffer.has_selection()
+            {
+                let (caret_line, caret_col) = self.buffer.byte_to_line_col(self.buffer.caret());
+                let line_len = self.buffer.line_content_byte_range(caret_line).len();
+                if caret_col >= line_len {
+                    if caret_line + 1 < self.buffer.line_count() {
+                        let next_range = self.buffer.line_content_byte_range(caret_line + 1);
+                        let next_prefix = self
+                            .layout
+                            .line_kinds
+                            .get(caret_line + 1)
+                            .map_or(0, line_prefix_bytes);
+                        self.buffer.set_caret(
+                            next_range.start + next_prefix.min(next_range.len()),
+                            false,
+                        );
+                    }
+                } else {
+                    self.buffer.move_right(false);
+                    self.clamp_caret_past_prefix();
+                }
+                edited = true;
             } else {
                 self.buffer.move_right(shift);
                 edited = true;
@@ -922,6 +991,22 @@ impl EditorView {
                 self.buffer.move_word_left(shift);
                 if self.buffer.caret() < cell_s {
                     self.buffer.set_caret(cell_s, shift);
+                }
+            } else if self.mode == EditorMode::LivePreview && !shift {
+                let (prev_line, prev_col) = self.buffer.byte_to_line_col(self.buffer.caret());
+                let prev_prefix = self
+                    .layout
+                    .line_kinds
+                    .get(prev_line)
+                    .map_or(0, line_prefix_bytes);
+                if prev_prefix > 0 && prev_col <= prev_prefix {
+                    if prev_line > 0 {
+                        let up_end = self.buffer.line_content_byte_range(prev_line - 1).end;
+                        self.buffer.set_caret(up_end, false);
+                    }
+                } else {
+                    self.buffer.move_word_left(false);
+                    self.clamp_caret_past_prefix();
                 }
             } else {
                 self.buffer.move_word_left(shift);
@@ -939,6 +1024,9 @@ impl EditorView {
                 }
             } else {
                 self.buffer.move_word_right(shift);
+                if self.mode == EditorMode::LivePreview && !shift {
+                    self.clamp_caret_past_prefix();
+                }
             }
             edited = true;
         }
@@ -1011,12 +1099,10 @@ impl EditorView {
             if let Some(sel) = table_sel {
                 if shift {
                     ui.copy_text(self.serialize_table_range_markdown(sel));
-                    self.pending_notice =
-                        Some(self.locale.strings().notice_copied_table_md.to_owned());
+                    self.set_notice(self.locale.strings().notice_copied_table_md, NoticeKind::Success);
                 } else {
                     ui.copy_text(self.serialize_table_range_tsv(sel));
-                    self.pending_notice =
-                        Some(self.locale.strings().notice_copied_table.to_owned());
+                    self.set_notice(self.locale.strings().notice_copied_table, NoticeKind::Success);
                 }
             } else if self.buffer.has_selection() {
                 ui.copy_text(self.buffer.selected_text());
@@ -1026,8 +1112,7 @@ impl EditorView {
         if ui.key_pressed_on(response, Key::Cut) && !(cfg!(windows) && ui.input().shortcuts.contains(&cpui::Shortcut::command('x').shift())) {
             if let Some(sel) = table_sel {
                 ui.copy_text(self.serialize_table_range_tsv(sel));
-                self.pending_notice =
-                    Some(self.locale.strings().notice_copied_table.to_owned());
+                self.set_notice(self.locale.strings().notice_copied_table, NoticeKind::Success);
                 if self.replace_table_selection_cells("") {
                     edited = true;
                 }
@@ -1070,7 +1155,7 @@ impl EditorView {
             if row.y > max_y {
                 break;
             }
-            if let Some(img) = &row.image
+            if let Some(img) = row.image()
                 && let Some(path) = &img.resolved_path
                 && img.phys_w > 0
                 && img.phys_h > 0

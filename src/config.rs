@@ -177,7 +177,7 @@ impl AppConfig {
         out.push_str(&format!("sidebar_visible = {}\n", self.sidebar_visible));
         out.push_str(&format!(
             "sidebar_width = {:.0}\n",
-            self.sidebar_width.clamp(180.0, 400.0)
+            self.sidebar_width.clamp(190.0, 420.0)
         ));
         out.push_str(&format!("export_theme = {}\n", self.export.theme_choice.to_config_str()));
         out.push_str(&format!("export_paper = {}\n", self.export.paper.to_config_str()));
@@ -258,7 +258,7 @@ impl AppConfig {
                 }
                 "sidebar_width" => {
                     if let Ok(w) = val.parse::<f32>() {
-                        cfg.sidebar_width = w.clamp(180.0, 400.0);
+                        cfg.sidebar_width = w.clamp(190.0, 420.0);
                     }
                 }
                 "export_theme" => cfg.export.theme_choice = ExportThemeChoice::from_config_str(val),

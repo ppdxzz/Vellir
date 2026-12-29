@@ -1,12 +1,15 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::Waker;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 
 /// Maximum RGBA pixel cache budget (~64 MB) to keep Vellir lightweight on image-heavy vaults.
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -14,6 +17,35 @@ const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONCURRENT_DECODES: usize = 4;
 // 按原图和缩放中间缓冲估算并发占用，单张大图独占处理。
 const DECODE_BUDGET: u64 = 128 * 1024 * 1024;
+/// Minimum interval between `stat()` re-validations for an already-cached bitmap so mouse
+/// movement and scrolling never spam synchronous filesystem syscalls on the UI thread.
+const CACHE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(2);
+
+type FileStamp = (SystemTime, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
+fn read_oriented_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    if matches!(
+        orient,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    ) {
+        Some((h, w))
+    } else {
+        Some((w, h))
+    }
+}
 
 /// A Retina-ready, pre-resampled RGBA bitmap sized to exact physical display pixels so
 /// `Frame::pixels` can blit it 1:1 with zero nearest-neighbor blur.
@@ -39,20 +71,21 @@ struct CacheKey {
 
 #[derive(Debug)]
 struct CachedBitmap {
-    mtime: Option<SystemTime>,
+    stamp: Option<FileStamp>,
+    last_checked: Instant,
     last_used: u64,
     image: Option<RenderedImage>,
 }
 
 #[derive(Debug)]
 struct DimEntry {
-    mtime: Option<SystemTime>,
+    stamp: Option<FileStamp>,
     dims: Option<(u32, u32)>,
 }
 
 struct DecodeResult {
     key: CacheKey,
-    mtime: Option<SystemTime>,
+    stamp: Option<FileStamp>,
     natural_dims: Option<(u32, u32)>,
     image: Option<RenderedImage>,
 }
@@ -113,6 +146,13 @@ impl ImageStore {
             lookup.cancelled.store(true, Ordering::Relaxed);
         }
         self.pending.clear();
+        // Expire cached bitmap stat timestamps so explicit refreshes immediately re-check disk.
+        let expired = Instant::now()
+            .checked_sub(CACHE_REVALIDATE_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        for entry in self.bitmaps.values_mut() {
+            entry.last_checked = expired;
+        }
         let had_entries = !self.resolved_cache.is_empty();
         self.resolved_cache.clear();
         had_entries
@@ -148,7 +188,7 @@ impl ImageStore {
                 self.dims.insert(
                     res.key.path.clone(),
                     DimEntry {
-                        mtime: res.mtime,
+                        stamp: res.stamp,
                         dims: Some(nat),
                     },
                 );
@@ -170,7 +210,8 @@ impl ImageStore {
             self.bitmaps.insert(
                 res.key,
                 CachedBitmap {
-                    mtime: res.mtime,
+                    stamp: res.stamp,
+                    last_checked: Instant::now(),
                     last_used: self.tick,
                     image: res.image,
                 },
@@ -181,7 +222,7 @@ impl ImageStore {
         status
     }
 
-    /// Resolves `target` and reads natural `(width, height)` cheaply from image file headers
+    /// Resolves `target` and reads EXIF-oriented natural `(width, height)` cheaply from image headers
     /// (zero pixel decoding).
     pub fn resolve_and_natural_size(
         &mut self,
@@ -190,14 +231,14 @@ impl ImageStore {
         workspace_dir: Option<&Path>,
     ) -> Option<(PathBuf, u32, u32)> {
         let path = self.resolve_path(target, current_file, workspace_dir)?;
-        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let stamp = file_stamp(&path);
         if let Some(entry) = self.dims.get(&path)
-            && entry.mtime == mtime
+            && entry.stamp == stamp
         {
             return entry.dims.map(|(w, h)| (path, w, h));
         }
-        let dims = image::image_dimensions(&path).ok();
-        self.dims.insert(path.clone(), DimEntry { mtime, dims });
+        let dims = read_oriented_dimensions(&path);
+        self.dims.insert(path.clone(), DimEntry { stamp, dims });
         dims.map(|(w, h)| (path, w, h))
     }
 
@@ -220,22 +261,31 @@ impl ImageStore {
 
     /// Ensures `(path, phys_w, phys_h)` is cached or queued for background decode.
     /// Called ONLY for images near the visible viewport so large documents (>64 MB total images)
-    /// never thrash the LRU cache!
+    /// never thrash the LRU cache! Avoids per-frame `stat()` syscalls on hot cache hits.
     pub fn request_for_path(&mut self, path: &Path, phys_w: u32, phys_h: u32, waker: &Waker) {
         let key = CacheKey {
             path: path.to_path_buf(),
             phys_w: phys_w.max(1),
             phys_h: phys_h.max(1),
         };
-        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-
-        if let Some(entry) = self.bitmaps.get_mut(&key)
-            && entry.mtime == mtime
-        {
-            self.tick = self.tick.wrapping_add(1);
-            entry.last_used = self.tick;
-            return;
-        }
+        let now = Instant::now();
+        let stamp = if let Some(entry) = self.bitmaps.get_mut(&key) {
+            if now.saturating_duration_since(entry.last_checked) < CACHE_REVALIDATE_INTERVAL {
+                self.tick = self.tick.wrapping_add(1);
+                entry.last_used = self.tick;
+                return;
+            }
+            let current = file_stamp(path);
+            entry.last_checked = now;
+            if entry.stamp == current {
+                self.tick = self.tick.wrapping_add(1);
+                entry.last_used = self.tick;
+                return;
+            }
+            current
+        } else {
+            file_stamp(path)
+        };
 
         if !self.in_flight.contains_key(&key) && self.in_flight.len() < MAX_CONCURRENT_DECODES {
             let pixels = u64::from(key.phys_w) * u64::from(key.phys_h);
@@ -254,10 +304,37 @@ impl ImageStore {
             let tx = self.tx.clone();
             let waker = waker.clone();
             std::thread::spawn(move || {
+                // Guarantee `in_flight` release even if a corrupt image panics inside a codec.
+                struct DecodeGuard {
+                    key: Option<CacheKey>,
+                    stamp: Option<FileStamp>,
+                    tx: Sender<DecodeResult>,
+                    waker: Waker,
+                }
+                impl Drop for DecodeGuard {
+                    fn drop(&mut self) {
+                        if let Some(key) = self.key.take() {
+                            let _ = self.tx.send(DecodeResult {
+                                key,
+                                stamp: self.stamp,
+                                natural_dims: None,
+                                image: None,
+                            });
+                            self.waker.wake();
+                        }
+                    }
+                }
+                let mut guard = DecodeGuard {
+                    key: Some(key.clone()),
+                    stamp,
+                    tx: tx.clone(),
+                    waker: waker.clone(),
+                };
                 let (natural_dims, image) = decode_and_resample(&key.path, key.phys_w, key.phys_h);
+                guard.key = None;
                 let _ = tx.send(DecodeResult {
                     key,
-                    mtime,
+                    stamp,
                     natural_dims,
                     image,
                 });
@@ -356,9 +433,19 @@ fn decode_and_resample(
     phys_w: u32,
     phys_h: u32,
 ) -> (Option<(u32, u32)>, Option<RenderedImage>) {
-    let Ok(src) = image::open(path) else {
+    let Ok(reader) = ImageReader::open(path).and_then(|r| r.with_guessed_format()) else {
         return (None, None);
     };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return (None, None);
+    };
+    let orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let Ok(mut src) = DynamicImage::from_decoder(decoder) else {
+        return (None, None);
+    };
+    if orient != Orientation::NoTransforms {
+        src.apply_orientation(orient);
+    }
     let nat = (src.width(), src.height());
     let rgba_img = if src.width() == phys_w && src.height() == phys_h {
         src.into_rgba8()
@@ -387,6 +474,17 @@ pub fn save_pasted_png(
     current_file: Option<&Path>,
     workspace_dir: Option<&Path>,
 ) -> Result<(PathBuf, String), String> {
+    save_pasted_image_bytes(png_bytes, "png", current_file, workspace_dir)
+}
+
+/// Saves image bytes into `<base_dir>/assets/vellir-<ts>.<ext>` using collision-safe creation
+/// so rapid consecutive pastes/drops never overwrite earlier images.
+pub fn save_pasted_image_bytes(
+    bytes: &[u8],
+    ext: &str,
+    current_file: Option<&Path>,
+    workspace_dir: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
     let base_dir = current_file
         .and_then(|p| p.parent())
         .map(Path::to_path_buf)
@@ -401,14 +499,46 @@ pub fn save_pasted_png(
     std::fs::create_dir_all(&assets_dir)
         .map_err(|e| format!("Failed to create assets dir: {e}"))?;
 
+    let clean_ext: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let ext = if clean_ext.is_empty() { "png" } else { clean_ext.as_str() };
+
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let file_name = format!("vellir-{millis}.png");
-    let full_path = assets_dir.join(&file_name);
-
-    std::fs::write(&full_path, png_bytes).map_err(|e| format!("Failed to save image: {e}"))?;
+    let mut created = None;
+    for suffix in 0u32..1000 {
+        let file_name = if suffix == 0 {
+            format!("vellir-{millis}.{ext}")
+        } else {
+            format!("vellir-{millis}-{suffix}.{ext}")
+        };
+        let full_path = assets_dir.join(&file_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full_path)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(bytes) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&full_path);
+                    return Err(format!("Failed to save image: {err}"));
+                }
+                created = Some((file_name, full_path));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to save image: {e}")),
+        }
+    }
+    let Some((file_name, full_path)) = created else {
+        return Err("Failed to allocate unique image filename".to_owned());
+    };
 
     let link_target = if current_file.is_some() || workspace_dir.is_some() {
         format!("assets/{file_name}")

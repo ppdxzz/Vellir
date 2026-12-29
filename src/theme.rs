@@ -620,7 +620,7 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
             continue;
         };
         let key = k.trim();
-        let val = v.trim();
+        let val = strip_inline_comment(v.trim());
         if key.eq_ignore_ascii_case("base") {
             if let Some(b) = BuiltinTheme::from_id_str(val) {
                 base = b;
@@ -682,10 +682,11 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
         }
     }
 
+    let actual_is_dark = spec.ui.is_dark();
     if let Some(accent) = accent_override {
         spec.ui = spec.ui.with_accent(accent);
-        spec.ui.selection = accent.alpha(if base.is_dark() { 0.24 } else { 0.18 });
-        spec.table.hover_bg = accent.alpha(if base.is_dark() { 0.055 } else { 0.04 });
+        spec.ui.selection = accent.alpha(if actual_is_dark { 0.24 } else { 0.18 });
+        spec.table.hover_bg = accent.alpha(if actual_is_dark { 0.055 } else { 0.04 });
         spec.swatch_accent = accent;
     }
 
@@ -694,10 +695,22 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
         key: ThemeKey::Custom(stem.to_owned()),
         name_zh: label.clone(),
         name_en: label,
-        is_dark: base.is_dark(),
+        is_dark: actual_is_dark,
         is_custom: true,
         spec,
     })
+}
+
+/// Strips trailing `# ...` or `; ...` inline comments preceded by whitespace while preserving
+/// leading `#rrggbb` hex color literals.
+fn strip_inline_comment(val: &str) -> &str {
+    let bytes = val.as_bytes();
+    for i in 1..bytes.len() {
+        if matches!(bytes[i], b'#' | b';') && bytes[i - 1].is_ascii_whitespace() {
+            return val[..i].trim_end();
+        }
+    }
+    val
 }
 
 pub fn ensure_themes_readme(dir: &Path) {
@@ -811,5 +824,23 @@ mod tests {
             assert_eq!(fg.a, 1.0);
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
         }
+    }
+
+    #[test]
+    fn custom_theme_strips_inline_comments_and_infers_dark_from_background() {
+        let src = "\
+name = Mint Sample # display name
+base = vue                # paper | vue | graphite | vue-dark
+accent = #2f9e6f          # primary accent
+";
+        let entry = parse_custom_theme("mint", src).unwrap();
+        assert_eq!(entry.name_en, "Mint Sample");
+        assert!(!entry.is_dark);
+        // Must inherit Vue base (not silently fall back to Paper due to inline comment).
+        assert_eq!(entry.spec.ui.background, BuiltinTheme::Vue.spec().ui.background);
+
+        let dark_src = "base = paper\nbackground = #1a1b26 ; dark override\n";
+        let dark_entry = parse_custom_theme("night", dark_src).unwrap();
+        assert!(dark_entry.is_dark);
     }
 }

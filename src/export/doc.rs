@@ -199,10 +199,23 @@ fn extract_frontmatter(markdown: &str) -> (Vec<(String, String)>, &str) {
     }
     let fm_slice = &markdown[..fm_len];
     let body = &markdown[fm_len..];
-    let mut entries = Vec::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
     for line in fm_slice.lines() {
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." || trimmed.is_empty() {
+            continue;
+        }
+        // Support multi-line YAML lists (e.g. `tags:\n  - rust\n  - markdown`).
+        if let Some(item) = trimmed.strip_prefix("- ")
+            && let Some((_, val)) = entries.last_mut()
+        {
+            let clean = item.trim();
+            if !clean.is_empty() {
+                if !val.is_empty() {
+                    val.push_str(", ");
+                }
+                val.push_str(clean);
+            }
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -543,6 +556,36 @@ fn parse_one_block(
             *idx += 1;
             is_pb.then_some(Block::PageBreak)
         }
+        Event::Start(Tag::FootnoteDefinition(label)) => {
+            let label = label.to_string();
+            *idx += 1;
+            let mut inner = parse_blocks(
+                events,
+                idx,
+                Some(TagEnd::FootnoteDefinition),
+                slug_counts,
+                headings,
+            );
+            let mut prefix = vec![
+                InlineRun::Text {
+                    text: format!("[{label}] "),
+                    style: InlineStyle {
+                        bold: true,
+                        ..InlineStyle::default()
+                    },
+                },
+            ];
+            if let Some(Block::Paragraph(first_runs)) = inner.first_mut() {
+                prefix.append(first_runs);
+                *first_runs = prefix;
+                if inner.len() == 1 {
+                    return inner.pop();
+                }
+            } else {
+                inner.insert(0, Block::Paragraph(prefix));
+            }
+            Some(Block::BlockQuote(inner))
+        }
         Event::Start(Tag::HtmlBlock) => {
             *idx += 1;
             let mut raw = String::new();
@@ -670,9 +713,20 @@ fn parse_list_item(
                 }
                 *idx += 1;
             }
+            Event::Start(Tag::Paragraph) => {
+                flush_loose(&mut loose_inlines, &mut blocks);
+                // Loose task lists (`- [x] a\n\n- [ ] b`) emit `TaskListMarker` right after `Start(Paragraph)`.
+                if task.is_none()
+                    && let Some(Event::TaskListMarker(checked)) = events.get(*idx + 1)
+                {
+                    task = Some(*checked);
+                }
+                if let Some(sub) = parse_one_block(events, idx, slug_counts, headings) {
+                    blocks.push(sub);
+                }
+            }
             Event::Start(
-                Tag::Paragraph
-                | Tag::Heading { .. }
+                Tag::Heading { .. }
                 | Tag::CodeBlock(_)
                 | Tag::BlockQuote(_)
                 | Tag::List(_)
@@ -1015,5 +1069,50 @@ mod tests {
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::MathBlock { .. })));
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::Mermaid { .. })));
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::PageBreak)));
+    }
+
+    #[test]
+    fn parses_loose_task_lists_multiline_yaml_lists_and_footnotes() {
+        let md = "\
+---
+title: Notes
+tags:
+  - rust
+  - markdown
+---
+
+- [x] Done task
+
+- [ ] Open task
+
+See note[^1].
+
+[^1]: Footnote body text.
+";
+        let doc = parse_export_doc("Notes", md);
+        let tags = doc
+            .frontmatter
+            .iter()
+            .find(|(k, _)| k == "tags")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(tags, Some("rust, markdown"));
+
+        let list = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .expect("expected list block");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].task, Some(true));
+        assert_eq!(list[1].task, Some(false));
+
+        let has_labeled_footnote = doc.blocks.iter().any(|b| match b {
+            Block::Paragraph(runs) => runs_plain_text(runs).starts_with("[1] Footnote body text."),
+            _ => false,
+        });
+        assert!(has_labeled_footnote);
     }
 }

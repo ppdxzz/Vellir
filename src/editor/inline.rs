@@ -3,7 +3,7 @@ use std::ops::Range;
 use cpui::{Font, FontKind, FontSystem};
 
 use crate::markdown::{InlineStyle, LineKind, parse_inline_spans};
-use crate::math::measure_display_math;
+use crate::math::{MathNode, measure_display_math_nodes, parse_display_math};
 
 use super::{RenderRun, SpecialBlockRange};
 
@@ -219,20 +219,22 @@ pub(super) fn collect_special_blocks(kinds: &[LineKind]) -> Vec<SpecialBlockRang
     blocks
 }
 
-pub(super) fn measure_multiline_math_height(fonts: &FontSystem, expr: &str) -> f32 {
-    let lines: Vec<&str> = expr
+pub(super) fn prepare_multiline_math(fonts: &FontSystem, expr: &str) -> (Vec<Vec<MathNode>>, f32) {
+    let parsed_lines: Vec<Vec<MathNode>> = expr
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        .map(parse_display_math)
         .collect();
-    if lines.is_empty() {
-        return 38.0;
+    if parsed_lines.is_empty() {
+        return (parsed_lines, 38.0);
     }
-    lines
+    let height = parsed_lines
         .iter()
-        .map(|l| measure_display_math(fonts, l).1)
+        .map(|nodes| measure_display_math_nodes(fonts, nodes).1)
         .sum::<f32>()
-        .max(40.0)
+        .max(40.0);
+    (parsed_lines, height)
 }
 
 pub(super) fn wrap_line(

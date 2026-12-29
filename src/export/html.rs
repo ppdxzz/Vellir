@@ -286,10 +286,28 @@ fn build_theme_css(opts: &ExportOptions) -> String {
   hr {{ border: none; border-top: 1px solid var(--border); margin: 24px 0; }}
   .vellir-pagebreak {{ page-break-after: always; break-after: page; }}
   @media print {{
-    body {{ padding: 0; }}
+    :root {{
+      --bg: #ffffff;
+      --fg: #1f2328;
+      --heading: #111827;
+      --heading-rule: #d8dee4;
+      --muted: #59636e;
+      --surface: #f6f8fa;
+      --border: #d0d7de;
+      --code-bg: #f6f8fa;
+      --code-header: #eef1f4;
+      --code-border: #d8dee4;
+      --inline-code-bg: #f0f2f5;
+      --table-header: #f6f8fa;
+      --table-stripe: #fafbfc;
+      --table-border: #d0d7de;
+      --table-grid: #e5e8ec;
+    }}
+    body {{ padding: 0; background: #ffffff; color: #1f2328; }}
+    pre, pre code {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
     h1, h2, h3, h4 {{ break-after: avoid; }}
     thead {{ display: table-header-group; }}
-    figure, .vellir-mermaid, .vellir-math-block {{ break-inside: avoid; }}
+    tr, figure, .vellir-mermaid, .vellir-math-block, .vellir-callout, .vellir-code {{ break-inside: avoid; }}
   }}"#,
         bg = color_hex(spec.ui.background),
         fg = color_hex(spec.ui.foreground),

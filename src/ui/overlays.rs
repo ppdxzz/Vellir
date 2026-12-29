@@ -248,7 +248,7 @@ pub fn show_appearance_dialog(
     ui.dialog("appearance")
         .title(s.appearance_title)
         .children(|ui| {
-            ui.column().w(360).children(|ui| {
+            ui.column().w_fill().children(|ui| {
                 render_appearance_panel_content(ui, props, out);
             });
         });
@@ -767,12 +767,19 @@ fn render_theme_chip(
                 .response();
             });
             let base_label = entry.display_name(locale);
-            let btn = if is_active {
-                ui.button(base_label).primary().small()
-            } else if is_paired {
-                ui.button(format!("{base_label} ✓")).outline().small()
+            let display_label = if base_label.chars().count() > 20 {
+                let mut truncated: String = base_label.chars().take(19).collect();
+                truncated.push('…');
+                std::borrow::Cow::Owned(truncated)
             } else {
-                ui.button(base_label).outline().small()
+                std::borrow::Cow::Borrowed(base_label)
+            };
+            let btn = if is_active {
+                ui.button(display_label.as_ref()).primary().small()
+            } else if is_paired {
+                ui.button(format!("{display_label} ✓")).outline().small()
+            } else {
+                ui.button(display_label.as_ref()).outline().small()
             };
             if btn.clicked() {
                 out.push(Command::SelectTheme(entry.key.clone()));
@@ -989,7 +996,7 @@ pub fn show_unsaved_dialog(
     ui.dialog("unsaved_changes")
         .title(s.unsaved_title)
         .children(|ui| {
-            ui.column().w(380).gap(14).children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
                 ui.text(format_args!(
                     "{}{doc_label}{}",
                     s.unsaved_prompt_prefix, s.unsaved_prompt_suffix
@@ -1044,7 +1051,7 @@ pub fn show_conflict_dialog(
     ui.dialog("external_conflict")
         .title(s.conflict_title)
         .children(|ui| {
-            ui.column().w(420).gap(14).children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
                 ui.text(format_args!(
                     "{}{doc_label}{}",
                     s.conflict_prompt_prefix, s.conflict_prompt_suffix
@@ -1083,6 +1090,8 @@ pub struct AllTabsState {
     pub trigger: bool,
     pub query: String,
     pub selected: usize,
+    cached_key: Option<(u64, String)>,
+    cached_indices: Vec<usize>,
 }
 
 impl AllTabsState {
@@ -1090,6 +1099,39 @@ impl AllTabsState {
         self.trigger = true;
         self.query.clear();
         self.selected = active_idx;
+        self.cached_key = None;
+    }
+
+    fn filtered_indices(&mut self, tabs: &[TabItemView], tab_revision: u64) -> &[usize] {
+        let q = self.query.trim();
+        let cache_hit = self
+            .cached_key
+            .as_ref()
+            .is_some_and(|(rev, prev_q)| *rev == tab_revision && prev_q == q);
+        if !cache_hit {
+            self.cached_indices.clear();
+            if q.is_empty() {
+                self.cached_indices.extend(0..tabs.len());
+            } else {
+                let mut scored: Vec<(i32, usize)> = tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let s_title = fuzzy_score(q, &t.title).map(|v| v + 20);
+                        let s_sub = t.subtitle.as_deref().and_then(|sub| fuzzy_score(q, sub));
+                        let best = match (s_title, s_sub) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        }?;
+                        Some((best, i))
+                    })
+                    .collect();
+                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+                self.cached_indices.extend(scored.into_iter().map(|(_, i)| i));
+            }
+            self.cached_key = Some((tab_revision, q.to_owned()));
+        }
+        &self.cached_indices
     }
 }
 
@@ -1098,6 +1140,7 @@ pub fn show_all_tabs_dialog(
     ui: &mut Ui<'_>,
     state: &mut AllTabsState,
     tabs: &[TabItemView],
+    tab_revision: u64,
     locale: Locale,
     out: &mut Vec<Command>,
 ) {
@@ -1136,27 +1179,7 @@ pub fn show_all_tabs_dialog(
                 move_up = false;
             }
 
-            let q = state.query.trim();
-            let filtered: Vec<&TabItemView> = if q.is_empty() {
-                tabs.iter().collect()
-            } else {
-                let mut scored: Vec<(i32, &TabItemView)> = tabs
-                    .iter()
-                    .filter_map(|t| {
-                        let s_title = fuzzy_score(q, &t.title).map(|v| v + 20);
-                        let s_sub = t.subtitle.as_deref().and_then(|sub| fuzzy_score(q, sub));
-                        let best = match (s_title, s_sub) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        }?;
-                        Some((best, t))
-                    })
-                    .collect();
-                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-                scored.into_iter().map(|(_, t)| t).collect()
-            };
-
-            let count = filtered.len();
+            let count = state.filtered_indices(tabs, tab_revision).len();
             let nav_moved = move_down || move_up;
             if count > 0 {
                 if move_down {
@@ -1167,8 +1190,11 @@ pub fn show_all_tabs_dialog(
                 }
                 state.selected = state.selected.min(count - 1);
                 if enter_pressed && !search.changed() {
-                    picked_id = Some(filtered[state.selected].id);
-                    close_dialog = true;
+                    let tab_idx = state.cached_indices[state.selected];
+                    if let Some(tab) = tabs.get(tab_idx) {
+                        picked_id = Some(tab.id);
+                        close_dialog = true;
+                    }
                 }
             }
 
@@ -1176,11 +1202,14 @@ pub fn show_all_tabs_dialog(
 
             let compact = ui.theme().compact();
             ui.with_theme(compact, |ui| {
-                ui.scroll().w(480).h(300).gap(4).children(|ui| {
-                    if filtered.is_empty() {
+                ui.scroll().w_fill().h(300).gap(4).children(|ui| {
+                    if state.cached_indices.is_empty() {
                         ui.text(s.all_tabs_empty).text_sm().muted().m(8);
                     } else {
-                        for (i, tab) in filtered.iter().enumerate() {
+                        for (i, &tab_idx) in state.cached_indices.iter().enumerate() {
+                            let Some(tab) = tabs.get(tab_idx) else {
+                                continue;
+                            };
                             let is_sel = i == state.selected;
                             let row_bg = if is_sel {
                                 theme.accent.alpha(0.12)
@@ -1324,6 +1353,12 @@ pub fn show_path_prompt_dialog(
         close_other_dialogs(ui, Some("path_prompt"));
         ui.open_dialog("path_prompt");
     }
+    if !ui.is_dialog_open("path_prompt") {
+        if state.kind.is_some() {
+            state.clear();
+        }
+        return None;
+    }
     let kind = state.kind.clone()?;
     let s = locale.strings();
     let (title, placeholder, ok_label) = match &kind {
@@ -1342,7 +1377,7 @@ pub fn show_path_prompt_dialog(
     ui.dialog("path_prompt")
         .title(title)
         .children(|ui| {
-            ui.column().w(380).gap(12).children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
                 let input = ui
                     .text_input(&mut state.value)
                     .placeholder(placeholder)
@@ -1415,6 +1450,10 @@ pub fn show_delete_confirm_dialog(
         close_other_dialogs(ui, Some("delete_confirm"));
         ui.open_dialog("delete_confirm");
     }
+    if !ui.is_dialog_open("delete_confirm") {
+        state.target = None;
+        return None;
+    }
     let target = state.target.clone()?;
     let name = target
         .file_name()
@@ -1427,7 +1466,7 @@ pub fn show_delete_confirm_dialog(
     ui.dialog("delete_confirm")
         .title(s.dlg_delete_title)
         .children(|ui| {
-            ui.column().w(380).gap(14).children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
                 ui.text(format_args!(
                     "{}{name}{}",
                     s.dlg_delete_prompt_prefix, s.dlg_delete_prompt_suffix

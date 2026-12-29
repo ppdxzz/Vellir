@@ -70,6 +70,12 @@ impl LoadedFace {
     pub(crate) fn ttf_face(&self) -> Option<ttf_parser::Face<'_>> {
         ttf_parser::Face::parse(&self.bytes, self.index).ok()
     }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn has_glyph(&self, ch: char) -> bool {
+        self.ttf_face()
+            .is_some_and(|f| f.glyph_index(ch).is_some())
+    }
 }
 
 /// Immutable font catalog shared across concurrent PDF exports and released when idle.
@@ -468,12 +474,21 @@ fn load_macos_fonts(b: &mut FontCatalogBuilder) {
 
     // 2. CJK Sans-Serif: short-circuit on the first available high-quality CJK family
     // so we never load multiple 50MB+ TTC archives simultaneously.
-    let pingfang = sys.join("PingFang.ttc");
+    // On macOS 15+, Apple moved PingFang.ttc into MobileAsset_Font7.
+    let pingfang = {
+        let legacy = sys.join("PingFang.ttc");
+        if legacy.is_file() {
+            legacy
+        } else {
+            find_macos_mobile_asset_font("PingFang.ttc").unwrap_or(legacy)
+        }
+    };
     let hiragino = sys.join("Hiragino Sans GB.ttc");
     let heiti_light = sys.join("STHeiti Light.ttc");
     let heiti_med = sys.join("STHeiti Medium.ttc");
     let songti = sup.join("Songti.ttc");
     let arial_uni = sup.join("Arial Unicode.ttf");
+    let korean_gothic = sys.join("AppleSDGothicNeo.ttc");
 
     let push_cjk_regular = |b: &mut FontCatalogBuilder, style: FontStyle| {
         let _ = b.push_matching_face(style, &pingfang, false, false, &["pingfangsc-regular", "sc regular"])
@@ -481,6 +496,7 @@ fn load_macos_fonts(b: &mut FontCatalogBuilder) {
             || b.push_matching_face(style, &songti, false, false, &["sc regular", "regular"])
             || b.push_matching_face(style, &heiti_light, false, false, &[])
             || b.push_matching_face(style, &arial_uni, false, false, &[]);
+        b.push_matching_face(style, &korean_gothic, false, false, &["regular"]);
     };
     let push_cjk_bold = |b: &mut FontCatalogBuilder, style: FontStyle| {
         let _ = b.push_matching_face(style, &pingfang, true, false, &["pingfangsc-semibold", "sc semibold"])
@@ -488,6 +504,7 @@ fn load_macos_fonts(b: &mut FontCatalogBuilder) {
             || b.push_matching_face(style, &songti, true, false, &["sc bold", "bold"])
             || b.push_matching_face(style, &heiti_med, true, false, &[])
             || b.push_matching_face(style, &arial_uni, false, false, &[]);
+        b.push_matching_face(style, &korean_gothic, true, false, &["semibold", "bold"]);
     };
 
     push_cjk_regular(b, FontStyle::Regular);
@@ -525,12 +542,27 @@ fn load_macos_fonts(b: &mut FontCatalogBuilder) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn find_macos_mobile_asset_font(filename: &str) -> Option<PathBuf> {
+    let root = Path::new("/System/Library/AssetsV2/com_apple_MobileAsset_Font7");
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let cand = entry.path().join("AssetData").join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn load_windows_fonts(b: &mut FontCatalogBuilder) {
     let windir = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let fonts = windir.join("Fonts");
+    let user_fonts = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts"));
 
     // 1. Latin Sans (Segoe UI -> Arial)
     let _ = b.push_matching_face(FontStyle::Regular, &fonts.join("segoeui.ttf"), false, false, &[])
@@ -542,25 +574,34 @@ fn load_windows_fonts(b: &mut FontCatalogBuilder) {
     let _ = b.push_matching_face(FontStyle::BoldItalic, &fonts.join("segoeuiz.ttf"), true, true, &[])
         || b.push_matching_face(FontStyle::BoldItalic, &fonts.join("arialbi.ttf"), true, true, &[]);
 
-    // 2. CJK Sans (short-circuit on Microsoft YaHei -> SimHei -> SimSun)
+    // 2. CJK Sans (SC -> TC/JA/KO fallbacks for non-zh-CN Windows installs)
     let push_cjk_regular = |b: &mut FontCatalogBuilder, style: FontStyle| {
         let _ = b.push_matching_face(style, &fonts.join("msyh.ttc"), false, false, &["yahei", "regular"])
             || b.push_matching_face(style, &fonts.join("simhei.ttf"), false, false, &[])
-            || b.push_matching_face(style, &fonts.join("simsun.ttc"), false, false, &[]);
+            || b.push_matching_face(style, &fonts.join("simsun.ttc"), false, false, &[])
+            || b.push_matching_face(style, &fonts.join("msjh.ttc"), false, false, &["regular"])
+            || b.push_matching_face(style, &fonts.join("YuGothM.ttc"), false, false, &[]);
+        b.push_matching_face(style, &fonts.join("malgun.ttf"), false, false, &[]);
     };
     let push_cjk_bold = |b: &mut FontCatalogBuilder, style: FontStyle| {
         let _ = b.push_matching_face(style, &fonts.join("msyhbd.ttc"), true, false, &["bold"])
             || b.push_matching_face(style, &fonts.join("msyh.ttc"), false, false, &[])
-            || b.push_matching_face(style, &fonts.join("simhei.ttf"), false, false, &[]);
+            || b.push_matching_face(style, &fonts.join("simhei.ttf"), false, false, &[])
+            || b.push_matching_face(style, &fonts.join("msjhbd.ttc"), true, false, &["bold"])
+            || b.push_matching_face(style, &fonts.join("YuGothB.ttc"), true, false, &[]);
+        b.push_matching_face(style, &fonts.join("malgunbd.ttf"), true, false, &[]);
     };
     push_cjk_regular(b, FontStyle::Regular);
     push_cjk_regular(b, FontStyle::Italic);
     push_cjk_bold(b, FontStyle::Bold);
     push_cjk_bold(b, FontStyle::BoldItalic);
 
-    // 3. Monospace (Consolas -> CascadiaMono -> CJK fallback)
+    // 3. Monospace (Consolas -> CascadiaMono in system or per-user Fonts -> CJK fallback)
     let _ = b.push_matching_face(FontStyle::Mono, &fonts.join("consola.ttf"), false, false, &[])
-        || b.push_matching_face(FontStyle::Mono, &fonts.join("CascadiaMono.ttf"), false, false, &[]);
+        || b.push_matching_face(FontStyle::Mono, &fonts.join("CascadiaMono.ttf"), false, false, &[])
+        || user_fonts
+            .as_deref()
+            .is_some_and(|uf| b.push_matching_face(FontStyle::Mono, &uf.join("CascadiaMono.ttf"), false, false, &[]));
     let _ = b.push_matching_face(FontStyle::MonoBold, &fonts.join("consolab.ttf"), true, false, &[])
         || b.push_matching_face(FontStyle::MonoBold, &fonts.join("consola.ttf"), false, false, &[]);
     push_cjk_regular(b, FontStyle::Mono);
@@ -593,25 +634,33 @@ fn load_linux_fonts(b: &mut FontCatalogBuilder) {
         (FontStyle::BoldItalic, "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf", true, true),
         (FontStyle::Regular, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", false, false),
         (FontStyle::Bold, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", true, false),
+        (FontStyle::Italic, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", false, true),
+        (FontStyle::BoldItalic, "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf", true, true),
         (FontStyle::Regular, "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", false, false),
+        (FontStyle::Italic, "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", false, false),
         (FontStyle::Bold, "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", true, false),
+        (FontStyle::BoldItalic, "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", true, false),
         (FontStyle::Mono, "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", false, false),
         (FontStyle::MonoBold, "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", true, false),
+        (FontStyle::Mono, "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", false, false),
+        (FontStyle::MonoBold, "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", true, false),
         (FontStyle::Math, "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", false, false),
     ];
     for (style, path, bold, italic) in candidates {
         b.push_matching_face(style, Path::new(path), bold, italic, &[]);
     }
 
-    // Fallback directory scan for non-Debian distros (Fedora, Arch, NixOS, user fonts).
-    if b.faces.is_empty() {
+    // Fallback directory scan for non-Debian distros (Fedora, Arch, NixOS, user fonts),
+    // also triggered if Latin fonts loaded but CJK fonts live in another distro path.
+    let needs_cjk = !b.faces.iter().any(|f| f.has_glyph('中'));
+    if b.faces.is_empty() || needs_cjk {
         let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::from("/usr/share/fonts"), 0)];
         if let Some(home) = std::env::var_os("HOME") {
             stack.push((PathBuf::from(home).join(".local/share/fonts"), 0));
         }
         let mut visited = 0usize;
         while let Some((dir, depth)) = stack.pop() {
-            if depth > 4 || visited > 256 {
+            if depth > 4 || visited > 512 {
                 break;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -619,7 +668,7 @@ fn load_linux_fonts(b: &mut FontCatalogBuilder) {
             };
             for entry in entries.flatten() {
                 visited += 1;
-                if visited > 256 {
+                if visited > 512 {
                     break;
                 }
                 let path = entry.path();
@@ -639,14 +688,22 @@ fn load_linux_fonts(b: &mut FontCatalogBuilder) {
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if name.contains("mono") {
-                    b.push_matching_face(FontStyle::Mono, &path, false, false, &[]);
-                } else {
-                    b.push_matching_face(FontStyle::Regular, &path, false, false, &[]);
-                    b.push_matching_face(FontStyle::Bold, &path, true, false, &[]);
-                }
-                if b.faces.len() >= 4 {
-                    return;
+                if b.faces.is_empty() {
+                    if name.contains("mono") {
+                        b.push_matching_face(FontStyle::Mono, &path, false, false, &[]);
+                    } else {
+                        b.push_matching_face(FontStyle::Regular, &path, false, false, &[]);
+                        b.push_matching_face(FontStyle::Bold, &path, true, false, &[]);
+                    }
+                } else if name.contains("cjk") || name.contains("han") || name.contains("wqy") || name.contains("noto") {
+                    if b.push_matching_face(FontStyle::Regular, &path, false, false, &["regular"])
+                        && b.faces.last().is_some_and(|f| f.has_glyph('中'))
+                    {
+                        b.push_matching_face(FontStyle::Bold, &path, true, false, &["bold"]);
+                        b.push_matching_face(FontStyle::Italic, &path, false, false, &["regular"]);
+                        b.push_matching_face(FontStyle::Mono, &path, false, false, &["regular"]);
+                        return;
+                    }
                 }
             }
         }

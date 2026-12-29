@@ -247,7 +247,7 @@ impl Workspace {
             let cancelled = || latest.load(Ordering::Relaxed) != generation;
             let mut has_file_links = false;
             let snapshot = scan_markdown_tree(&root, &root, 0, 10, &mut files, &cancelled, &mut has_file_links)
-                .map(|tree| DirectorySnapshot { tree, files: files.into(), has_file_links });
+                .map(|(tree, _)| DirectorySnapshot { tree, files: files.into(), has_file_links });
             if tx.send(snapshot).is_ok() {
                 waker.wake();
             }
@@ -260,21 +260,59 @@ impl Workspace {
     }
 }
 
-type WatchTarget = Arc<Mutex<Option<(PathBuf, Option<SystemTime>)>>>;
+type FileStamp = (SystemTime, u64);
 
-/// Lightweight single-file modification watcher (450ms stat on active file only; zero CPU when no file open).
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
+struct WatchState {
+    target: Option<(PathBuf, Option<FileStamp>)>,
+    generation: u64,
+    shutdown: bool,
+}
+
+struct WatchShared {
+    state: Mutex<WatchState>,
+    cv: Condvar,
+    changed: AtomicBool,
+}
+
+/// Lightweight single-file modification watcher:
+/// - Parks indefinitely on a `Condvar` (0% idle CPU) when no file is watched.
+/// - Drops its mutex before invoking `std::fs::metadata` so slow mounts never block the UI thread.
+/// - Uses a monotonic generation counter + clears `changed` in `watch()` to prevent cross-tab
+///   and self-save race conditions, and cleanly terminates its worker in `Drop`.
 pub struct FileWatcher {
-    target: WatchTarget,
-    changed: Arc<AtomicBool>,
+    shared: Arc<WatchShared>,
     started: bool,
 }
 
 impl Default for FileWatcher {
     fn default() -> Self {
         Self {
-            target: Arc::new(Mutex::new(None)),
-            changed: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(WatchShared {
+                state: Mutex::new(WatchState {
+                    target: None,
+                    generation: 0,
+                    shutdown: false,
+                }),
+                cv: Condvar::new(),
+                changed: AtomicBool::new(false),
+            }),
             started: false,
+        }
+    }
+}
+
+impl Drop for FileWatcher {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.shutdown = true;
+            guard.target = None;
+            self.shared.cv.notify_all();
         }
     }
 }
@@ -285,37 +323,77 @@ impl FileWatcher {
             return;
         }
         self.started = true;
-        let target = Arc::clone(&self.target);
-        let changed = Arc::clone(&self.changed);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(450));
-            let mut guard = match target.lock() {
-                Ok(g) => g,
-                Err(_) => break,
-            };
-            if let Some((path, last_mtime)) = guard.as_mut() {
-                let current_mtime = std::fs::metadata(&*path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                if current_mtime.is_some() && current_mtime != *last_mtime {
-                    *last_mtime = current_mtime;
-                    changed.store(true, Ordering::Release);
-                    waker.wake();
+        let shared = Arc::clone(&self.shared);
+        let _ = std::thread::Builder::new()
+            .name("vellir-file-watcher".to_owned())
+            .spawn(move || {
+                loop {
+                    let (path, last_stamp, watch_gen) = {
+                        let Ok(mut guard) = shared.state.lock() else {
+                            break;
+                        };
+                        while guard.target.is_none() && !guard.shutdown {
+                            guard = match shared.cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        let (next_guard, _) = match shared
+                            .cv
+                            .wait_timeout(guard, Duration::from_millis(450))
+                        {
+                            Ok(res) => res,
+                            Err(_) => break,
+                        };
+                        if next_guard.shutdown {
+                            break;
+                        }
+                        let Some((ref p, stamp)) = next_guard.target else {
+                            continue;
+                        };
+                        (p.clone(), stamp, next_guard.generation)
+                    };
+
+                    // Perform filesystem stat outside the mutex so slow/network mounts never stall UI.
+                    let current_stamp = read_file_stamp(&path);
+                    if current_stamp == last_stamp {
+                        continue;
+                    }
+
+                    let Ok(mut guard) = shared.state.lock() else {
+                        break;
+                    };
+                    if guard.shutdown || guard.generation != watch_gen {
+                        continue;
+                    }
+                    if let Some((_, ref mut stored_stamp)) = guard.target
+                        && current_stamp != *stored_stamp
+                    {
+                        *stored_stamp = current_stamp;
+                        shared.changed.store(true, Ordering::Release);
+                        drop(guard);
+                        waker.wake();
+                    }
                 }
-            }
-        });
+            });
     }
 
     pub fn watch(&self, path: Option<&Path>) -> Option<SystemTime> {
-        let mtime = path.and_then(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()));
-        if let Ok(mut guard) = self.target.lock() {
-            *guard = path.map(|p| (p.to_path_buf(), mtime));
+        let stamp = path.and_then(read_file_stamp);
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.target = path.map(|p| (p.to_path_buf(), stamp));
+            self.shared.changed.store(false, Ordering::Release);
+            self.shared.cv.notify_one();
         }
-        mtime
+        stamp.map(|(mtime, _)| mtime)
     }
 
     pub fn take_changed(&self) -> bool {
-        self.changed.swap(false, Ordering::AcqRel)
+        self.shared.changed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -373,26 +451,54 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     };
 
     use std::io::Write;
-    let written = file.write_all(bytes).and_then(|()| file.flush()).and_then(|()| {
-        if let Some(perms) = prev_perms {
-            file.set_permissions(perms)?;
-        }
-        Ok(())
-    });
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_data())
+        .and_then(|()| {
+            if let Some(perms) = prev_perms {
+                file.set_permissions(perms)?;
+            }
+            Ok(())
+        });
     if let Err(err) = written {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+    #[cfg(windows)]
+    let rename_res = {
+        let mut last_err = None;
+        for attempt in 0u8..4 {
+            match std::fs::rename(&tmp_path, &target) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        last_err.map_or(Ok(()), Err)
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, &target);
+    if let Err(err) = rename_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     Ok(())
 }
 
-// 按目录优先顺序递归收集笔记，局部目录不可读时保留其他可读部分。
+// 按目录优先顺序递归收集笔记，同时返回目录内是否存在任意可见项（避免对无笔记目录二次 read_dir）。
 fn scan_markdown_tree(
     root: &Path,
     dir: &Path,
@@ -401,19 +507,20 @@ fn scan_markdown_tree(
     flat: &mut Vec<FlatFile>,
     cancelled: &dyn Fn() -> bool,
     has_file_links: &mut bool,
-) -> std::io::Result<Vec<FileTreeNode>> {
+) -> std::io::Result<(Vec<FileTreeNode>, bool)> {
     #[cfg(windows)]
     if depth == 0 && (!is_local_path(dir) || std::fs::symlink_metadata(dir)?.is_symlink()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "仅支持本地工作区目录"));
     }
     let read_dir = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(_) if depth > 0 => return Ok(Vec::new()),
+        Err(_) if depth > 0 => return Ok((Vec::new(), true)),
         Err(err) => return Err(err),
     };
 
     // 排序前过滤无关项，仅跟随指向普通文稿的文件链接。
     let mut children = Vec::new();
+    let mut has_visible_entries = false;
     for entry in read_dir.flatten() {
         if cancelled() {
             return Err(std::io::ErrorKind::Interrupted.into());
@@ -422,7 +529,11 @@ fn scan_markdown_tree(
         let Some(name) = path.file_name() else {
             continue;
         };
-        if name.as_encoded_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        has_visible_entries = true;
+        if name == "target" || name == "node_modules" {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -459,10 +570,16 @@ fn scan_markdown_tree(
         };
         if is_dir {
             if depth < max_depth {
-                let sub_nodes = scan_markdown_tree(root, &path, depth + 1, max_depth, flat, cancelled, has_file_links)?;
-                let show_empty_dir = sub_nodes.is_empty()
-                    && name != "assets"
-                    && is_truly_empty_dir(&path);
+                let (sub_nodes, sub_has_visible) = scan_markdown_tree(
+                    root,
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    flat,
+                    cancelled,
+                    has_file_links,
+                )?;
+                let show_empty_dir = sub_nodes.is_empty() && name != "assets" && !sub_has_visible;
                 if !sub_nodes.is_empty() || show_empty_dir {
                     nodes.push(FileTreeNode::Dir {
                         name,
@@ -485,7 +602,7 @@ fn scan_markdown_tree(
             nodes.push(FileTreeNode::File { name, path });
         }
     }
-    Ok(nodes)
+    Ok((nodes, has_visible_entries))
 }
 
 // 只对要显示的匹配项排序，分数相同时依次按相对路径和原始顺序排。
@@ -530,18 +647,6 @@ pub fn is_markdown_file(path: &Path) -> bool {
                 "md" | "markdown" | "mdown" | "mkd" | "txt"
             )
         })
-}
-
-fn is_truly_empty_dir(dir: &Path) -> bool {
-    let Ok(mut rd) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    !rd.any(|entry| {
-        entry
-            .ok()
-            .and_then(|e| e.file_name().into_string().ok())
-            .is_some_and(|n| !n.starts_with('.'))
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -717,8 +822,54 @@ pub fn delete_entry(path: &Path) -> Result<(), FsOpError> {
     }
 }
 
+/// Windows 优先移入系统回收站（`FOF_ALLOWUNDO`），避免误删目录造成不可逆丢失。
+#[cfg(windows)]
+pub fn delete_entry(path: &Path) -> Result<(), FsOpError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+
+    if !is_local_path(path) {
+        return Err(FsOpError::InvalidChars);
+    }
+    // `SHFileOperationW` requires an absolute path with backslash separators (and no `\\?\` prefix)
+    // for `FOF_ALLOWUNDO` to move entries into the Recycle Bin reliably.
+    let abs = std::path::absolute(path).map_err(|e| FsOpError::Io(e.to_string()))?;
+    let mut wide: Vec<u16> = abs
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    if wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+        wide.drain(..4);
+    }
+    if wide.contains(&0) {
+        return Err(FsOpError::InvalidChars);
+    }
+    // `SHFILEOPSTRUCTW.pFrom` requires double-NUL termination.
+    wide.push(0);
+    wide.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let status = unsafe { SHFileOperationW(&mut op) };
+    if status != 0 || op.fAnyOperationsAborted != 0 {
+        return Err(FsOpError::Io(format!("Recycle Bin operation failed (code {status})")));
+    }
+    Ok(())
+}
+
 /// 其他平台保持原有的文件和目录删除方式。
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn delete_entry(path: &Path) -> Result<(), FsOpError> {
     if path.is_dir() {
         std::fs::remove_dir_all(path).map_err(|e| FsOpError::Io(e.to_string()))
@@ -958,6 +1109,8 @@ fn search_workspace_files_cancellable(
     const MAX_PER_FILE: usize = 30;
     // 目录与查询条件相同时，按目录顺序消耗上次命中，不需要维护第二份文件索引。
     let mut cached = refresh.map(|(base, changed)| (base.files.into_iter().peekable(), changed, base.truncated));
+    // Reuse a single scratch String buffer across files instead of up to 10,000 heap alloc/frees.
+    let mut text_buf = String::new();
 
     for file in files {
         if let Some((latest, my_gen)) = cancel
@@ -996,17 +1149,26 @@ fn search_workspace_files_cancellable(
                 continue;
             };
             // 文件打开后仍可能增长，多读一个字节区分恰好达到上限和超限，避免返回残缺结果。
-            let mut text = String::with_capacity(size as usize);
+            text_buf.clear();
+            if text_buf.capacity() < size as usize {
+                text_buf.reserve(size as usize - text_buf.capacity());
+            }
             let mut limited = source.take(MAX_SEARCH_FILE_BYTES + 1);
-            if limited.read_to_string(&mut text).is_err() || text.len() as u64 > MAX_SEARCH_FILE_BYTES {
+            if limited.read_to_string(&mut text_buf).is_err() || text_buf.len() as u64 > MAX_SEARCH_FILE_BYTES {
+                if text_buf.capacity() > 256 * 1024 {
+                    text_buf = String::new();
+                }
                 continue;
             }
-            let (lines, scanned) = search_text_lines(&text, 0, cancel, &mut search, limit, &mut file_matches)?;
+            let (lines, scanned) = search_text_lines(&text_buf, 0, cancel, &mut search, limit, &mut file_matches)?;
             // 只核对有命中的已扫描部分。独立 CR 和 Unicode 换行符会让编辑器行号与按 LF 切分的结果不同。
-            if !file_matches.is_empty() && ropey::RopeSlice::from(&text[..scanned]).len_lines() != lines {
+            if !file_matches.is_empty() && ropey::RopeSlice::from(&text_buf[..scanned]).len_lines() != lines {
                 file_matches.clear();
-                let normalized = crate::buffer::normalize_newlines(&text);
+                let normalized = crate::buffer::normalize_newlines(&text_buf);
                 search_text_lines(&normalized, 0, cancel, &mut search, limit, &mut file_matches)?;
+            }
+            if text_buf.capacity() > 512 * 1024 {
+                text_buf = String::new();
             }
         }
         out.total_matches += file_matches.len();
@@ -1838,5 +2000,27 @@ mod tests {
         atomic_write_file(&path, b"changes").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"changes");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_watcher_clears_pending_flag_on_target_switch_and_drops_cleanly() {
+        let dir = std::env::temp_dir().join(format!("vellir-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        std::fs::write(&a, "one").unwrap();
+        std::fs::write(&b, "two").unwrap();
+
+        let mut watcher = FileWatcher::default();
+        watcher.ensure_started(Waker::new(|| {}));
+        watcher.watch(Some(&a));
+        watcher.shared.changed.store(true, Ordering::Release);
+        // Switching to another file must clear any stale pending change from the previous file.
+        watcher.watch(Some(&b));
+        assert!(!watcher.take_changed());
+        drop(watcher);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

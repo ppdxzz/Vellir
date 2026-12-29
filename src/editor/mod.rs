@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cpui::{CursorIcon, Font, Key, Response, Sizing, Ui};
+use cpui::{CursorIcon, Font, Key, Rect, Response, Sizing, Ui};
 
 use crate::buffer::DocumentBuffer;
 use crate::i18n::Locale;
@@ -18,7 +18,10 @@ use crate::markdown::{
     InlineStyle, LineKind, OutlineItem, TableBlock, TableRowKind, extract_outline,
     line_prefix_bytes,
 };
+use crate::math::MathNode;
+use crate::mermaid::PreparedMermaid;
 use crate::theme::{BuiltinTheme, ColumnWidth, LineSpacing, ThemeSpec, TypographyConfig};
+use crate::ui::NoticeKind;
 
 use self::table::{
     TableAction, TableCellCoord, TableDragMode, TableHandle, TableMetrics, TableRangeSelection,
@@ -75,15 +78,22 @@ struct ImageDisplay {
 
 #[derive(Debug, Clone)]
 struct DisplayMathVisual {
-    expr: String,
+    parsed_lines: Vec<Vec<MathNode>>,
     formula_h: f32,
     single_line: bool,
 }
 
 #[derive(Debug, Clone)]
 struct MermaidVisual {
-    source: String,
+    prepared: PreparedMermaid,
     diagram_h: f32,
+}
+
+#[derive(Debug, Clone)]
+enum SpecialVisual {
+    Image(ImageDisplay),
+    DisplayMath(DisplayMathVisual),
+    Mermaid(MermaidVisual),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,12 +120,32 @@ struct VisualRow {
     hanging_prefix_bytes: usize,
     /// Pre-parsed and pre-measured table row cache (`None` for non-table rows).
     table_row: Option<Box<TableRowRenderCache>>,
-    /// For standalone image lines in Live Preview.
-    image: Option<ImageDisplay>,
-    /// For `$$ ... $$` display math cards in Live Preview.
-    display_math: Option<DisplayMathVisual>,
-    /// For ` ```mermaid ` vector diagram cards in Live Preview.
-    mermaid: Option<MermaidVisual>,
+    /// Boxed special visual payload (standalone image, display math card, or Mermaid diagram)
+    /// so ordinary text rows stay compact and cache-friendly.
+    special: Option<Box<SpecialVisual>>,
+}
+
+impl VisualRow {
+    fn image(&self) -> Option<&ImageDisplay> {
+        match self.special.as_deref() {
+            Some(SpecialVisual::Image(img)) => Some(img),
+            _ => None,
+        }
+    }
+
+    fn display_math(&self) -> Option<&DisplayMathVisual> {
+        match self.special.as_deref() {
+            Some(SpecialVisual::DisplayMath(math)) => Some(math),
+            _ => None,
+        }
+    }
+
+    fn mermaid(&self) -> Option<&MermaidVisual> {
+        match self.special.as_deref() {
+            Some(SpecialVisual::Mermaid(mermaid)) => Some(mermaid),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +240,20 @@ enum PointerDrag {
     ConsumedByControl,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ImeCaretCacheKey {
+    doc_id: u64,
+    doc_version: u64,
+    mode: EditorMode,
+    caret: usize,
+    scroll_y_bits: u32,
+    viewport_w_bits: u32,
+    font_scale_bits: u32,
+    preedit: String,
+    preedit_cursor: Option<Range<usize>>,
+    table_sel: Option<TableRangeSelection>,
+}
+
 pub struct EditorView {
     pub buffer: DocumentBuffer,
     pub mode: EditorMode,
@@ -223,7 +267,7 @@ pub struct EditorView {
     current_file: Option<PathBuf>,
     workspace_dir: Option<PathBuf>,
     pending_link: Option<LinkTarget>,
-    pending_notice: Option<String>,
+    pending_notice: Option<(String, NoticeKind)>,
     preedit: String,
     preedit_cursor: Option<Range<usize>>,
     focused: bool,
@@ -248,6 +292,7 @@ pub struct EditorView {
     recent_wraps: Vec<layout::WrapCache>,
     preferred_x: Option<f32>,
     pending_jump_line: Option<usize>,
+    ime_caret_cache: Option<(ImeCaretCacheKey, Option<Rect>)>,
 }
 
 impl EditorView {
@@ -293,6 +338,7 @@ impl EditorView {
             recent_wraps: Vec::new(),
             preferred_x: None,
             pending_jump_line: None,
+            ime_caret_cache: None,
         }
     }
 
@@ -412,18 +458,85 @@ impl EditorView {
         self.pending_link.take()
     }
 
-    pub fn take_pending_notice(&mut self) -> Option<String> {
+    pub fn take_pending_notice(&mut self) -> Option<(String, NoticeKind)> {
         self.pending_notice.take()
     }
 
-    /// Reloads document text from disk while preserving scroll position and clamping caret.
+    pub(super) fn set_notice(&mut self, text: impl Into<String>, kind: NoticeKind) {
+        self.pending_notice = Some((text.into(), kind));
+    }
+
+    /// Inserts a Markdown image link for a local file path dropped onto the editor.
+    /// Copies external images into `./assets/` next to the active document when possible.
+    pub fn insert_dropped_image(&mut self, path: &Path) {
+        let rel_path = match std::fs::read(path) {
+            Ok(bytes) => {
+                let base_dir = self
+                    .current_file
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .or(self.workspace_dir.as_deref());
+                let direct_rel = base_dir
+                    .and_then(|dir| path.strip_prefix(dir).ok())
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"));
+                if let Some(rel) = direct_rel {
+                    rel
+                } else {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("png");
+                    match crate::images::save_pasted_image_bytes(
+                        &bytes,
+                        ext,
+                        self.current_file.as_deref(),
+                        self.workspace_dir.as_deref(),
+                    ) {
+                        Ok((_, rel)) => rel,
+                        Err(err) => {
+                            self.set_notice(err, NoticeKind::Error);
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.set_notice(
+                    format!("{}{err}", self.locale.strings().err_open_failed),
+                    NoticeKind::Error,
+                );
+                return;
+            }
+        };
+
+        self.table_selection = None;
+        let (line_idx, _) = self.buffer.byte_to_line_col(self.buffer.caret());
+        let line_non_empty = !self.buffer.line_text(line_idx).trim().is_empty();
+        let target = if rel_path.contains([' ', '(', ')']) {
+            format!("<{rel_path}>")
+        } else {
+            rel_path.clone()
+        };
+        let snippet = if line_non_empty {
+            format!("\n![]({target})\n")
+        } else {
+            format!("![]({target})\n")
+        };
+        self.buffer.insert_text(&snippet);
+        self.images.clear_resolution_cache();
+        self.set_notice(
+            format!("{}{rel_path}", self.locale.strings().notice_pasted_image),
+            NoticeKind::Success,
+        );
+        self.need_scroll_to_caret = true;
+        self.bump_paint();
+    }
+
+    /// Reloads document text from disk while preserving scroll position, undo history, and clamping caret.
     pub fn reload_preserving_view(&mut self, text: &str) {
         self.images.clear_resolution_cache();
-        let prev_caret = self.buffer.caret();
         let prev_scroll = self.scroll_y;
-        self.buffer = DocumentBuffer::new(text);
-        self.buffer.set_caret(prev_caret.min(self.buffer.len_bytes()), false);
-        self.buffer.mark_saved();
+        self.buffer.reload_from_disk(text);
         self.scroll_y = prev_scroll;
         self.table_selection = None;
         self.preedit.clear();
@@ -433,6 +546,7 @@ impl EditorView {
         self.pending_jump_line = None;
         self.pending_scroll_anchor = None;
         self.need_scroll_to_caret = false;
+        self.ime_caret_cache = None;
         self.bump_paint();
     }
 
@@ -634,13 +748,35 @@ impl EditorView {
     }
 
     pub fn show(&mut self, ui: &mut Ui<'_>) -> Response {
+        // Drain background image decodes and expire transient badges BEFORE submitting
+        // `custom_area().revision(self.paint_revision)` so this frame immediately paints them.
+        let img_poll = self.images.poll_ready();
+        if img_poll.dims_changed {
+            self.layout.doc_version = 0;
+        }
+        if img_poll.arrived {
+            self.bump_paint();
+        }
+
+        if let Some((_, at)) = self.copied_fence {
+            let elapsed = at.elapsed();
+            let ttl = Duration::from_millis(1500);
+            if elapsed >= ttl {
+                self.copied_fence = None;
+                self.bump_paint();
+            } else {
+                ui.request_repaint_after(ttl - elapsed);
+            }
+        }
+
+        let submitted_rev = self.paint_revision;
         let response = ui
             .custom_area(EDITOR_AREA_TAG, Sizing::FILL, Sizing::FILL)
             .ime()
             .keys(&[Key::Tab, Key::PageUp, Key::PageDown])
             .opaque()
             .track_pointer()
-            .revision(self.paint_revision)
+            .revision(submitted_rev)
             .response();
 
         if std::mem::take(&mut self.request_initial_focus) {
@@ -664,26 +800,6 @@ impl EditorView {
                 self.preedit_cursor = None;
             }
             self.bump_paint();
-        }
-
-        // Drain any images that finished decoding/resampling in the background.
-        // Repaint normally; only invalidate layout if a file's natural aspect ratio changed!
-        let img_poll = self.images.poll_ready();
-        if img_poll.dims_changed {
-            self.layout.doc_version = 0;
-        }
-        if img_poll.arrived {
-            self.bump_paint();
-        }
-
-        // Expire "Copied!" badge cleanly after 1.5s.
-        if let Some((_, at)) = self.copied_fence {
-            if at.elapsed() >= Duration::from_millis(1500) {
-                self.copied_fence = None;
-                self.bump_paint();
-            } else {
-                ui.request_repaint_after(Duration::from_millis(400));
-            }
         }
 
         if let Some(code) = self.pending_copy_text.take() {
@@ -770,7 +886,11 @@ impl EditorView {
             }
         }
 
+        let ver_before_pointer = self.buffer.version();
         self.handle_pointer(ui, &response);
+        if self.buffer.version() != ver_before_pointer {
+            self.ensure_layout(ui.font_system(), ui.scale_factor());
+        }
 
         if response.focused() {
             self.handle_keyboard_and_ime(ui, &response);
@@ -788,10 +908,36 @@ impl EditorView {
         self.request_visible_images(&waker);
         self.images.resolve_pending(self.workspace_dir.as_deref(), &waker);
 
-        if response.focused()
-            && let Some(caret_rect) = self.compute_ime_caret_rect(ui.font_system())
-        {
-            ui.set_ime_caret(&response, caret_rect);
+        if response.focused() {
+            let cache_key = ImeCaretCacheKey {
+                doc_id: self.buffer.doc_id(),
+                doc_version: self.buffer.version(),
+                mode: self.mode,
+                caret: self.buffer.caret(),
+                scroll_y_bits: self.scroll_y.to_bits(),
+                viewport_w_bits: self.viewport_size.0.to_bits(),
+                font_scale_bits: self.font_scale.to_bits(),
+                preedit: self.preedit.clone(),
+                preedit_cursor: self.preedit_cursor.clone(),
+                table_sel: self.table_selection,
+            };
+            let cached_rect = match &self.ime_caret_cache {
+                Some((k, rect)) if *k == cache_key => *rect,
+                _ => {
+                    let rect = self.compute_ime_caret_rect(ui.font_system());
+                    self.ime_caret_cache = Some((cache_key, rect));
+                    rect
+                }
+            };
+            if let Some(caret_rect) = cached_rect {
+                ui.set_ime_caret(&response, caret_rect);
+            }
+        }
+
+        // If anything mutated paint state after `custom_area` froze `submitted_rev`
+        // (wheel scroll, hover transitions, IME preedit, etc.), request the repaint cleanly.
+        if self.paint_revision != submitted_rev {
+            ui.request_repaint();
         }
 
         response

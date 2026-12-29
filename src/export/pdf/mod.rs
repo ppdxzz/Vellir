@@ -185,13 +185,40 @@ fn load_pdf_image(
     }
     let bytes = std::fs::read(&path).ok()?;
     let format = image::guess_format(&bytes).ok()?;
-    let data = krilla::Data::from(bytes);
-    let krilla_img = match format {
-        image::ImageFormat::Png => KrillaImage::from_png(data, true).ok()?,
-        image::ImageFormat::Jpeg => KrillaImage::from_jpeg(data, true).ok()?,
-        image::ImageFormat::Gif => KrillaImage::from_gif(data, true).ok()?,
-        image::ImageFormat::WebP => KrillaImage::from_webp(data, true).ok()?,
-        _ => return None,
+
+    // Apply EXIF orientation when present (e.g. smartphone portrait JPEGs) since PDF viewers ignore EXIF tags.
+    let oriented_png = if let Ok(reader) =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), format).into_decoder()
+    {
+        use image::ImageDecoder;
+        let mut decoder = reader;
+        let orient = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        if orient != image::metadata::Orientation::NoTransforms {
+            let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+            img.apply_orientation(orient);
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+            Some(buf.into_inner())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let krilla_img = if let Some(png_bytes) = oriented_png {
+        KrillaImage::from_png(krilla::Data::from(png_bytes), true).ok()?
+    } else {
+        let data = krilla::Data::from(bytes);
+        match format {
+            image::ImageFormat::Png => KrillaImage::from_png(data, true).ok()?,
+            image::ImageFormat::Jpeg => KrillaImage::from_jpeg(data, true).ok()?,
+            image::ImageFormat::Gif => KrillaImage::from_gif(data, true).ok()?,
+            image::ImageFormat::WebP => KrillaImage::from_webp(data, true).ok()?,
+            _ => return None,
+        }
     };
     let (w, h) = krilla_img.size();
     Some(CachedPdfImage {

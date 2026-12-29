@@ -80,9 +80,10 @@ pub(crate) fn emit_pdf(
             };
             let target = match &link.target {
                 LinkDest::External(url) => {
-                    if url.starts_with("http://")
-                        || url.starts_with("https://")
-                        || url.starts_with("mailto:")
+                    let lower_prefix = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+                    if lower_prefix.starts_with("http://")
+                        || lower_prefix.starts_with("https://")
+                        || lower_prefix.starts_with("mailto:")
                     {
                         Target::Action(Action::Link(LinkAction::new(url.clone())))
                     } else {

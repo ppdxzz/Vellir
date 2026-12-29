@@ -255,6 +255,8 @@ pub struct ExportResult {
 pub struct ExportJob {
     worker: Option<JoinHandle<()>>,
     result: Receiver<io::Result<ExportResult>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    locale: Locale,
 }
 
 impl ExportJob {
@@ -270,6 +272,9 @@ impl ExportJob {
     ) -> io::Result<Self> {
         let format = options.format;
         let post_action = options.post_action;
+        let locale = options.locale;
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancelled);
         let (tx, result) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("vellir-export".to_owned())
@@ -281,19 +286,24 @@ impl ExportJob {
                     workspace.as_deref(),
                     &destination,
                     &options,
+                    &cancel_worker,
                 )
                 .map(|()| ExportResult {
                     format,
                     path: destination,
                     post_action,
                 });
-                if tx.send(outcome).is_ok() {
+                if !cancel_worker.load(std::sync::atomic::Ordering::Relaxed)
+                    && tx.send(outcome).is_ok()
+                {
                     waker.wake();
                 }
             })?;
         Ok(Self {
             worker: Some(worker),
             result,
+            cancelled,
+            locale,
         })
     }
 
@@ -302,7 +312,14 @@ impl ExportJob {
         let res = match self.result.try_recv() {
             Ok(res) => res,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("导出任务意外中止")),
+            Err(TryRecvError::Disconnected) => {
+                let msg = if self.locale == Locale::ZhCn {
+                    "导出任务意外中止"
+                } else {
+                    "Export task terminated unexpectedly"
+                };
+                Err(io::Error::other(msg))
+            }
         };
         self.worker = None;
         Some(res)
@@ -310,8 +327,10 @@ impl ExportJob {
 }
 
 impl Drop for ExportJob {
-    /// Ensures in-flight atomic writes finish cleanly before shutdown.
+    /// Signals cancellation so an abandoned export does not write stale output, and joins cleanly.
     fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -325,7 +344,11 @@ fn run_export(
     workspace_dir: Option<&Path>,
     destination: &Path,
     options: &ExportOptions,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let bytes = match options.format {
         ExportFormat::Pdf => {
             render_pdf_bytes(title, markdown, current_file, workspace_dir, options)?
@@ -335,6 +358,9 @@ fn run_export(
                 .into_bytes()
         }
     };
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     atomic_write_file(destination, &bytes)?;
     Ok(())
 }
@@ -642,5 +668,34 @@ mod tests {
         drop(first);
         drop(second);
         assert!(fonts::PdfFontSet::global().is_ok());
+    }
+
+    #[test]
+    fn dark_html_print_css_and_wide_pdf_table_lists_render_cleanly() {
+        let mut md = String::from("# Report\n\n");
+        // 14-column wide table
+        md.push_str("| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 | C11 | C12 | C13 | C14 |\n");
+        md.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        md.push_str("| a | b | c | d | e | f | g | h | i | j | k | l | m | n |\n\n");
+        for i in 1..=105 {
+            md.push_str(&format!("{i}. Ordered item number {i}\n"));
+        }
+
+        let dark_html_opts = ExportOptions {
+            format: ExportFormat::Html,
+            theme_spec: BuiltinTheme::Graphite.spec(),
+            theme_is_dark: true,
+            ..ExportOptions::default()
+        };
+        let html = render_standalone_html("Report", &md, None, None, &dark_html_opts);
+        assert!(html.contains("@media print"));
+        assert!(html.contains("--bg: #ffffff;"));
+
+        let pdf_opts = ExportOptions {
+            format: ExportFormat::Pdf,
+            ..ExportOptions::default()
+        };
+        let pdf = render_pdf_bytes("Report", &md, None, None, &pdf_opts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 }

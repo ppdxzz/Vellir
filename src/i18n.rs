@@ -7,12 +7,15 @@ pub enum Locale {
 }
 
 impl Locale {
-    /// Detects default UI locale from environment (`LANG` / `LC_ALL`), defaulting to Simplified
-    /// Chinese on Chinese macOS environments (or when unset for Chinese-first UX).
+    /// Detects default UI locale from OS preferred languages, falling back to `LC_ALL` / `LANG`.
     pub fn detect_default() -> Self {
-        #[cfg(windows)]
         if let Some(tag) = cpui::preferred_languages().first() {
-            return if tag.starts_with("zh") { Self::ZhCn } else { Self::En };
+            let lower = tag.to_ascii_lowercase();
+            return if lower.starts_with("zh") {
+                Self::ZhCn
+            } else {
+                Self::En
+            };
         }
         let env_lang = std::env::var("LC_ALL")
             .or_else(|_| std::env::var("LANG"))
@@ -22,6 +25,13 @@ impl Locale {
             Self::En
         } else {
             Self::ZhCn
+        }
+    }
+
+    pub fn to_cpui(self) -> cpui::Locale {
+        match self {
+            Self::ZhCn => cpui::Locale::zh_cn(),
+            Self::En => cpui::Locale::en(),
         }
     }
 
@@ -334,8 +344,14 @@ static ZH_CN: Strings = Strings {
     btn_create: "创建",
     btn_confirm_rename: "重命名",
     dlg_delete_title: "确认删除",
-    dlg_delete_prompt_prefix: if cfg!(target_os = "macos") { "确定要将「" } else { "确定要永久删除「" },
-    dlg_delete_prompt_suffix: if cfg!(target_os = "macos") { "」移到废纸篓吗？文件夹中的全部内容也会一并移入。" } else { "」吗？此操作无法撤销。" },
+    dlg_delete_prompt_prefix: if cfg!(any(target_os = "macos", windows)) { "确定要将「" } else { "确定要永久删除「" },
+    dlg_delete_prompt_suffix: if cfg!(target_os = "macos") {
+        "」移到废纸篓吗？文件夹中的全部内容也会一并移入。"
+    } else if cfg!(windows) {
+        "」移到回收站吗？文件夹中的全部内容也会一并移入。"
+    } else {
+        "」吗？此操作无法撤销。"
+    },
     btn_delete: "删除",
     notice_created_file: "已创建笔记",
     notice_created_folder: "已创建文件夹",
@@ -542,8 +558,14 @@ static EN: Strings = Strings {
     btn_create: "Create",
     btn_confirm_rename: "Rename",
     dlg_delete_title: "Confirm Delete",
-    dlg_delete_prompt_prefix: if cfg!(target_os = "macos") { "Move \"" } else { "Permanently delete \"" },
-    dlg_delete_prompt_suffix: if cfg!(target_os = "macos") { "\" to the Trash, including all folder contents?" } else { "\"? This action cannot be undone." },
+    dlg_delete_prompt_prefix: if cfg!(any(target_os = "macos", windows)) { "Move \"" } else { "Permanently delete \"" },
+    dlg_delete_prompt_suffix: if cfg!(target_os = "macos") {
+        "\" to the Trash, including all folder contents?"
+    } else if cfg!(windows) {
+        "\" to the Recycle Bin, including all folder contents?"
+    } else {
+        "\"? This action cannot be undone."
+    },
     btn_delete: "Delete",
     notice_created_file: "Created note",
     notice_created_folder: "Created folder",

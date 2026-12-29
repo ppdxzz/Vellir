@@ -121,6 +121,76 @@ fn main() {
 ```
 "#;
 
+const GUIDE_DOC_EN: &str = r#"---
+title: Welcome to Vellir
+author: Vellir
+tags: [rust, markdown, cpui, obsidian]
+---
+
+# Welcome to Vellir
+
+Vellir is a minimalist, local-first Markdown editor built with **pure Rust + CPUI** — zero WebView, zero Electron overhead, native CPU rendering.
+
+> [!TIP] Fast, focused, local-first
+> Choose from 4 minimalist built-in themes (including **Vue** and **Vue Dark**) or add custom `.theme` files. Click the palette icon or press `Cmd + ,` to adjust appearance, column width, line spacing, Focus mode, and Typewriter mode.
+
+## Highlights
+
+1. **Multi-Tab & Workspace Sidebar**: Open multiple notes in tabs (`Cmd+T` new, `Cmd+W` close, `Cmd+Shift+\` overview, double-click to rename), paired with a collapsible outline, file tree management, and full-vault search (`Cmd+Shift+G`).
+2. **In-Place Table Editing**: Click any cell below to edit directly with native IME support; press `Tab` / `Shift+Tab` to move between cells (pressing `Tab` in the last cell appends a row); hover the table header for alignment and row/column controls.
+3. **Obsidian-Friendly & Async HD Images**:
+   - Paste screenshots with `Cmd + V` or drag-and-drop images directly into the editor (saved to `./assets/`, Retina async decoding with 64 MB LRU cache, supporting both `![](path)` and `![[image.png|400]]`);
+   - Supports ==highlights== and [[README|wikilinks]] (`Cmd + click` to jump);
+   - Watches external disk changes automatically so you can work alongside Obsidian, Git, or AI tools.
+4. **Key Shortcuts**:
+   - `Cmd + T` / `Cmd + W`: New / close tab; `Cmd + Shift + [` / `]` cycle tabs; `Cmd + Shift + \` all tabs
+   - `Cmd + ,`: Appearance & typography settings
+   - `Cmd + F` / `Cmd + Option + F`: Find / Find & Replace; `Cmd + Shift + G`: Search workspace
+   - `Cmd + P`: Quick Open (type `#` to jump to headings in the current document)
+   - `Cmd + [` / `Cmd + ]`: Navigate back / forward
+   - `Cmd + Shift + F` / `Cmd + Shift + T`: Focus mode / Typewriter mode
+   - `Cmd + Shift + P` / `Cmd + Shift + E`: Pure-Rust PDF / standalone HTML export
+   - `Cmd + /` / `Cmd + \`: Toggle Source mode / toggle sidebar
+
+---
+
+## Offline LaTeX Math & Mermaid Diagrams
+
+Inline math renders cleanly: $E = mc^2$, $\alpha + \beta \le \pi$, $x_i \in \mathbb{R}$. Click any equation to edit its source in place.
+
+$$x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$$
+
+```mermaid
+flowchart LR
+  A[Open .md] --> B{Vellir Engine}
+  B -->|Live Preview| C(CPUI CPU Render)
+  B -->|Export| D((HTML / PDF))
+```
+
+## Table & Task List Example
+
+| Feature | Implementation | Benefit |
+| :--- | :---: | ---: |
+| Render Engine | Pure Rust + CPUI | ~5 MB binary, zero WebView |
+| Themes | 4 built-in + `.theme` | Instant switching, zero reflow |
+| Math & Diagrams | Pure Rust offline | Stacked fractions + vector Mermaid |
+
+- [x] Pure Rust + CPUI 0.4 native desktop architecture
+- [x] Multi-tab editing, collapsible outline, file tree & workspace search
+- [x] Focus mode, typewriter mode, column width, line spacing & custom themes
+- [x] YAML frontmatter tags, Callouts, LaTeX math, Mermaid & native PDF/HTML export
+
+### Code Block Example
+
+```rust
+fn main() {
+    let app = "Vellir";
+    let memory_mb = 30;
+    println!("Hello from {app} — pure Rust, ~{memory_mb}MB RAM, zero WebView!");
+}
+```
+"#;
+
 #[derive(Debug, Clone)]
 enum PendingAction {
     Quit(Vec<(u64, u64)>),
@@ -197,10 +267,19 @@ pub struct VellirApp {
 }
 
 impl VellirApp {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_config_and_path(
         config: AppConfig,
         themes: ThemeRegistry,
         initial_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_config_and_paths(config, themes, initial_path.into_iter().collect())
+    }
+
+    pub fn with_config_and_paths(
+        config: AppConfig,
+        themes: ThemeRegistry,
+        initial_paths: Vec<PathBuf>,
     ) -> Self {
         let initial_spec = themes.resolve_active(
             &config.light_theme,
@@ -258,9 +337,11 @@ impl VellirApp {
             find_origin: None,
         };
 
-        #[cfg(windows)]
-        let initial_path = initial_path.filter(|p| app.allow_local_path(p));
-        if let Some(p) = initial_path {
+        for p in initial_paths {
+            #[cfg(windows)]
+            if !app.allow_local_path(&p) {
+                continue;
+            }
             if p.is_dir() {
                 app.set_workspace_dir(p);
                 app.config.sidebar_visible = true;
@@ -400,6 +481,16 @@ impl VellirApp {
         }
     }
 
+    fn sync_cpui_themes(&self, ui: &mut Ui<'_>) {
+        let light_spec = self
+            .themes
+            .resolve_key(&self.config.light_theme, BuiltinTheme::Paper);
+        let dark_spec = self
+            .themes
+            .resolve_key(&self.config.dark_theme, BuiltinTheme::Graphite);
+        ui.set_themes(light_spec.ui, dark_spec.ui);
+    }
+
     fn sync_theme(&mut self, ui: &Ui<'_>) {
         let system_is_dark = ui.theme().is_dark();
         let next = self.themes.resolve_active(
@@ -522,10 +613,21 @@ impl VellirApp {
             self.stash_active_tab();
             self.tabs.push_active(TabSession::new_active_guide(guide_title));
         }
+        let base_guide = if self.config.locale == crate::i18n::Locale::En {
+            GUIDE_DOC_EN
+        } else {
+            GUIDE_DOC
+        };
         #[cfg(windows)]
-        let guide = GUIDE_DOC.replace("Cmd + Option + F", "Ctrl + H").replace("Cmd", "Ctrl").replace("macOS", "Windows").replace("Retina", "高分屏").replace("格式 → 快速插入", "主菜单 → 插入").replace("~5MB 单文件", "单文件");
+        let guide = base_guide
+            .replace("Cmd + Option + F", "Ctrl + H")
+            .replace("Cmd", "Ctrl")
+            .replace("macOS", "Windows")
+            .replace("Retina", if self.config.locale == crate::i18n::Locale::En { "HiDPI" } else { "高分屏" })
+            .replace("格式 → 快速插入", "主菜单 → 插入")
+            .replace("~5MB 单文件", "单文件");
         #[cfg(not(windows))]
-        self.editor.load_text(GUIDE_DOC);
+        self.editor.load_text(base_guide);
         #[cfg(windows)]
         self.editor.load_text(&guide);
         self.last_edit_version = self.editor.buffer.version();
@@ -759,9 +861,13 @@ impl VellirApp {
         if trimmed.is_empty() {
             return;
         }
-        if trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("mailto:")
+        let lower_prefix = trimmed
+            .get(..8)
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if lower_prefix.starts_with("http://")
+            || lower_prefix.starts_with("https://")
+            || lower_prefix.starts_with("mailto:")
         {
             self.open_external(Target::Url(trimmed));
             return;
@@ -1254,6 +1360,7 @@ impl VellirApp {
                         }
                     }
                     self.config.save();
+                    self.sync_cpui_themes(ui);
                     self.sync_theme(ui);
                 }
             }
@@ -1279,6 +1386,7 @@ impl VellirApp {
                     self.themes_rev = self.themes_rev.wrapping_add(1);
                 }
                 self.theme_rev = self.theme_rev.wrapping_add(1);
+                self.sync_cpui_themes(ui);
                 self.sync_theme(ui);
                 self.set_notice(
                     self.config.locale.strings().notice_themes_reloaded,
@@ -1289,6 +1397,7 @@ impl VellirApp {
             // Locale & Workspace
             Command::ToggleLocale => {
                 self.config.locale = self.config.locale.toggle();
+                ui.set_locale(self.config.locale.to_cpui());
                 self.editor.set_locale(self.config.locale);
                 let guide_title = self.config.locale.strings().guide_tab_title;
                 self.tabs.sync_guide_titles(guide_title);
@@ -1366,7 +1475,6 @@ impl VellirApp {
         if ui.input().shortcuts.is_empty() && !ui.input().back && !ui.input().forward && !(self.find.open && ui.key_pressed(Key::Escape)) {
             return;
         }
-        #[cfg(windows)]
         if !ui.input().preedit.is_empty() || any_modal_dialog_open(ui) {
             return;
         }
@@ -1803,6 +1911,8 @@ impl VellirApp {
             }
             if dropped.is_dir() {
                 out.push(Command::OpenFolder(dropped));
+            } else if self.view == AppView::Editor && is_supported_dropped_image(&dropped) {
+                self.editor.insert_dropped_image(&dropped);
             } else {
                 out.push(Command::OpenFile(dropped));
             }
@@ -2085,15 +2195,21 @@ impl App for VellirApp {
         }
 
         let mut commands = Vec::new();
-        #[cfg(target_os = "macos")]
-        self.native_menu.drain_commands(&mut commands);
         let confirming = self.open_unsaved_dialog || self.open_conflict_dialog || ui.is_dialog_open("unsaved_changes") || ui.is_dialog_open("external_conflict");
+        let modal_open = confirming || any_modal_dialog_open(ui);
+        #[cfg(target_os = "macos")]
+        {
+            if modal_open {
+                // Drain and ignore native menu shortcuts while a modal dialog is active.
+                let mut ignored = Vec::new();
+                self.native_menu.drain_commands(&mut ignored);
+            } else {
+                self.native_menu.drain_commands(&mut commands);
+            }
+        }
         if !confirming {
             self.handle_file_dialogs_and_drops(ui, &mut commands);
-            if !ui.is_dialog_open("export_dialog")
-                && !ui.is_dialog_open("export_complete")
-                && !ui.is_dialog_open("update_available")
-            {
+            if !modal_open {
                 self.collect_global_shortcuts(ui, &mut commands);
             }
         }
@@ -2333,7 +2449,7 @@ impl App for VellirApp {
                 &mut commands,
             );
 
-            show_all_tabs_dialog(ui, &mut self.all_tabs, tab_views, locale, &mut commands);
+            show_all_tabs_dialog(ui, &mut self.all_tabs, tab_views, tab_revision, locale, &mut commands);
 
             path_prompt_submit = show_path_prompt_dialog(ui, &mut self.path_prompt, locale);
             delete_confirmed = show_delete_confirm_dialog(ui, &mut self.delete_confirm, locale);
@@ -2506,8 +2622,8 @@ impl App for VellirApp {
             }
             self.record_jump(from);
         }
-        if let Some(notice) = self.editor.take_pending_notice() {
-            self.set_notice(notice, NoticeKind::Success);
+        if let Some((notice, kind)) = self.editor.take_pending_notice() {
+            self.set_notice(notice, kind);
         }
 
         // 保存与冲突确认期间固定目标文稿，避免同帧快捷键或系统菜单切走标签。
@@ -2569,6 +2685,8 @@ impl App for VellirApp {
         if self.open_unsaved_dialog
             || self.open_conflict_dialog
             || self.open_appearance_dialog
+            || self.export_dialog.trigger
+            || self.export_complete.trigger
             || self.quick_open.trigger
             || self.all_tabs.trigger
             || self.path_prompt.trigger
@@ -2699,6 +2817,17 @@ fn slugify_heading(s: &str) -> String {
         out.pop();
     }
     out
+}
+
+fn is_supported_dropped_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        })
 }
 
 #[cfg(test)]

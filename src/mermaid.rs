@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use cpui::{Color, FillRule, Font, FontSystem, Frame, Path, Rect, Stroke, Theme};
+use cpui::{Color, FillRule, Font, Frame, Path, Rect, Stroke, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowDir {
@@ -253,27 +253,42 @@ fn parse_sequence(lines: &[&str]) -> MermaidDiagram {
     }
 }
 
-/// Computes the logical height needed to display `source` cleanly within `content_w`.
-pub fn measure_mermaid_height(fonts: &FontSystem, source: &str, content_w: f32) -> f32 {
+/// Pre-parsed Mermaid diagram + precomputed flowchart layers cached at layout time
+/// so `paint()` performs zero parsing or O(V*E) graph relaxation per frame.
+#[derive(Debug, Clone)]
+pub struct PreparedMermaid {
+    pub diagram: MermaidDiagram,
+    flow_layers: Vec<usize>,
+}
+
+pub fn prepare_mermaid(source: &str) -> PreparedMermaid {
     let diagram = parse_mermaid(source);
-    match diagram {
-        MermaidDiagram::Flowchart { dir, nodes, edges } => {
+    let flow_layers = match &diagram {
+        MermaidDiagram::Flowchart { nodes, edges, .. } => compute_flow_layers(nodes.len(), edges),
+        _ => Vec::new(),
+    };
+    PreparedMermaid {
+        diagram,
+        flow_layers,
+    }
+}
+
+/// Computes the logical height needed to display a pre-parsed Mermaid diagram.
+pub fn measure_prepared_mermaid_height(prepared: &PreparedMermaid) -> f32 {
+    match &prepared.diagram {
+        MermaidDiagram::Flowchart { dir, nodes, .. } => {
             if nodes.is_empty() {
                 return 64.0;
             }
-            let layers = compute_flow_layers(nodes.len(), &edges);
-            let max_layer = layers.iter().copied().max().unwrap_or(0) + 1;
+            let max_layer = prepared.flow_layers.iter().copied().max().unwrap_or(0) + 1;
             let mut per_layer = vec![0usize; max_layer];
-            for &l in &layers {
+            for &l in &prepared.flow_layers {
                 per_layer[l] += 1;
             }
             let max_in_layer = per_layer.into_iter().max().unwrap_or(1);
             match dir {
                 FlowDir::TopDown => (max_layer as f32 * 76.0 + 36.0).clamp(110.0, 520.0),
-                FlowDir::LeftRight => {
-                    let _ = (fonts, content_w);
-                    (max_in_layer as f32 * 64.0 + 48.0).clamp(120.0, 420.0)
-                }
+                FlowDir::LeftRight => (max_in_layer as f32 * 64.0 + 48.0).clamp(120.0, 420.0),
             }
         }
         MermaidDiagram::Sequence {
@@ -289,18 +304,23 @@ pub fn measure_mermaid_height(fonts: &FontSystem, source: &str, content_w: f32) 
     }
 }
 
-/// Draws a parsed Mermaid diagram directly onto `cpui::Frame`.
-pub fn paint_mermaid(frame: &mut Frame<'_>, rect: Rect, clip: Rect, source: &str, theme: Theme) {
-    let diagram = parse_mermaid(source);
-    match diagram {
+/// Draws a pre-parsed Mermaid diagram directly onto `cpui::Frame` without re-parsing.
+pub fn paint_prepared_mermaid(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    clip: Rect,
+    prepared: &PreparedMermaid,
+    theme: Theme,
+) {
+    match &prepared.diagram {
         MermaidDiagram::Flowchart { dir, nodes, edges } => {
-            paint_flowchart(frame, rect, clip, dir, &nodes, &edges, theme);
+            paint_flowchart(frame, rect, clip, *dir, nodes, edges, &prepared.flow_layers, theme);
         }
         MermaidDiagram::Sequence {
             participants,
             messages,
         } => {
-            paint_sequence(frame, rect, clip, &participants, &messages, theme);
+            paint_sequence(frame, rect, clip, participants, messages, theme);
         }
         MermaidDiagram::Unsupported(header) => {
             let font = Font::ui(12.5);
@@ -345,6 +365,7 @@ fn paint_flowchart(
     dir: FlowDir,
     nodes: &[FlowNode],
     edges: &[FlowEdge],
+    layers: &[usize],
     theme: Theme,
 ) {
     if nodes.is_empty() {
@@ -352,7 +373,6 @@ fn paint_flowchart(
     }
     let font = Font::ui(12.5);
     let m = frame.metrics(font);
-    let layers = compute_flow_layers(nodes.len(), edges);
     let num_layers = layers.iter().copied().max().unwrap_or(0) + 1;
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); num_layers];
     for (idx, &l) in layers.iter().enumerate() {

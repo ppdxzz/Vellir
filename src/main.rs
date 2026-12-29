@@ -28,11 +28,11 @@ use crate::config::AppConfig;
 use crate::theme::{BuiltinTheme, ThemeRegistry};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let initial_path = std::env::args_os()
+    let initial_paths: Vec<std::path::PathBuf> = std::env::args_os()
         .skip(1)
-        .find(|arg| !arg.to_string_lossy().starts_with("-psn_"))
+        .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"))
         .map(std::path::absolute)
-        .transpose()?;
+        .collect::<Result<_, _>>()?;
 
     let config = AppConfig::load();
     let mut themes = ThemeRegistry::new();
@@ -48,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .min_size(680, 460)
         .centered()
         .integrated_title_bar(cfg!(target_os = "macos"))
+        .locale(config.locale.to_cpui())
         .appearance(config.appearance.to_cpui())
         .themes(light_spec.ui, dark_spec.ui);
 
@@ -56,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     cpui::run(
         options,
-        VellirApp::with_config_and_path(config, themes, initial_path),
+        VellirApp::with_config_and_paths(config, themes, initial_paths),
     )?;
     Ok(())
 }

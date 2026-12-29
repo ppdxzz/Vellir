@@ -776,65 +776,82 @@ fn show_search_panel(
     let results = &state.search_results;
     let mut toggle_file: Option<PathBuf> = None;
 
-    ui.with_theme(compact, |ui| {
-        ui.scroll().fill().px(8).py(2).gap(4).children(|ui| {
-            for file in &results.files {
-                let collapsed = state.collapsed_search_files.contains(&file.path);
-                ui.key(&file.path, |ui| {
-                    ui.column().w_fill().gap(1).children(|ui| {
-                        let icon = if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        };
-                        let mut dummy = false;
-                        let hdr = ui
-                            .sidebar_item(&mut dummy, true, &file.rel_path)
-                            .icon(icon)
-                            .badge(file.matches.len())
-                            .response();
-                        if hdr.clicked() || hdr.changed() {
-                            toggle_file = Some(file.path.clone());
-                        }
-
-                        if !collapsed {
-                            for (mi, m) in file.matches.iter().enumerate() {
-                                ui.key(mi, |ui| {
-                                    let (_, resp) = ui
-                                        .row()
-                                        .w_fill()
-                                        .pl(18)
-                                        .pr(6)
-                                        .py(4)
-                                        .gap(6)
-                                        .items_center()
-                                        .rounded(5)
-                                        .hover(|st| st.bg(theme.muted.alpha(0.65)))
-                                        .children_with_response(|ui| {
-                                            ui.text(format_args!("{}", m.line_idx + 1))
-                                                .text_sm()
-                                                .mono()
-                                                .muted();
-                                            ui.text(&m.preview).text_sm().truncate();
-                                        });
-                                    if resp.hovered() {
-                                        ui.set_cursor(CursorIcon::Pointer);
-                                    }
-                                    if resp.clicked() {
-                                        out_commands.push(Command::OpenFileAtLine {
-                                            path: file.path.clone(),
-                                            line_idx: m.line_idx,
-                                            byte_start: m.byte_start,
-                                            byte_len: m.byte_len,
-                                        });
-                                    }
-                                });
-                            }
-                        }
-                    });
-                });
+    // Flatten visible search headers + expanded matches into a lightweight index list
+    // so `ui.list()` virtualizes rendering instead of laying out up to 300 rows every frame.
+    enum SearchRow {
+        FileHeader(usize),
+        Match(usize, usize),
+    }
+    let mut rows = Vec::with_capacity(results.files.len() + results.total_matches);
+    for (fi, file) in results.files.iter().enumerate() {
+        rows.push(SearchRow::FileHeader(fi));
+        if !state.collapsed_search_files.contains(&file.path) {
+            for mi in 0..file.matches.len() {
+                rows.push(SearchRow::Match(fi, mi));
             }
-        });
+        }
+    }
+
+    ui.with_theme(compact, |ui| {
+        ui.list(rows.len())
+            .row_height(25)
+            .style(Style::column().fill().px(8).py(2))
+            .row_key(|idx| match rows[idx] {
+                SearchRow::FileHeader(fi) => (0u8, fi, 0usize),
+                SearchRow::Match(fi, mi) => (1u8, fi, mi),
+            })
+            .show(|ui, idx| match rows[idx] {
+                SearchRow::FileHeader(fi) => {
+                    let file = &results.files[fi];
+                    let collapsed = state.collapsed_search_files.contains(&file.path);
+                    let icon = if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    let mut dummy = false;
+                    let hdr = ui
+                        .sidebar_item(&mut dummy, true, &file.rel_path)
+                        .icon(icon)
+                        .badge(file.matches.len())
+                        .response();
+                    if hdr.clicked() || hdr.changed() {
+                        toggle_file = Some(file.path.clone());
+                    }
+                }
+                SearchRow::Match(fi, mi) => {
+                    let file = &results.files[fi];
+                    let m = &file.matches[mi];
+                    let (_, resp) = ui
+                        .row()
+                        .w_fill()
+                        .pl(18)
+                        .pr(6)
+                        .py(3)
+                        .gap(6)
+                        .items_center()
+                        .rounded(5)
+                        .hover(|st| st.bg(theme.muted.alpha(0.65)))
+                        .children_with_response(|ui| {
+                            ui.text(format_args!("{}", m.line_idx + 1))
+                                .text_sm()
+                                .mono()
+                                .muted();
+                            ui.text(&m.preview).text_sm().truncate();
+                        });
+                    if resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if resp.clicked() {
+                        out_commands.push(Command::OpenFileAtLine {
+                            path: file.path.clone(),
+                            line_idx: m.line_idx,
+                            byte_start: m.byte_start,
+                            byte_len: m.byte_len,
+                        });
+                    }
+                }
+            });
     });
 
     if let Some(path) = toggle_file

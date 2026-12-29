@@ -1,12 +1,21 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use ropey::Rope;
+use ropey::{Rope, RopeBuilder};
 
 use crate::markdown::{TableAlign, split_table_cells_with_ranges};
 
-const MAX_UNDO_HISTORY: usize = 200;
+const MAX_UNDO_HISTORY: usize = 1000;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoMerge {
+    Typing { expected_caret: usize, at: Instant },
+    Backspace { expected_caret: usize, at: Instant },
+}
 
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -32,8 +41,9 @@ pub struct DocumentBuffer {
     use_crlf: bool,
     caret: usize,
     anchor: usize,
-    undo_stack: Vec<Snapshot>,
+    undo_stack: VecDeque<Snapshot>,
     redo_stack: Vec<Snapshot>,
+    last_undo_merge: Option<UndoMerge>,
     content_id: u64,
     saved_content_id: u64,
     version: u64,
@@ -56,8 +66,9 @@ impl DocumentBuffer {
             use_crlf,
             caret: 0,
             anchor: 0,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            last_undo_merge: None,
             content_id,
             saved_content_id: content_id,
             version: 1,
@@ -92,6 +103,7 @@ impl DocumentBuffer {
 
     pub fn mark_saved(&mut self) {
         self.saved_content_id = self.content_id;
+        self.last_undo_merge = None;
     }
 
     /// Returns document text preserving original CRLF line endings if the file used CRLF.
@@ -198,11 +210,13 @@ impl DocumentBuffer {
         if !extend {
             self.anchor = pos;
         }
+        self.last_undo_merge = None;
     }
 
     pub fn set_selection(&mut self, anchor: usize, caret: usize) {
         self.anchor = self.clamp_to_char_boundary(anchor);
         self.caret = self.clamp_to_char_boundary(caret);
+        self.last_undo_merge = None;
     }
 
     pub fn select_all(&mut self) {
@@ -260,7 +274,28 @@ impl DocumentBuffer {
             return;
         }
         let text = normalize_newlines(raw);
-        self.push_undo();
+        let single_printable = {
+            let mut chars = text.chars();
+            matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_whitespace())
+        };
+        let now = Instant::now();
+        let can_coalesce = single_printable
+            && !self.has_selection()
+            && self.is_dirty()
+            && matches!(
+                self.last_undo_merge,
+                Some(UndoMerge::Typing { expected_caret, at })
+                    if expected_caret == self.caret && now.saturating_duration_since(at) <= UNDO_COALESCE_WINDOW
+            );
+        let prev_rope = if can_coalesce {
+            Some((self.rope.clone(), self.cached_word_count.get()))
+        } else {
+            self.push_undo();
+            None
+        };
+        if can_coalesce {
+            self.redo_stack.clear();
+        }
         let range = self.selection_range();
         let start_char = self.rope.byte_to_char(range.start);
         let end_char = self.rope.byte_to_char(range.end);
@@ -271,7 +306,19 @@ impl DocumentBuffer {
         let new_caret = range.start + text.len();
         self.caret = new_caret;
         self.anchor = new_caret;
-        self.mark_edited_range(start_char..end_char, true);
+        self.last_undo_merge = if single_printable {
+            Some(UndoMerge::Typing {
+                expected_caret: new_caret,
+                at: now,
+            })
+        } else {
+            None
+        };
+        if let Some((old_rope, old_wc)) = prev_rope {
+            self.mark_edited_range_from(&old_rope, old_wc, start_char..end_char, true);
+        } else {
+            self.mark_edited_range(start_char..end_char, true);
+        }
     }
 
     /// Inserts a newline with light Markdown list continuation (`- `, `* `, `- [ ] `, `1. `, `> `).
@@ -314,14 +361,43 @@ impl DocumentBuffer {
         if self.caret == 0 {
             return;
         }
-        self.push_undo();
         let end_char = self.rope.byte_to_char(self.caret);
         let start_char = end_char - 1;
+        let deleted_ch = self.rope.char(start_char);
+        let now = Instant::now();
+        let can_coalesce = deleted_ch != '\n'
+            && self.is_dirty()
+            && matches!(
+                self.last_undo_merge,
+                Some(UndoMerge::Backspace { expected_caret, at })
+                    if expected_caret == self.caret && now.saturating_duration_since(at) <= UNDO_COALESCE_WINDOW
+            );
+        let prev_rope = if can_coalesce {
+            Some((self.rope.clone(), self.cached_word_count.get()))
+        } else {
+            self.push_undo();
+            None
+        };
+        if can_coalesce {
+            self.redo_stack.clear();
+        }
         let new_caret = self.rope.char_to_byte(start_char);
         self.rope.remove(start_char..end_char);
         self.caret = new_caret;
         self.anchor = new_caret;
-        self.mark_edited_range(start_char..end_char, true);
+        self.last_undo_merge = if deleted_ch != '\n' {
+            Some(UndoMerge::Backspace {
+                expected_caret: new_caret,
+                at: now,
+            })
+        } else {
+            None
+        };
+        if let Some((old_rope, old_wc)) = prev_rope {
+            self.mark_edited_range_from(&old_rope, old_wc, start_char..end_char, true);
+        } else {
+            self.mark_edited_range(start_char..end_char, true);
+        }
     }
 
     pub fn delete_forward(&mut self) {
@@ -468,7 +544,7 @@ impl DocumentBuffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         self.redo_stack.push(self.snapshot());
@@ -480,8 +556,154 @@ impl DocumentBuffer {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push_back(self.snapshot());
         self.apply_snapshot(next);
+        true
+    }
+
+    /// Replaces the entire buffer contents from disk while preserving undo history and clamping caret.
+    pub fn reload_from_disk(&mut self, raw: &str) {
+        let use_crlf = raw.contains("\r\n");
+        let normalized = normalize_newlines(raw);
+        let prev_caret = self.caret;
+        self.push_undo();
+        self.rope = Rope::from_str(&normalized);
+        self.use_crlf = use_crlf;
+        let clamped = self.clamp_to_char_boundary(prev_caret.min(self.rope.len_bytes()));
+        self.caret = clamped;
+        self.anchor = clamped;
+        self.mark_edited();
+        self.mark_saved();
+    }
+
+    /// Replaces `range` with `replacement` while keeping the user's current caret/selection intact
+    /// (adjusted cleanly for byte-length delta). Ideal for toggling task checkboxes without moving focus.
+    pub fn replace_range_preserving_caret(&mut self, range: Range<usize>, replacement: &str) {
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end);
+        if start > end {
+            return;
+        }
+        let norm = normalize_newlines(replacement);
+        let old_len = end - start;
+        let new_len = norm.len();
+        let adjust = |pos: usize| -> usize {
+            if pos <= start {
+                pos
+            } else if pos >= end {
+                pos - old_len + new_len
+            } else {
+                start + new_len
+            }
+        };
+        let next_caret = adjust(self.caret);
+        let next_anchor = adjust(self.anchor);
+
+        self.push_undo();
+        let s_char = self.rope.byte_to_char(start);
+        let e_char = self.rope.byte_to_char(end);
+        if s_char != e_char {
+            self.rope.remove(s_char..e_char);
+        }
+        self.rope.insert(s_char, &norm);
+        self.caret = self.clamp_to_char_boundary(next_caret);
+        self.anchor = self.clamp_to_char_boundary(next_anchor);
+        self.mark_edited_range(s_char..e_char, false);
+    }
+
+    /// Indents (`outdent = false`) or outdents (`outdent = true`) all lines intersecting the current
+    /// selection (or the caret line) by 2 spaces in one atomic undo step.
+    pub fn indent_lines(&mut self, outdent: bool) -> bool {
+        let sel = self.selection_range();
+        let (first_line, _) = self.byte_to_line_col(sel.start);
+        let (mut last_line, last_col) = self.byte_to_line_col(sel.end);
+        if sel.end > sel.start && last_col == 0 && last_line > first_line {
+            last_line -= 1;
+        }
+
+        let block_start = self.line_content_byte_range(first_line).start;
+        let block_end = self.line_content_byte_range(last_line).end;
+        let mut rebuilt = String::with_capacity(block_end - block_start + (last_line - first_line + 1) * 2);
+        let mut changed = false;
+        let mut first_delta: isize = 0;
+        let mut total_delta: isize = 0;
+
+        for line_idx in first_line..=last_line {
+            if line_idx > first_line {
+                rebuilt.push('\n');
+            }
+            let line = self.line_text(line_idx);
+            let delta: isize = if outdent {
+                if let Some(stripped) = line.strip_prefix("  ") {
+                    rebuilt.push_str(stripped);
+                    changed = true;
+                    -2
+                } else if let Some(stripped) = line.strip_prefix('\t') {
+                    rebuilt.push_str(stripped);
+                    changed = true;
+                    -1
+                } else if let Some(stripped) = line.strip_prefix(' ') {
+                    rebuilt.push_str(stripped);
+                    changed = true;
+                    -1
+                } else {
+                    rebuilt.push_str(&line);
+                    0
+                }
+            } else {
+                rebuilt.push_str("  ");
+                rebuilt.push_str(&line);
+                changed = true;
+                2
+            };
+            if line_idx == first_line {
+                first_delta = delta;
+            }
+            total_delta += delta;
+        }
+
+        if !changed {
+            return false;
+        }
+
+        let had_selection = self.has_selection();
+        let caret_at_end = self.caret >= self.anchor;
+        let old_start = sel.start;
+        let old_end = sel.end;
+
+        self.push_undo();
+        let s_char = self.rope.byte_to_char(block_start);
+        let e_char = self.rope.byte_to_char(block_end);
+        if s_char != e_char {
+            self.rope.remove(s_char..e_char);
+        }
+        self.rope.insert(s_char, &rebuilt);
+
+        let shift_pos = |pos: usize, delta: isize, min_pos: usize| -> usize {
+            if delta >= 0 {
+                pos.saturating_add(delta as usize)
+            } else {
+                pos.saturating_sub(delta.unsigned_abs()).max(min_pos)
+            }
+        };
+
+        if had_selection {
+            let new_start = self.clamp_to_char_boundary(shift_pos(old_start, first_delta, block_start));
+            let new_end = self.clamp_to_char_boundary(shift_pos(old_end, total_delta, new_start));
+            if caret_at_end {
+                self.anchor = new_start;
+                self.caret = new_end;
+            } else {
+                self.caret = new_start;
+                self.anchor = new_end;
+            }
+        } else {
+            let next = self.clamp_to_char_boundary(shift_pos(old_start, first_delta, block_start));
+            self.caret = next;
+            self.anchor = next;
+        }
+
+        self.mark_edited_range(s_char..e_char, true);
         true
     }
 
@@ -492,13 +714,53 @@ impl DocumentBuffer {
         }
         let mut matches = Vec::new();
         if case_sensitive {
-            let text = self.rope.to_string();
-            let mut offset = 0usize;
-            while let Some(pos) = text[offset..].find(query) {
-                let start = offset + pos;
-                let end = start + query.len();
-                matches.push(start..end);
-                offset = end;
+            let needle = query.as_bytes();
+            let finder = memchr::memmem::Finder::new(needle);
+            let overlap_max = needle.len().saturating_sub(1);
+            let mut carry: Vec<u8> = Vec::with_capacity(overlap_max * 2);
+            let mut doc_offset = 0usize;
+            let mut next_allowed = 0usize;
+
+            for chunk in self.rope.chunks() {
+                let bytes = chunk.as_bytes();
+                let chunk_start = doc_offset;
+                if !carry.is_empty() {
+                    let carry_len = carry.len();
+                    let carry_start = chunk_start - carry_len;
+                    let take = overlap_max.min(bytes.len());
+                    carry.extend_from_slice(&bytes[..take]);
+                    let mut pos = 0usize;
+                    while let Some(rel) = finder.find(&carry[pos..]) {
+                        let abs_start = carry_start + pos + rel;
+                        let abs_end = abs_start + needle.len();
+                        if abs_start >= next_allowed && abs_end > chunk_start {
+                            matches.push(abs_start..abs_end);
+                            next_allowed = abs_end;
+                            pos += rel + needle.len();
+                        } else {
+                            pos += rel + 1;
+                        }
+                    }
+                }
+
+                let mut pos = next_allowed.saturating_sub(chunk_start);
+                while pos < bytes.len() {
+                    let Some(rel) = finder.find(&bytes[pos..]) else {
+                        break;
+                    };
+                    let abs_start = chunk_start + pos + rel;
+                    let abs_end = abs_start + needle.len();
+                    matches.push(abs_start..abs_end);
+                    next_allowed = abs_end;
+                    pos += rel + needle.len();
+                }
+
+                carry.clear();
+                if overlap_max > 0 {
+                    let keep = overlap_max.min(bytes.len());
+                    carry.extend_from_slice(&bytes[bytes.len() - keep..]);
+                }
+                doc_offset += bytes.len();
             }
             return matches;
         }
@@ -538,19 +800,29 @@ impl DocumentBuffer {
             return 0;
         }
         let norm = normalize_newlines(replacement);
-        let old = self.rope.to_string();
-        let mut rebuilt = String::with_capacity(old.len());
+        let mut builder = RopeBuilder::new();
         let mut last = 0usize;
         for m in &matches {
-            rebuilt.push_str(&old[last..m.start]);
-            rebuilt.push_str(&norm);
+            if m.start > last {
+                for chunk in self.rope.byte_slice(last..m.start).chunks() {
+                    builder.append(chunk);
+                }
+            }
+            if !norm.is_empty() {
+                builder.append(&norm);
+            }
             last = m.end;
         }
-        rebuilt.push_str(&old[last..]);
+        if last < self.rope.len_bytes() {
+            for chunk in self.rope.byte_slice(last..).chunks() {
+                builder.append(chunk);
+            }
+        }
+        let rebuilt = builder.finish();
 
         self.push_undo();
-        self.rope = Rope::from_str(&rebuilt);
-        let clamped = self.clamp_to_char_boundary(self.caret.min(rebuilt.len()));
+        self.rope = rebuilt;
+        let clamped = self.clamp_to_char_boundary(self.caret.min(self.rope.len_bytes()));
         self.caret = clamped;
         self.anchor = clamped;
         self.mark_edited();
@@ -1031,10 +1303,11 @@ impl DocumentBuffer {
 
     fn push_undo(&mut self) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push_back(self.snapshot());
         self.redo_stack.clear();
+        self.last_undo_merge = None;
     }
 
     fn apply_snapshot(&mut self, snap: Snapshot) {
@@ -1044,6 +1317,7 @@ impl DocumentBuffer {
         self.content_id = snap.content_id;
         self.cached_word_count.set(snap.word_count);
         self.single_line_streak = None;
+        self.last_undo_merge = None;
         self.bump_version();
     }
 
@@ -1107,12 +1381,23 @@ impl DocumentBuffer {
 
     /// 用撤销快照中的旧字符区间计算字数差和行范围，结构化命令不触发跨行增量排版。
     fn mark_edited_range(&mut self, old_range: Range<usize>, allow_multiline: bool) {
-        let previous = self.undo_stack.last().expect("编辑前已保存撤销快照");
-        let old = &previous.rope;
+        let previous = self.undo_stack.back().expect("编辑前已保存撤销快照");
+        let old = previous.rope.clone();
+        let old_wc = previous.word_count;
+        self.mark_edited_range_from(&old, old_wc, old_range, allow_multiline);
+    }
+
+    fn mark_edited_range_from(
+        &mut self,
+        old: &Rope,
+        old_word_count: Option<usize>,
+        old_range: Range<usize>,
+        allow_multiline: bool,
+    ) {
         let first = old.char_to_line(old_range.start);
         let old_lines = old.char_to_line(old_range.end) - first + 1;
         let new_lines = self.rope.len_lines() - (old.len_lines() - old_lines);
-        let word_count = previous.word_count.map(|total| {
+        let word_count = old_word_count.map(|total| {
             let end = self.rope.len_chars() - (old.len_chars() - old_range.end);
             let added = Self::count_word_starts(&self.rope, old_range.start..end);
             total - Self::count_word_starts(old, old_range) + added
@@ -1729,5 +2014,66 @@ mod tests {
             buf.insert_text("c");
             assert_eq!(buf.single_line_edit_since(merged), Some(1));
         }
+    }
+
+    #[test]
+    fn undo_coalescing_groups_typing_and_preserves_word_count_and_clean_save() {
+        let mut buf = DocumentBuffer::new("");
+        assert!(!buf.is_dirty());
+        for ch in ["h", "e", "l", "l", "o"] {
+            buf.insert_text(ch);
+        }
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.word_count(), 1);
+        // Single undo reverts the coalesced typing burst back to the clean saved state.
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        assert!(!buf.is_dirty());
+        assert_eq!(buf.word_count(), 0);
+
+        // Space breaks the coalescing group into separate words.
+        for ch in ["a", "b", " ", "c", "d"] {
+            buf.insert_text(ch);
+        }
+        assert_eq!(buf.text(), "ab cd");
+        assert_eq!(buf.word_count(), 2);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "ab ");
+        assert_eq!(buf.word_count(), 1);
+    }
+
+    #[test]
+    fn streaming_case_sensitive_find_handles_multi_chunk_boundaries() {
+        let filler = "x".repeat(1500);
+        let text = format!("{filler}Needle{filler}Needle");
+        let buf = DocumentBuffer::new(&text);
+        let hits = buf.find_matches("Needle", true);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(&text[hits[0].clone()], "Needle");
+        assert_eq!(&text[hits[1].clone()], "Needle");
+        assert_eq!(hits[0].start, 1500);
+        assert_eq!(hits[1].start, 1500 + 6 + 1500);
+    }
+
+    #[test]
+    fn reload_preserves_undo_checkbox_preserves_caret_and_indent_lines_works() {
+        let mut buf = DocumentBuffer::new("- [ ] Task\nSecond line");
+        let end = buf.len_bytes();
+        buf.set_caret(end, false);
+        buf.replace_range_preserving_caret(2..5, "[x]");
+        assert_eq!(buf.text(), "- [x] Task\nSecond line");
+        assert_eq!(buf.caret(), end);
+
+        buf.select_all();
+        assert!(buf.indent_lines(false));
+        assert_eq!(buf.text(), "  - [x] Task\n  Second line");
+        assert!(buf.indent_lines(true));
+        assert_eq!(buf.text(), "- [x] Task\nSecond line");
+
+        buf.reload_from_disk("External update");
+        assert_eq!(buf.text(), "External update");
+        assert!(!buf.is_dirty());
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "- [x] Task\nSecond line");
     }
 }
