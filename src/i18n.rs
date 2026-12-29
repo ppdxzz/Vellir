@@ -197,6 +197,7 @@ pub struct Strings {
 
     // Editor inline UI
     pub copy_btn: &'static str,
+    pub copied_btn: &'static str,
     pub properties_header: &'static str,
     pub mermaid_edit_hint: &'static str,
     pub mermaid_editing_hint: &'static str,
@@ -453,6 +454,7 @@ static ZH_CN: Strings = Strings {
     notice_pasted_image: "已粘贴图片：",
 
     copy_btn: "复制",
+    copied_btn: "已复制",
     properties_header: "文档属性",
     mermaid_edit_hint: "点击图表编辑源码",
     mermaid_editing_hint: "下方正在编辑源码",
@@ -696,6 +698,7 @@ static EN: Strings = Strings {
     notice_pasted_image: "Pasted image: ",
 
     copy_btn: "Copy",
+    copied_btn: "Copied",
     properties_header: "PROPERTIES",
     mermaid_edit_hint: "Click diagram to edit",
     mermaid_editing_hint: "Editing source below",

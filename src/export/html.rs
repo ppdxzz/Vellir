@@ -117,9 +117,9 @@ fn build_theme_css(opts: &ExportOptions) -> String {
         HeadingStyle::Clean => "font-size: 1.48em;",
     };
     let quote_bg_css = if spec.quote_style == QuoteStyle::Tinted {
-        format!("background: {}; border-radius: 0 6px 6px 0; padding: 8px 16px;", color_hex(spec.quote_bg))
+        "background: var(--quote-bg); border-radius: 0 6px 6px 0; padding: 8px 16px;"
     } else {
-        "padding: 4px 16px;".to_owned()
+        "padding: 4px 16px;"
     };
     let code_shadow_css = if opts.code_block_style == CodeBlockStyle::MacWindow && !opts.theme_is_dark {
         if spec.code.is_dark {
@@ -143,6 +143,7 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     --accent: {accent};
     --link: {link};
     --quote-bar: {quote_bar};
+    --quote-bg: {quote_bg};
     --inline-code-fg: {ic_fg};
     --inline-code-bg: {ic_bg};
     --mark: {mark};
@@ -231,16 +232,27 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     color: var(--code-hdr-fg);
   }}
   .vellir-code pre {{ margin: 0; padding: 14px 16px; overflow-x: auto; background: transparent; border: none; }}
-  .vellir-code pre code {{ background: none; color: var(--code-fg); padding: 0; font-size: 13px; line-height: 1.6; display: block; }}
-  .vellir-code-line {{ display: flex; min-height: 1.6em; }}
+  .vellir-code pre code {{
+    background: none;
+    color: var(--code-fg);
+    padding: 0;
+    font-size: 13px;
+    line-height: 1.6;
+    display: block;
+    counter-reset: code-line;
+    margin-left: var(--ln-gutter, 0px);
+  }}
   .vellir-code-ln {{
+    counter-increment: code-line;
     user-select: none;
-    flex-shrink: 0;
+    display: inline-block;
     text-align: right;
-    min-width: 2.2em;
+    width: var(--ln-gutter);
+    margin-left: calc(-1 * var(--ln-gutter));
     padding-right: 14px;
     color: var(--code-ln);
   }}
+  .vellir-code-ln::before {{ content: counter(code-line); }}
   .tok-kw {{ color: var(--tok-kw); }}
   .tok-ty {{ color: var(--tok-ty); }}
   .tok-str {{ color: var(--tok-str); }}
@@ -352,6 +364,7 @@ fn build_theme_css(opts: &ExportOptions) -> String {
       --muted: #59636e;
       --surface: #f6f8fa;
       --border: #d0d7de;
+      --quote-bg: #f6f8fa;
       --code-bg: #f6f8fa;
       --code-fg: #24292f;
       --code-header: #eef1f4;
@@ -393,6 +406,7 @@ fn build_theme_css(opts: &ExportOptions) -> String {
         accent = color_hex(spec.ui.accent),
         link = color_hex(spec.link),
         quote_bar = color_hex(spec.quote_bar),
+        quote_bg = color_hex(spec.quote_bg),
         ic_fg = color_hex(spec.inline_code_fg),
         ic_bg = color_hex(spec.inline_code_bg),
         mark = color_hex(spec.highlight_bg),
@@ -761,25 +775,28 @@ fn render_code_block_html(lang: &str, code: &str, opts: &ExportOptions, out: &mu
         }
         out.push_str("</div>");
     }
-    if lang.is_empty() {
-        out.push_str("<pre><code>");
+    if opts.code_line_numbers {
+        let digits = code.lines().count().to_string().len().max(2);
+        out.push_str(&format!("<pre style=\"--ln-gutter: calc({digits}ch + 14px)\">"));
     } else {
-        out.push_str("<pre><code class=\"language-");
+        out.push_str("<pre>");
+    }
+    if lang.is_empty() {
+        out.push_str("<code>");
+    } else {
+        out.push_str("<code class=\"language-");
         out.push_str(&escape_html(lang));
         out.push_str("\">");
     }
     let mut state = HighlightState::default();
-    let show_ln = opts.code_line_numbers;
-    for (idx, line) in code.split_inclusive('\n').enumerate() {
+    for line in code.split_inclusive('\n') {
         let (body, nl) = match line.strip_suffix('\n') {
             Some(b) => (b, "\n"),
             None => (line, ""),
         };
-        if show_ln {
-            out.push_str(&format!(
-                "<span class=\"vellir-code-line\"><span class=\"vellir-code-ln\">{}</span><span>",
-                idx + 1
-            ));
+        if opts.code_line_numbers {
+            // 用 CSS 生成行号，复制代码时保留原始空行、缩进和换行。
+            out.push_str("<span class=\"vellir-code-ln\" aria-hidden=\"true\"></span>");
         }
         if lang.is_empty() || body.is_empty() {
             out.push_str(&escape_html(body));
@@ -797,11 +814,7 @@ fn render_code_block_html(lang: &str, code: &str, opts: &ExportOptions, out: &mu
                 }
             }
         }
-        if show_ln {
-            out.push_str("</span></span>");
-        } else {
-            out.push_str(nl);
-        }
+        out.push_str(nl);
     }
     out.push_str("</code></pre></div>\n");
 }

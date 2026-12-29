@@ -697,6 +697,8 @@ mod tests {
         let (screen, print) = html.split_once("@media print").unwrap();
         assert!(print.contains("--bg: #ffffff;"));
         assert!(print.contains("--tbl-stripe: #fafbfc;"));
+        assert!(screen.contains("background: var(--quote-bg);"));
+        assert!(print.contains("--quote-bg: #f6f8fa;"));
         // 打印用白底时，所有代码文字和表格背景必须覆盖屏幕上的深色主题变量。
         for line in screen.lines().map(str::trim) {
             if line.starts_with("--tok-") || line.starts_with("--tbl-") || line.starts_with("--inline-code-") {
@@ -771,5 +773,23 @@ mod tests {
         )
         .unwrap();
         assert!(styled_pdf.starts_with(b"%PDF-"));
+    }
+
+    /// 验证三位数行号不会混入代码正文，也不会改变空行和缩进。
+    #[test]
+    fn html_line_numbers_preserve_code_text() {
+        let code = "    示例\n\n".repeat(50);
+        let md = format!("```\n{code}```\n");
+        let opts = ExportOptions {
+            format: ExportFormat::Html,
+            code_line_numbers: true,
+            ..ExportOptions::default()
+        };
+        let html = render_standalone_html("Code", &md, None, None, &opts);
+        assert!(html.contains("--ln-gutter: calc(3ch + 14px)"));
+        let content = html.split_once("<code>").unwrap().1.split_once("</code>").unwrap().0;
+        let marker = "<span class=\"vellir-code-ln\" aria-hidden=\"true\"></span>";
+        assert_eq!(content.matches(marker).count(), 100);
+        assert_eq!(content.replace(marker, ""), code);
     }
 }

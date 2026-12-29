@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ops::Range;
 
 use cpui::{Font, FontSystem, Rect, TextDirection};
@@ -6,7 +5,7 @@ use cpui::{Font, FontSystem, Rect, TextDirection};
 use crate::markdown::{
     LineKind, TableRowKind, classify_lines, classify_non_code_line, line_prefix_bytes,
 };
-use crate::syntax::{HighlightState, highlight_line_stateful};
+use crate::syntax::{HighlightState, advance_highlight_state};
 
 use super::inline::{build_row_runs, collect_special_blocks, prepare_multiline_math, wrap_line};
 use super::table::{
@@ -159,8 +158,8 @@ impl EditorView {
             content_w,
             self.font_scale,
             self.mode == EditorMode::LivePreview && self.typography.code_line_numbers,
+            self.mode == EditorMode::LivePreview && !self.typography.code_word_wrap,
         );
-        let code_line_states = compute_code_line_states(&code_blocks, &line_kinds, &line_texts);
 
         let mut rows = Vec::with_capacity(line_count + 16);
         let mut line_first_row = Vec::with_capacity(line_count);
@@ -448,6 +447,10 @@ impl EditorView {
                 }
             }
 
+            while code_blk_cursor < code_blocks.len() && code_blocks[code_blk_cursor].close_line < line_idx {
+                code_blk_cursor += 1;
+            }
+            let active_code_blk = code_blocks.get_mut(code_blk_cursor).filter(|blk| line_idx >= blk.open_line);
             let ranges = if let Some(wrap) = cached {
                 let end = wrap.first.get(line_idx + 1).copied().unwrap_or(wrap.ranges.len());
                 Some(&wrap.ranges[wrap.first[line_idx]..end])
@@ -470,7 +473,14 @@ impl EditorView {
                 let old_count = self.layout.line_texts.len();
                 let shifted = old_count.checked_sub(line_count - line_idx).filter(|&i| i != line_idx);
                 let old = [Some(line_idx), shifted].into_iter().flatten().find(|&i| {
-                    self.layout.line_texts.get(i) == Some(line_str) && self.layout.line_kinds[i] == *kind
+                    if self.layout.line_texts.get(i) != Some(line_str) || self.layout.line_kinds[i] != *kind {
+                        return false;
+                    }
+                    // 跨过行号位数边界时，旧代码行的可用折行宽度会变化。
+                    if let Some(blk) = &active_code_blk && self.typography.code_word_wrap && blk.gutter_w > 0.0 {
+                        return self.code_block_at_line(i).is_some_and(|old| old.gutter_w == blk.gutter_w);
+                    }
+                    self.layout.rows[self.layout.line_first_row[i]].height > 0.0
                 });
                 old.map(|i| {
                     let start = self.layout.line_first_row[i];
@@ -479,18 +489,6 @@ impl EditorView {
                     reused.extend(self.layout.rows[start..end].iter().map(|row| row.byte_range.clone()));
                     reused.as_slice()
                 })
-            } else {
-                None
-            };
-            while code_blk_cursor < code_blocks.len() && code_blocks[code_blk_cursor].close_line < line_idx {
-                code_blk_cursor += 1;
-            }
-            let active_code_blk = if self.mode == EditorMode::LivePreview
-                && code_blk_cursor < code_blocks.len()
-                && line_idx >= code_blocks[code_blk_cursor].open_line
-                && line_idx <= code_blocks[code_blk_cursor].close_line
-            {
-                Some(&code_blocks[code_blk_cursor])
             } else {
                 None
             };
@@ -505,15 +503,9 @@ impl EditorView {
                 y,
                 &mut rows,
                 ranges,
-                active_code_blk,
+                active_code_blk.as_deref(),
             );
-            if self.mode == EditorMode::LivePreview
-                && code_blk_cursor < code_blocks.len()
-                && line_idx >= code_blocks[code_blk_cursor].open_line
-                && line_idx <= code_blocks[code_blk_cursor].close_line
-                && row_start_idx < rows.len()
-            {
-                let blk = &mut code_blocks[code_blk_cursor];
+            if let Some(blk) = active_code_blk {
                 if line_idx == blk.open_line {
                     blk.top_y = rows[row_start_idx].y;
                     blk.header_h = rows[row_start_idx].height;
@@ -543,6 +535,8 @@ impl EditorView {
                     *sx > 0.01
                 })
         });
+        let reveal_code_caret = self.layout.mode != self.mode || self.layout.code_word_wrap != self.typography.code_word_wrap || self.layout.code_line_numbers != self.typography.code_line_numbers;
+        self.ime_caret_cache = None;
         self.layout = LayoutCache {
             doc_id: self.buffer.doc_id(),
             doc_version: self.buffer.version(),
@@ -566,10 +560,12 @@ impl EditorView {
             tables,
             table_metrics,
             code_blocks,
-            code_line_states,
             rows,
             line_first_row,
         };
+        if reveal_code_caret {
+            self.scroll_code_caret_into_view(fonts);
+        }
         self.bump_paint();
     }
 
@@ -875,7 +871,6 @@ impl EditorView {
         let old_last = &self.layout.rows[old_end - 1];
         let old_slot_end_y = old_last.y + old_last.height + old_extra_bottom;
 
-        let code_blk_snapshot = self.code_block_at_line(edit_line).cloned();
         let mut new_rows = Vec::with_capacity(old_end - old_start + 1);
         let new_slot_end_y = self.append_text_line_rows(
             fonts,
@@ -887,7 +882,7 @@ impl EditorView {
             slot_start_y,
             &mut new_rows,
             None,
-            code_blk_snapshot.as_ref(),
+            self.code_block_at_line(edit_line),
         );
 
         let dy = new_slot_end_y - old_slot_end_y;
@@ -940,41 +935,7 @@ impl EditorView {
         self.layout.line_texts[edit_line] = new_str;
         self.layout.line_kinds[edit_line] = new_kind;
         if let Some(blk_idx) = self.code_block_index_at_line(edit_line) {
-            let code_font = Font::mono(CODE_FONT_SIZE * self.font_scale);
-            let blk = &mut self.layout.code_blocks[blk_idx];
-            let mut max_w = 0.0f32;
-            let mut st = HighlightState::default();
-            for l in (blk.open_line + 1)..=blk.close_line {
-                if l >= self.layout.line_texts.len() {
-                    break;
-                }
-                if !matches!(
-                    self.layout.line_kinds.get(l),
-                    Some(LineKind::CodeBlockLine { .. })
-                ) {
-                    continue;
-                }
-                if st != HighlightState::Normal {
-                    self.layout.code_line_states.insert(l, st);
-                } else {
-                    self.layout.code_line_states.remove(&l);
-                }
-                let txt = &self.layout.line_texts[l];
-                let w = fonts.measure(code_font, txt);
-                if w > max_w {
-                    max_w = w;
-                }
-                let _ = highlight_line_stateful(&blk.lang, txt, &mut st);
-            }
-            blk.max_line_w = max_w;
-            let open = blk.open_line;
-            let max_sx = blk.max_scroll_x();
-            if let Some(sx) = self.code_scroll_x.get_mut(&open) {
-                *sx = sx.clamp(0.0, max_sx);
-                if *sx <= 0.01 {
-                    self.code_scroll_x.remove(&open);
-                }
-            }
+            self.refresh_code_block(fonts, blk_idx, edit_line, 1, 1);
         }
         self.layout.doc_version = self.buffer.version();
         self.bump_paint();
@@ -1552,14 +1513,14 @@ impl EditorView {
         let is_code_block_edit = layout.line_kinds[first..end].iter().all(|kind| {
             matches!(kind, LineKind::CodeBlockLine { lang } if !lang.eq_ignore_ascii_case("mermaid"))
         });
-        let code_lang = if is_code_block_edit {
-            match &layout.line_kinds[first] {
-                LineKind::CodeBlockLine { lang } => Some(lang.clone()),
-                _ => None,
+        let code_idx = self.code_block_index_at_line(first).filter(|_| is_code_block_edit);
+        let code_block = code_idx.map(|idx| &layout.code_blocks[idx]);
+        if let Some(blk) = code_block && blk.gutter_w > 0.0 {
+            let count = blk.line_states.len();
+            if count.max(10).ilog10() != (count - old + new).max(10).ilog10() {
+                return false;
             }
-        } else {
-            None
-        };
+        }
         let is_plain_flow_edit = !is_code_block_edit
             && layout.line_kinds[around].iter().all(|kind| {
                 matches!(
@@ -1573,8 +1534,7 @@ impl EditorView {
                         | LineKind::Quote { .. }
                 )
             });
-        if !is_plain_flow_edit {
-            // Code-block multi-line edits rebuild `code_blocks` metrics & comment state cleanly in full layout.
+        if !is_plain_flow_edit && code_block.is_none() {
             return false;
         }
         let mut texts = Vec::with_capacity(new);
@@ -1589,11 +1549,11 @@ impl EditorView {
         for line in first..first + new {
             let text = self.buffer.line_text(line);
             let trimmed = text.trim();
-            let kind = if let Some(ref lang) = code_lang {
+            let kind = if let Some(blk) = code_block {
                 if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                     return false;
                 }
-                LineKind::CodeBlockLine { lang: lang.clone() }
+                LineKind::CodeBlockLine { lang: blk.lang.clone() }
             } else {
                 if text.contains('|')
                     || trimmed.starts_with("```")
@@ -1625,7 +1585,7 @@ impl EditorView {
                 classified
             };
             starts.push(start_row + rows.len());
-            y = self.append_text_line_rows(fonts, line, &kind, &text, layout.content_x, layout.content_w, y, &mut rows, None, None);
+            y = self.append_text_line_rows(fonts, line, &kind, &text, layout.content_x, layout.content_w, y, &mut rows, None, code_block);
             texts.push(text);
             kinds.push(kind);
         }
@@ -1661,19 +1621,10 @@ impl EditorView {
                 blk.bottom_y += dy;
             }
         }
-        if line_delta != 0 && !layout.code_line_states.is_empty() {
-            layout.code_line_states = layout
-                .code_line_states
-                .drain()
-                .map(|(l, st)| {
-                    let next = if l >= end {
-                        l.checked_add_signed(line_delta).unwrap()
-                    } else {
-                        l
-                    };
-                    (next, st)
-                })
-                .collect();
+        if let Some(idx) = code_idx {
+            let blk = &mut layout.code_blocks[idx];
+            blk.close_line = blk.close_line.checked_add_signed(line_delta).unwrap();
+            blk.bottom_y += dy;
         }
         if line_delta != 0 && !self.code_scroll_x.is_empty() {
             self.code_scroll_x = self
@@ -1705,6 +1656,9 @@ impl EditorView {
         }
         layout.total_height += dy;
         layout.doc_version = self.buffer.version();
+        if let Some(idx) = code_idx {
+            self.refresh_code_block(fonts, idx, first, old, new);
+        }
         self.bump_paint();
         true
     }
@@ -1807,6 +1761,19 @@ impl EditorView {
             active_special_block: layout.active_special_block,
         });
     }
+
+    /// 同步改动行的词法状态和宽度，最长行缩短时收回多余的横向滚动距离。
+    fn refresh_code_block(&mut self, fonts: &FontSystem, idx: usize, first: usize, old: usize, new: usize) {
+        let blk = &mut self.layout.code_blocks[idx];
+        let code_font = (self.mode == EditorMode::LivePreview && !self.typography.code_word_wrap).then(|| Font::mono(CODE_FONT_SIZE * self.font_scale));
+        blk.update_lines(&self.layout.line_texts, first, old, new, fonts, code_font);
+        if let Some(sx) = self.code_scroll_x.get_mut(&blk.open_line) {
+            *sx = sx.min(blk.max_scroll_x());
+            if *sx <= 0.01 {
+                self.code_scroll_x.remove(&blk.open_line);
+            }
+        }
+    }
 }
 
 fn collect_code_blocks(
@@ -1816,9 +1783,10 @@ fn collect_code_blocks(
     content_w: f32,
     font_scale: f32,
     show_line_numbers: bool,
+    horizontal_scroll: bool,
 ) -> Vec<CodeBlockMetrics> {
     let mut out = Vec::new();
-    let code_font = Font::mono(CODE_FONT_SIZE * font_scale);
+    let code_font = horizontal_scroll.then(|| Font::mono(CODE_FONT_SIZE * font_scale));
     let card_w = content_w + 20.0;
     let mut i = 0usize;
     while i < line_kinds.len() {
@@ -1828,17 +1796,12 @@ fn collect_code_blocks(
             let open_line = i;
             let mut close_line = i;
             let mut has_closing_fence = false;
-            let mut max_line_w = 0.0f32;
             let mut body_lines = 0usize;
             let mut j = i + 1;
             while j < line_kinds.len() {
                 match &line_kinds[j] {
                     LineKind::CodeBlockLine { .. } => {
                         body_lines += 1;
-                        let w = fonts.measure(code_font, &line_texts[j]);
-                        if w > max_line_w {
-                            max_line_w = w;
-                        }
                         close_line = j;
                         j += 1;
                     }
@@ -1860,18 +1823,22 @@ fn collect_code_blocks(
                 0.0
             };
             let viewport_w = (card_w - gutter_w - 32.0).max(60.0);
-            out.push(CodeBlockMetrics {
+            let mut blk = CodeBlockMetrics {
                 open_line,
                 close_line,
                 has_closing_fence,
                 lang: lang.clone(),
-                max_line_w,
+                max_line_w: 0.0,
                 gutter_w,
                 viewport_w,
                 top_y: 0.0,
                 bottom_y: 0.0,
                 header_h: (34.0 * font_scale).round().max(30.0),
-            });
+                line_states: Vec::new(),
+                line_widths: Vec::new(),
+            };
+            blk.update_lines(line_texts, open_line + 1, 0, body_lines, fonts, code_font);
+            out.push(blk);
             i = j;
         } else {
             i += 1;
@@ -1880,31 +1847,43 @@ fn collect_code_blocks(
     out
 }
 
-fn compute_code_line_states(
-    code_blocks: &[CodeBlockMetrics],
-    line_kinds: &[LineKind],
-    line_texts: &[String],
-) -> HashMap<usize, HighlightState> {
-    let mut states = HashMap::new();
-    for blk in code_blocks {
-        if blk.lang.is_empty() {
-            continue;
+impl CodeBlockMetrics {
+    /// 只重测修改行，跨行注释和字符串的状态传播到与原缓存一致的第一行为止。
+    fn update_lines(&mut self, texts: &[String], first: usize, old: usize, new: usize, fonts: &FontSystem, code_font: Option<Font>) {
+        let body = self.open_line + 1;
+        let start = first - body;
+        let end = start + new;
+        let mut state = self.line_states.get(start).copied().unwrap_or_default();
+        if old != new {
+            self.line_states.splice(start..start + old, std::iter::repeat_n(HighlightState::Normal, new));
         }
-        let mut st = HighlightState::default();
-        for l in (blk.open_line + 1)..=blk.close_line {
-            if l >= line_texts.len() {
-                break;
+        if !self.lang.is_empty() {
+            for i in start..self.line_states.len() {
+                if i >= end && self.line_states[i] == state {
+                    break;
+                }
+                self.line_states[i] = state;
+                advance_highlight_state(&self.lang, &texts[body + i], &mut state);
             }
-            if !matches!(line_kinds.get(l), Some(LineKind::CodeBlockLine { .. })) {
-                continue;
+        }
+        if let Some(font) = code_font {
+            let was_longest = self.line_widths[start..start + old].contains(&self.max_line_w);
+            if old != new {
+                self.line_widths.splice(start..start + old, std::iter::repeat_n(0.0, new));
             }
-            if st != HighlightState::Normal {
-                states.insert(l, st);
+            let mut widest = 0.0f32;
+            for i in start..end {
+                let width = fonts.measure(font, &texts[body + i]);
+                self.line_widths[i] = width;
+                widest = widest.max(width);
             }
-            let _ = highlight_line_stateful(&blk.lang, &line_texts[l], &mut st);
+            if widest >= self.max_line_w {
+                self.max_line_w = widest;
+            } else if was_longest {
+                self.max_line_w = self.line_widths.iter().copied().fold(0.0, f32::max);
+            }
         }
     }
-    states
 }
 
 #[cfg(test)]
@@ -2042,6 +2021,7 @@ mod tests {
         assert_eq!(editor.layout.line_first_row, full.layout.line_first_row);
         assert_eq!(editor.layout.total_height, full.layout.total_height);
         assert_eq!(editor.layout.tables, full.layout.tables);
+        assert_eq!(editor.layout.code_blocks, full.layout.code_blocks);
         assert_eq!(editor.layout.special_blocks, full.layout.special_blocks);
         assert_eq!(editor.layout.active_special_block, full.layout.active_special_block);
         assert_eq!(editor.layout.table_metrics.len(), full.layout.table_metrics.len());
@@ -2503,5 +2483,76 @@ mod tests {
         let wrapped_start = editor.layout.line_first_row[2];
         let wrapped_end = editor.layout.line_first_row[3];
         assert!(wrapped_end - wrapped_start > 1, "word wrap toggle should wrap long code lines");
+
+        // 关闭折行后，行尾光标仍应在代码视口内。
+        editor.buffer.set_caret(editor.buffer.line_content_byte_range(2).end, false);
+        typo.code_word_wrap = false;
+        editor.set_typography(typo);
+        editor.ensure_layout(&fonts, 1.0);
+        assert!(editor.code_block_scroll_x(0) > 0.0);
+        assert!(editor.compute_ime_caret_rect(&fonts).unwrap().x <= editor.layout.content_x + editor.layout.content_w);
+    }
+
+    /// 对照全量排版，检查拆合行、最长行缩短、跨行注释传播以及后续代码块的位置。
+    #[test]
+    fn code_edits_preserve_states_widths_and_block_positions() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = format!("```rust\nlet a = 1;\n{}\n*/\nreturn;\n```\n\n```js\nx = 1;", "中 abc".repeat(30));
+        for (mode, wrap) in [(EditorMode::LivePreview, false), (EditorMode::LivePreview, true), (EditorMode::Source, false)] {
+            let mut editor = EditorView::new(&text, Locale::En);
+            editor.mode = mode;
+            editor.typography.code_word_wrap = wrap;
+            editor.typography.code_line_numbers = true;
+            editor.viewport_size = (400.0, 500.0);
+            editor.ensure_layout(&fonts, 2.0);
+            editor.buffer.set_caret(editor.buffer.line_content_byte_range(1).end, false);
+            editor.buffer.insert_text("/*");
+            compare_with_fresh(&mut editor, &fonts);
+            assert_eq!(editor.layout.code_blocks[0].line_states, [HighlightState::Normal, HighlightState::BlockComment, HighlightState::BlockComment, HighlightState::Normal]);
+            editor.buffer.insert_text("\n");
+            compare_with_fresh(&mut editor, &fonts);
+            editor.buffer.backspace();
+            compare_with_fresh(&mut editor, &fonts);
+            editor.buffer.backspace();
+            compare_with_fresh(&mut editor, &fonts);
+            let range = editor.buffer.line_content_byte_range(2);
+            editor.buffer.set_selection(range.start, range.end);
+            editor.buffer.insert_text("x");
+            compare_with_fresh(&mut editor, &fonts);
+            assert_eq!(editor.layout.code_blocks[0].max_scroll_x(), 0.0);
+            editor.buffer.set_caret(editor.buffer.len_bytes(), false);
+            editor.buffer.insert_text("\nmore");
+            compare_with_fresh(&mut editor, &fonts);
+        }
+    }
+
+    /// 行号由两位变为三位时，整块应使用新的折行宽度。
+    #[test]
+    fn code_wrap_tracks_gutter_width() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = format!("```js\n{}```", (1..100).map(|i| format!("{}\n", "x".repeat(i))).collect::<String>());
+        let mut editor = EditorView::new(&text, Locale::En);
+        editor.viewport_size = (400.0, 500.0);
+        editor.typography.code_word_wrap = true;
+        editor.typography.code_line_numbers = true;
+        editor.ensure_layout(&fonts, 2.0);
+        let gutter = editor.layout.code_blocks[0].gutter_w;
+        editor.buffer.set_caret(editor.buffer.line_content_byte_range(1).end, false);
+        editor.buffer.insert_text("\n");
+        compare_with_fresh(&mut editor, &fonts);
+        assert!(editor.layout.code_blocks[0].gutter_w > gutter);
+    }
+
+    /// 展开 Mermaid 源码时，不能把折叠占位行当成已经折好的正文。
+    #[test]
+    fn expanded_mermaid_rewraps_hidden_source() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = format!("正文\n\n```mermaid\ngraph LR\nA[{}] --> B\n```", "长标签".repeat(40));
+        let mut editor = EditorView::new(&text, Locale::ZhCn);
+        editor.ensure_layout(&fonts, 2.0);
+        assert_eq!(editor.layout.rows[editor.layout.line_first_row[4]].height, 0.0);
+        editor.buffer.set_caret(editor.buffer.line_content_byte_range(4).start, false);
+        compare_with_fresh(&mut editor, &fonts);
+        assert!(editor.layout.line_first_row[5] > editor.layout.line_first_row[4] + 1);
     }
 }

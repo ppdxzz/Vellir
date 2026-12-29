@@ -172,7 +172,7 @@ struct RenderRun {
     target: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct CodeBlockMetrics {
     pub open_line: usize,
     pub close_line: usize,
@@ -184,11 +184,19 @@ pub(super) struct CodeBlockMetrics {
     pub top_y: f32,
     pub bottom_y: f32,
     pub header_h: f32,
+    /// 按块内正文行保存入行状态，块前增删行时无需搬移。
+    line_states: Vec<crate::syntax::HighlightState>,
+    /// 仅横向滚动时记录每行宽度。
+    line_widths: Vec<f32>,
 }
 
 impl CodeBlockMetrics {
     pub fn max_scroll_x(&self) -> f32 {
-        (self.max_line_w - self.viewport_w + 20.0).max(0.0)
+        if self.max_line_w > self.viewport_w {
+            self.max_line_w - self.viewport_w + 20.0
+        } else {
+            0.0
+        }
     }
 }
 
@@ -216,8 +224,6 @@ struct LayoutCache {
     tables: Vec<TableBlock>,
     table_metrics: Vec<TableMetrics>,
     code_blocks: Vec<CodeBlockMetrics>,
-    /// Non-default cross-line syntax lexer states (multi-line comments / raw strings) keyed by line.
-    code_line_states: HashMap<usize, crate::syntax::HighlightState>,
     rows: Vec<VisualRow>,
     line_first_row: Vec<usize>,
 }
@@ -247,7 +253,6 @@ impl Default for LayoutCache {
             tables: Vec::new(),
             table_metrics: Vec::new(),
             code_blocks: Vec::new(),
-            code_line_states: HashMap::new(),
             rows: Vec::new(),
             line_first_row: Vec::new(),
         }
@@ -595,6 +600,7 @@ impl EditorView {
 
     pub fn load_text(&mut self, text: &str) {
         self.buffer = DocumentBuffer::new(text);
+        self.code_scroll_x.clear();
         self.scroll_y = 0.0;
         self.table_selection = None;
         self.preedit.clear();

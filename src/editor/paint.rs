@@ -620,7 +620,7 @@ impl EditorView {
             frame,
             screen_btn,
             clip,
-            is_copied,
+            is_copied.then_some(s.copied_btn),
             is_hovered,
             theme.is_dark(),
             theme.muted_foreground,
@@ -803,9 +803,9 @@ impl EditorView {
                 | LineKind::MathFence { .. }
                 | LineKind::MathBlockLine { .. }
         ) {
-            let (code_clip, scroll_x, is_code_card) = if let Some(blk) =
-                self.code_block_at_line(row.line_idx)
-            {
+            // 展开的 Mermaid 源码有独立的背景绘制路径，也需要与该背景配套的代码配色。
+            let is_code_card = matches!(kind, LineKind::CodeBlockLine { .. } | LineKind::CodeFence { .. });
+            let (code_clip, scroll_x) = if let Some(blk) = self.code_block_at_line(row.line_idx) {
                 let card_x = clip.x + self.layout.content_x - 10.0;
                 let card_w = self.layout.content_w + 20.0;
                 if matches!(kind, LineKind::CodeBlockLine { .. }) {
@@ -821,7 +821,7 @@ impl EditorView {
                         clip.h,
                     )
                     .intersect(clip);
-                    (inner, sx, true)
+                    (inner, sx)
                 } else if matches!(kind, LineKind::CodeFence { opening: true, .. }) {
                     let left = if self.typography.code_block_style == CodeBlockStyle::MacWindow {
                         card_x + 72.0
@@ -830,14 +830,14 @@ impl EditorView {
                     };
                     let right = (card_x + card_w - 68.0).max(left + 16.0);
                     let inner = Rect::new(left, clip.y, right - left, clip.h).intersect(clip);
-                    (inner, 0.0, true)
+                    (inner, 0.0)
                 } else {
                     let inner = Rect::new(card_x + 8.0, clip.y, (card_w - 16.0).max(8.0), clip.h)
                         .intersect(clip);
-                    (inner, 0.0, true)
+                    (inner, 0.0)
                 }
             } else {
-                (clip, 0.0, false)
+                (clip, 0.0)
             };
             self.paint_search_highlights_for_source_row_shifted(
                 frame,
@@ -1414,15 +1414,8 @@ impl EditorView {
                 default_color,
                 clip,
             );
-            frame.rect(
-                Rect::new(
-                    preedit_start_x,
-                    baseline_y + 2.5,
-                    (preedit_end_x - preedit_start_x).max(2.0),
-                    1.5,
-                ),
-                caret_color,
-            );
+            let underline = Rect::new(preedit_start_x, baseline_y + 2.5, (preedit_end_x - preedit_start_x).max(2.0), 1.5);
+            frame.rect(underline.intersect(clip), caret_color);
             let caret_x = match &self.preedit_cursor {
                 Some(range) => {
                     preedit_start_x
@@ -1459,40 +1452,30 @@ impl EditorView {
             && !lang.is_empty()
             && !slice.is_empty()
         {
-            let init_state = self
-                .layout
-                .code_line_states
-                .get(&row.line_idx)
-                .copied()
-                .unwrap_or(HighlightState::Normal);
             let tokens = tokens.code.get_or_insert_with(|| {
-                let mut st = init_state;
+                let mut st = self.code_block_at_line(row.line_idx).map_or(HighlightState::Normal, |blk| blk.line_states[row.line_idx - blk.open_line - 1]);
                 highlight_line_stateful(lang, line_text, &mut st)
             });
             let row_start = row.byte_range.start;
             let row_end = row.byte_range.end;
             let mut x = x0;
+            // 源码模式的背景取自页面，每行只需选择一次与背景匹配的调色板。
+            let palette = if is_code_card || theme.is_dark() == code_pal.is_dark {
+                code_pal
+            } else if theme.is_dark() {
+                crate::theme::atom_one_dark_palette()
+            } else {
+                crate::theme::github_light_palette()
+            };
             let first = tokens.partition_point(|tok| tok.range.end <= row_start);
             for tok in &tokens[first..] {
-                if tok.range.start >= row_end {
+                if tok.range.start >= row_end || x >= clip.x + clip.w {
                     break;
                 }
                 let s = tok.range.start.max(row_start);
                 let e = tok.range.end.min(row_end);
                 if s < e {
-                    let col = if is_code_card {
-                        token_color_with_palette(tok.kind, code_pal)
-                    } else {
-                        // In Source mode, map syntax tokens cleanly onto the editor's page polarity.
-                        let pal = if theme.is_dark() == code_pal.is_dark {
-                            code_pal
-                        } else if theme.is_dark() {
-                            crate::theme::atom_one_dark_palette()
-                        } else {
-                            crate::theme::github_light_palette()
-                        };
-                        token_color_with_palette(tok.kind, pal)
-                    };
+                    let col = token_color_with_palette(tok.kind, palette);
                     x = frame.text(row.font, (x, baseline_y), &line_text[s..e], col, clip);
                 }
             }
@@ -1877,7 +1860,7 @@ impl EditorView {
                         frame,
                         screen_btn,
                         clip,
-                        is_copied,
+                        is_copied.then_some(self.locale.strings().copied_btn),
                         is_hovered,
                         code.is_dark,
                         code.copy_fg,
@@ -2120,23 +2103,20 @@ impl EditorView {
     }
 }
 
-/// Draws a sleek, open-source-style code block Copy icon button:
-/// - Rest: quiet ghost vector Copy icon (two overlapping rounded sheets), zero bulky box
-/// - Hover: subtle translucent pill with brightened icon
-/// - Copied: crisp success-tinted pill with vector checkmark + `"Copied"`
+/// 绘制代码块的复制按钮，复制成功后显示勾号和本地化提示。
 #[allow(clippy::too_many_arguments)]
 fn paint_code_copy_button(
     frame: &mut Frame<'_>,
     btn: Rect,
     clip: Rect,
-    is_copied: bool,
+    copied_label: Option<&str>,
     is_hovered: bool,
     is_dark_surface: bool,
     muted_fg: Color,
     active_fg: Color,
     hover_bg: Color,
 ) {
-    if is_copied {
+    if let Some(label) = copied_label {
         let ok_color = if is_dark_surface {
             Color::hex(0x4ade80)
         } else {
@@ -2156,7 +2136,7 @@ fn paint_code_copy_button(
         let font = Font::ui(11.0).bold();
         let m = frame.metrics(font);
         let ly = btn.y + (btn.h - m.ascent - m.descent) * 0.5 + m.ascent;
-        frame.text(font, (btn.x + 19.5, ly), "Copied", ok_color, clip);
+        frame.text(font, (btn.x + 19.5, ly), label, ok_color, clip);
         return;
     }
 
@@ -2187,4 +2167,37 @@ fn paint_code_copy_button(
     // Front sheet: crisp rounded square overlapping bottom-right
     let front = Rect::new(cx - 1.6, cy - 1.6, 7.2, 7.2);
     frame.stroke_rounded(front, 1.7, StrokeStyle::new(1.25), icon_color, clip);
+}
+
+/// 浅色页面配深色代码主题时，展开的 Mermaid 源码也应响应代码前景色变化。
+#[test]
+fn mermaid_source_uses_code_foreground() {
+    struct Preview(EditorView);
+
+    impl cpui::App for Preview {
+        /// 让编辑器按实际视口排版。
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            self.0.show(ui);
+        }
+
+        /// 通过编辑器的真实绘制路径生成离屏画面。
+        fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.0.paint(frame, rect);
+        }
+    }
+
+    let mut app = Preview(EditorView::new("```mermaid\ngraph LR\nA --> B\n```", crate::i18n::Locale::ZhCn));
+    let mut spec = app.0.theme_spec;
+    spec.code = crate::theme::atom_one_dark_palette();
+    app.0.set_theme_spec(spec);
+    app.0.buffer.set_caret(app.0.buffer.line_content_byte_range(1).start, false);
+    let mut ctx = cpui::Context::new(spec.ui);
+    let mut screen = cpui::Offscreen::new(800.0, 600.0, 1.0).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    ctx.frame(&mut screen, &mut app);
+    let before = screen.snapshot().pixels.to_vec();
+    spec.code.foreground = Color::hex(0x00ff00);
+    app.0.set_theme_spec(spec);
+    ctx.frame(&mut screen, &mut app);
+    assert!(before != screen.snapshot().pixels);
 }

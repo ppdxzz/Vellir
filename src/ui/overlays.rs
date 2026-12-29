@@ -18,7 +18,7 @@ use crate::i18n::{Locale, format_tab_words};
 use crate::markdown::OutlineItem;
 use crate::session::TabItemView;
 use crate::theme::{
-    AppearanceMode, CodeBlockStyle, CodeThemeEntry, CodeThemeKey, ColumnWidth, HeadingStyle,
+    AppearanceMode, BuiltinTheme, CodeBlockStyle, CodeThemeEntry, CodeThemeKey, ColumnWidth, HeadingStyle,
     LineSpacing, QuoteStyle, ThemeEntry, ThemeKey, ThemeRegistry, ThemeSpec, TypographyConfig,
 };
 use crate::ui::{CODE_THEME_SWATCH_BASE_TAG, THEME_SWATCH_BASE_TAG, UPDATE_LOGO_TAG};
@@ -101,13 +101,15 @@ pub fn render_appearance_panel_content(
                     }
                 });
 
+                let light_page = props.registry.resolve_page(props.light_theme, BuiltinTheme::Paper);
+                let dark_page = props.registry.resolve_page(props.dark_theme, BuiltinTheme::Graphite);
                 // 2. Built-in Page Themes: 3 Light + 3 Dark in neat 3-column mini-card grids
                 page_theme_card_grid(
                     ui,
                     s.theme_section_light,
                     entries,
                     |e| !e.is_dark && !e.is_custom,
-                    props.light_theme,
+                    &light_page.key,
                     !props.active_is_dark,
                     props.appearance == AppearanceMode::System,
                     props.locale,
@@ -120,7 +122,7 @@ pub fn render_appearance_panel_content(
                     s.theme_section_dark,
                     entries,
                     |e| e.is_dark && !e.is_custom,
-                    props.dark_theme,
+                    &dark_page.key,
                     props.active_is_dark,
                     props.appearance == AppearanceMode::System,
                     props.locale,
@@ -134,8 +136,8 @@ pub fn render_appearance_panel_content(
                         ui,
                         s.theme_section_custom,
                         entries,
-                        props.light_theme,
-                        props.dark_theme,
+                        &light_page.key,
+                        &dark_page.key,
                         props.active_is_dark,
                         props.appearance == AppearanceMode::System,
                         props.locale,
@@ -147,26 +149,13 @@ pub fn render_appearance_panel_content(
                 ui.separator();
 
                 // 3. Code Theme (independently remembered for Light & Dark modes)
-                let (code_section_title, active_code_key, active_page_key) = if props.active_is_dark
-                {
-                    (
-                        s.code_theme_section_dark,
-                        props.dark_code_theme,
-                        props.dark_theme,
-                    )
+                let (code_section_title, active_code_key, active_page) = if props.active_is_dark {
+                    (s.code_theme_section_dark, props.dark_code_theme, dark_page)
                 } else {
-                    (
-                        s.code_theme_section_light,
-                        props.light_code_theme,
-                        props.light_theme,
-                    )
+                    (s.code_theme_section_light, props.light_code_theme, light_page)
                 };
-                let default_code_name = props.registry.effective_code_theme_name(
-                    &CodeThemeKey::FollowPage,
-                    active_page_key,
-                    props.locale,
-                );
-                let is_follow = *active_code_key == CodeThemeKey::FollowPage;
+                let default_code_name = props.registry.effective_code_theme_name(&CodeThemeKey::FollowPage, active_page, props.locale);
+                let is_follow = props.registry.find_code(active_code_key).is_none();
 
                 ui.column().w_fill().gap(6).children(|ui| {
                     ui.row().w_fill().items_center().gap(6).children(|ui| {

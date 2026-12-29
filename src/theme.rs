@@ -441,7 +441,6 @@ pub struct ThemeEntry {
     pub is_dark: bool,
     pub is_custom: bool,
     pub default_code_theme: CodeThemeKey,
-    pub has_code_overrides: bool,
     pub spec: ThemeSpec,
 }
 
@@ -508,7 +507,6 @@ impl ThemeRegistry {
                 is_dark: b.is_dark(),
                 is_custom: false,
                 default_code_theme: CodeThemeKey::Builtin(b.default_code_theme()),
-                has_code_overrides: false,
                 spec: b.spec(),
             })
             .collect();
@@ -545,6 +543,9 @@ impl ThemeRegistry {
     }
 
     pub fn find_code(&self, key: &CodeThemeKey) -> Option<&CodeThemeEntry> {
+        if *key == CodeThemeKey::FollowPage {
+            return None;
+        }
         self.code_entries.iter().find(|e| &e.key == key)
     }
 
@@ -555,42 +556,14 @@ impl ThemeRegistry {
 
     #[cfg(target_os = "macos")]
     pub fn code_index_of(&self, key: &CodeThemeKey) -> Option<usize> {
+        if *key == CodeThemeKey::FollowPage {
+            return None;
+        }
         self.code_entries.iter().position(|e| &e.key == key)
     }
 
     pub fn resolve_key(&self, key: &ThemeKey, fallback: BuiltinTheme) -> ThemeSpec {
-        self.find(key)
-            .map(|e| e.spec)
-            .unwrap_or_else(|| fallback.spec())
-    }
-
-    /// Resolves the active `CodePalette` given the user's code theme choice and active page theme.
-    pub fn resolve_code_palette(
-        &self,
-        code_key: &CodeThemeKey,
-        page_entry: Option<&ThemeEntry>,
-        fallback_page: BuiltinTheme,
-    ) -> CodePalette {
-        match code_key {
-            CodeThemeKey::FollowPage => {
-                if let Some(entry) = page_entry {
-                    if entry.has_code_overrides {
-                        return entry.spec.code;
-                    }
-                    if let Some(code_entry) = self.find_code(&entry.default_code_theme) {
-                        return code_entry.palette;
-                    }
-                    return entry.spec.code;
-                }
-                fallback_page.default_code_theme().palette()
-            }
-            explicit => self
-                .find_code(explicit)
-                .map(|c| c.palette)
-                .unwrap_or_else(|| {
-                    self.resolve_code_palette(&CodeThemeKey::FollowPage, page_entry, fallback_page)
-                }),
-        }
+        self.resolve_page(key, fallback).spec
     }
 
     /// Resolves the active `ThemeSpec` merging the active page theme and active mode's code theme.
@@ -613,40 +586,20 @@ impl ThemeRegistry {
         } else {
             (light_key, light_code_key, BuiltinTheme::Paper)
         };
-        let page_entry = self.find(page_key);
-        let mut spec = page_entry
-            .map(|e| e.spec)
-            .unwrap_or_else(|| fallback.spec());
-        spec.code = self.resolve_code_palette(code_key, page_entry, fallback);
+        let mut spec = self.resolve_key(page_key, fallback);
+        if let Some(entry) = self.find_code(code_key) {
+            spec.code = entry.palette;
+        }
         spec
     }
 
-    /// Returns the display label of the effective code theme (for UI summaries / export dialog).
-    pub fn effective_code_theme_name(
-        &self,
-        code_key: &CodeThemeKey,
-        page_key: &ThemeKey,
-        locale: Locale,
-    ) -> String {
-        match code_key {
-            CodeThemeKey::FollowPage => {
-                if let Some(entry) = self.find(page_key)
-                    && let Some(code_entry) = self.find_code(&entry.default_code_theme)
-                {
-                    return code_entry.display_name(locale).to_owned();
-                }
-                BuiltinCodeTheme::GitHubLight.label().to_owned()
-            }
-            explicit => self
-                .find_code(explicit)
-                .map(|c| c.display_name(locale).to_owned())
-                .unwrap_or_else(|| BuiltinCodeTheme::AtomOneDark.label().to_owned()),
-        }
+    /// 代码主题失效时，显示当前页面实际继承的方案名。
+    pub fn effective_code_theme_name(&self, code_key: &CodeThemeKey, page: &ThemeEntry, locale: Locale) -> &str {
+        let entry = self.find_code(code_key).or_else(|| self.find_code(&page.default_code_theme)).expect("页面加载时已解析默认代码主题");
+        entry.display_name(locale)
     }
 
-    /// Loads (or reloads) custom `*.theme` page packages and `*.code-theme` code packages
-    /// from `dir` (and `dir/code/` for code themes) without any third-party parser crate.
-    /// Invalid files or lines degrade gracefully to their `base` theme.
+    /// 重新加载主题目录和 code 子目录，跳过无法识别的文件，未指定的样式沿用基础主题。
     pub fn reload_custom_themes(&mut self, dir: &Path) -> usize {
         self.entries.retain(|e| !e.is_custom);
         self.code_entries.retain(|e| !e.is_custom);
@@ -655,11 +608,11 @@ impl ThemeRegistry {
 
         // 1. Load custom `*.code-theme` first so custom page themes can reference them via `default_code_theme`.
         let mut code_files = collect_files_with_ext(dir, "code-theme");
-        let code_subdir = dir.join("code");
-        if code_subdir.is_dir() {
-            code_files.extend(collect_files_with_ext(&code_subdir, "code-theme"));
-        }
         code_files.sort();
+        // 同名时优先使用导入到主题根目录的版本。
+        let mut extra_files = collect_files_with_ext(&dir.join("code"), "code-theme");
+        extra_files.sort();
+        code_files.extend(extra_files);
         for path in code_files {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -690,13 +643,18 @@ impl ThemeRegistry {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if let Some(entry) = parse_custom_theme(stem, &text) {
+            if let Some(entry) = parse_custom_theme(stem, &text, self) {
                 self.entries.push(entry);
                 loaded += 1;
             }
         }
 
         loaded
+    }
+
+    /// 自定义页面暂时不可用时，配色、外观卡片和导出摘要使用同一个内置页面。
+    pub fn resolve_page(&self, key: &ThemeKey, fallback: BuiltinTheme) -> &ThemeEntry {
+        self.find(key).or_else(|| self.find(&ThemeKey::Builtin(fallback))).expect("内置页面始终保留在主题注册表中")
     }
 }
 
@@ -1248,8 +1206,8 @@ fn midnight_spec() -> ThemeSpec {
 
 // ─── Custom Theme & Code Theme Package Parsers (Theme Market Ready) ───────────
 
-fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
-    let mut base = BuiltinTheme::Paper;
+pub(crate) fn parse_custom_theme(stem: &str, text: &str, registry: &ThemeRegistry) -> Option<ThemeEntry> {
+    let mut base = None;
     let mut name: Option<String> = None;
     let mut name_zh: Option<String> = None;
     let mut author: Option<String> = None;
@@ -1257,6 +1215,7 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
     let mut heading_style_override: Option<HeadingStyle> = None;
     let mut quote_style_override: Option<QuoteStyle> = None;
     let mut overrides: Vec<(&str, &str)> = Vec::new();
+    let mut background = None;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -1271,7 +1230,7 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
         match key.to_ascii_lowercase().as_str() {
             "base" => {
                 if let Some(b) = BuiltinTheme::from_id_str(val) {
-                    base = b;
+                    base = Some(b);
                 }
             }
             "name" | "name_en" => {
@@ -1301,11 +1260,34 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
             "quote_style" => {
                 quote_style_override = QuoteStyle::from_str(val);
             }
+            "background" => {
+                if let Some(color) = parse_hex_color(val) {
+                    background = Some(color);
+                }
+            }
             _ => overrides.push((key, val)),
         }
     }
 
+    let mut valid = base.is_some() || name.is_some() || name_zh.is_some() || default_code_override.is_some() || heading_style_override.is_some() || quote_style_override.is_some() || background.is_some();
+    let base = base.unwrap_or(BuiltinTheme::Paper);
     let mut spec = base.spec();
+    if let Some(color) = background {
+        spec.ui.background = color;
+        spec.swatch_bg = color;
+    }
+    let actual_is_dark = spec.ui.is_dark();
+    // 加载时先确定代码底色和高亮方案，再叠加页面包里的局部颜色。
+    let default_code_theme = if let Some(entry) = default_code_override.as_ref().and_then(|key| registry.find_code(key)) {
+        spec.code = entry.palette;
+        entry.key.clone()
+    } else if actual_is_dark != base.is_dark() {
+        let code = if actual_is_dark { BuiltinCodeTheme::AtomOneDark } else { BuiltinCodeTheme::GitHubLight };
+        spec.code = code.palette();
+        CodeThemeKey::Builtin(code)
+    } else {
+        CodeThemeKey::Builtin(base.default_code_theme())
+    };
     if let Some(hs) = heading_style_override {
         spec.heading_style = hs;
     }
@@ -1314,16 +1296,11 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
     }
 
     let mut accent_override: Option<Color> = None;
-    let mut has_code_overrides = false;
     for (key, val) in overrides {
         let Some(color) = parse_hex_color(val) else {
             continue;
         };
         match key.to_ascii_lowercase().as_str() {
-            "background" => {
-                spec.ui.background = color;
-                spec.swatch_bg = color;
-            }
             "surface" => spec.ui.surface = color,
             "elevated" => spec.elevated = color,
             "foreground" => spec.ui.foreground = color,
@@ -1343,64 +1320,21 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
             "code_bg" => {
                 spec.code.background = color;
                 spec.code.is_dark = is_color_dark(color);
-                has_code_overrides = true;
             }
-            "code_header_bg" => {
-                spec.code.header_bg = color;
-                has_code_overrides = true;
-            }
-            "code_border" => {
-                spec.code.border = color;
-                has_code_overrides = true;
-            }
-            "code_fg" | "code_foreground" => {
-                spec.code.foreground = color;
-                has_code_overrides = true;
-            }
-            "code_keyword" => {
-                spec.code.keyword = color;
-                has_code_overrides = true;
-            }
-            "code_type" => {
-                spec.code.type_name = color;
-                has_code_overrides = true;
-            }
-            "code_string" => {
-                spec.code.string = color;
-                has_code_overrides = true;
-            }
-            "code_number" => {
-                spec.code.number = color;
-                has_code_overrides = true;
-            }
-            "code_comment" => {
-                spec.code.comment = color;
-                has_code_overrides = true;
-            }
-            "code_function" => {
-                spec.code.function = color;
-                has_code_overrides = true;
-            }
-            "code_attribute" => {
-                spec.code.attribute = color;
-                has_code_overrides = true;
-            }
-            "code_operator" => {
-                spec.code.operator = color;
-                has_code_overrides = true;
-            }
-            "code_constant" => {
-                spec.code.constant = color;
-                has_code_overrides = true;
-            }
-            "code_property" => {
-                spec.code.property = color;
-                has_code_overrides = true;
-            }
-            "code_punct" => {
-                spec.code.punct = color;
-                has_code_overrides = true;
-            }
+            "code_header_bg" => spec.code.header_bg = color,
+            "code_border" => spec.code.border = color,
+            "code_fg" | "code_foreground" => spec.code.foreground = color,
+            "code_keyword" => spec.code.keyword = color,
+            "code_type" => spec.code.type_name = color,
+            "code_string" => spec.code.string = color,
+            "code_number" => spec.code.number = color,
+            "code_comment" => spec.code.comment = color,
+            "code_function" => spec.code.function = color,
+            "code_attribute" => spec.code.attribute = color,
+            "code_operator" => spec.code.operator = color,
+            "code_constant" => spec.code.constant = color,
+            "code_property" => spec.code.property = color,
+            "code_punct" => spec.code.punct = color,
             "table_header_bg" => spec.table.header_bg = color,
             "table_stripe_bg" => spec.table.stripe_bg = color,
             "table_border" => {
@@ -1408,25 +1342,20 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
                 spec.table.header_border = color;
             }
             "table_grid" => spec.table.grid = color,
-            _ => {}
+            _ => continue,
         }
+        valid = true;
+    }
+    if !valid {
+        return None;
     }
 
-    let actual_is_dark = spec.ui.is_dark();
     if let Some(accent) = accent_override {
         spec.ui = spec.ui.with_accent(accent);
         spec.ui.selection = accent.alpha(if actual_is_dark { 0.24 } else { 0.18 });
         spec.table.hover_bg = accent.alpha(if actual_is_dark { 0.055 } else { 0.04 });
         spec.swatch_accent = accent;
     }
-
-    let default_code_theme = default_code_override.unwrap_or_else(|| {
-        if actual_is_dark {
-            CodeThemeKey::Builtin(BuiltinCodeTheme::AtomOneDark)
-        } else {
-            CodeThemeKey::Builtin(base.default_code_theme())
-        }
-    });
 
     let label_en = name.unwrap_or_else(|| stem.to_owned());
     let label_zh = name_zh.unwrap_or_else(|| label_en.clone());
@@ -1440,13 +1369,12 @@ fn parse_custom_theme(stem: &str, text: &str) -> Option<ThemeEntry> {
         is_dark: actual_is_dark,
         is_custom: true,
         default_code_theme,
-        has_code_overrides,
         spec,
     })
 }
 
-fn parse_custom_code_theme(stem: &str, text: &str) -> Option<CodeThemeEntry> {
-    let mut base = BuiltinCodeTheme::AtomOneDark;
+pub(crate) fn parse_custom_code_theme(stem: &str, text: &str) -> Option<CodeThemeEntry> {
+    let mut base = None;
     let mut name: Option<String> = None;
     let mut name_zh: Option<String> = None;
     let mut author: Option<String> = None;
@@ -1465,7 +1393,7 @@ fn parse_custom_code_theme(stem: &str, text: &str) -> Option<CodeThemeEntry> {
         match key.to_ascii_lowercase().as_str() {
             "base" => {
                 if let Some(b) = BuiltinCodeTheme::from_id_str(val) {
-                    base = b;
+                    base = Some(b);
                 }
             }
             "name" | "name_en" => {
@@ -1487,7 +1415,9 @@ fn parse_custom_code_theme(stem: &str, text: &str) -> Option<CodeThemeEntry> {
         }
     }
 
-    let mut palette = base.palette();
+    let mut valid = base.is_some() || name.is_some() || name_zh.is_some();
+    let mut palette = base.unwrap_or(BuiltinCodeTheme::AtomOneDark).palette();
+    let mut selection = None;
     for (key, val) in overrides {
         let Some(color) = parse_hex_color(val) else {
             continue;
@@ -1502,7 +1432,7 @@ fn parse_custom_code_theme(stem: &str, text: &str) -> Option<CodeThemeEntry> {
             "foreground" | "plain" | "code_fg" => palette.foreground = color,
             "header_fg" => palette.header_fg = color,
             "line_number" => palette.line_number = color,
-            "selection" => palette.selection = color.alpha(if palette.is_dark { 0.45 } else { 0.2 }),
+            "selection" => selection = Some(color),
             "caret" => palette.caret = color,
             "copy_bg" => palette.copy_bg = color,
             "copy_hover_bg" => palette.copy_hover_bg = color,
@@ -1518,8 +1448,15 @@ fn parse_custom_code_theme(stem: &str, text: &str) -> Option<CodeThemeEntry> {
             "constant" | "code_constant" => palette.constant = color,
             "property" | "code_property" => palette.property = color,
             "punct" | "punctuation" | "code_punct" => palette.punct = color,
-            _ => {}
+            _ => continue,
         }
+        valid = true;
+    }
+    if !valid {
+        return None;
+    }
+    if let Some(color) = selection {
+        palette.selection = color.alpha(if palette.is_dark { 0.45 } else { 0.2 });
     }
 
     let label_en = name.unwrap_or_else(|| stem.to_owned());
@@ -1627,7 +1564,7 @@ mod tests {
             accent = #2f9e6f
             invalid_color = not-hex
         "#;
-        let entry = parse_custom_theme("my-mint", content).expect("custom theme parses");
+        let entry = parse_custom_theme("my-mint", content, &ThemeRegistry::new()).expect("custom theme parses");
         assert_eq!(entry.name_en, "My Mint");
         assert!(!entry.is_dark);
         assert_eq!(entry.spec.heading_style, HeadingStyle::Clean);
@@ -1740,13 +1677,58 @@ name = Mint Sample # display name
 base = vue                # paper | ivory | vue | graphite | vue-dark | midnight
 accent = #2f9e6f          # primary accent
 ";
-        let entry = parse_custom_theme("mint", src).unwrap();
+        let entry = parse_custom_theme("mint", src, &ThemeRegistry::new()).unwrap();
         assert_eq!(entry.name_en, "Mint Sample");
         assert!(!entry.is_dark);
         assert_eq!(entry.spec.ui.background, BuiltinTheme::Vue.spec().ui.background);
 
         let dark_src = "base = paper\nbackground = #1a1b26 ; dark override\n";
-        let dark_entry = parse_custom_theme("night", dark_src).unwrap();
+        let dark_entry = parse_custom_theme("night", dark_src, &ThemeRegistry::new()).unwrap();
         assert!(dark_entry.is_dark);
+    }
+
+    /// 页面继承基础方案，明确指定的代码主题优先于页面底色，局部颜色最后生效。
+    #[test]
+    fn custom_page_merges_default_code_theme_before_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ThemeRegistry::new();
+        for base in BuiltinTheme::ALL {
+            let entry = parse_custom_theme("test", &format!("base = {}", base.id_str()), &registry).unwrap();
+            assert_eq!(entry.spec.code, base.spec().code);
+            assert_eq!(entry.default_code_theme, CodeThemeKey::Builtin(base.default_code_theme()));
+        }
+        std::fs::create_dir(dir.path().join("code")).unwrap();
+        std::fs::write(dir.path().join("code/nord.code-theme"), "name = Old").unwrap();
+        std::fs::write(dir.path().join("nord.code-theme"), "name = Nord\nbase = dracula\nnumber = #112233").unwrap();
+        std::fs::write(dir.path().join("mint.theme"), "code_keyword = #123456\nbase = paper\ndefault_code_theme = custom:nord").unwrap();
+        assert_eq!(registry.reload_custom_themes(dir.path()), 2);
+        let light = ThemeKey::Custom("mint".to_owned());
+        let dark = ThemeKey::Builtin(BuiltinTheme::Graphite);
+        let missing = CodeThemeKey::Custom("removed".to_owned());
+        for key in [&CodeThemeKey::FollowPage, &missing] {
+            let spec = registry.resolve_active_with_code(&light, &dark, key, &CodeThemeKey::FollowPage, AppearanceMode::System, false);
+            assert_eq!(spec.code, CodePalette { keyword: Color::hex(0x123456), number: Color::hex(0x112233), ..dracula_palette() });
+            assert_eq!(registry.effective_code_theme_name(key, registry.resolve_page(&light, BuiltinTheme::Paper), Locale::En), "Nord");
+        }
+        let explicit = CodeThemeKey::Builtin(BuiltinCodeTheme::OneLight);
+        let spec = registry.resolve_active_with_code(&light, &dark, &explicit, &CodeThemeKey::FollowPage, AppearanceMode::Light, false);
+        assert_eq!(spec.code, one_light_palette());
+        std::fs::remove_file(dir.path().join("code/nord.code-theme")).unwrap();
+        std::fs::remove_file(dir.path().join("nord.code-theme")).unwrap();
+        assert_eq!(registry.reload_custom_themes(dir.path()), 1);
+        assert_eq!(registry.effective_code_theme_name(&missing, registry.resolve_page(&light, BuiltinTheme::Paper), Locale::En), "GitHub Light");
+        assert_eq!(registry.find(&light).unwrap().spec.code, CodePalette { keyword: Color::hex(0x123456), ..github_light_palette() });
+        let dark_page = registry.resolve_page(&ThemeKey::Custom("removed".to_owned()), BuiltinTheme::Graphite);
+        assert_eq!(dark_page.spec.code, atom_one_dark_palette());
+        assert_eq!(registry.effective_code_theme_name(&missing, dark_page, Locale::En), "Atom One Dark");
+    }
+
+    /// 选区透明度取决于最终背景色，与配置顺序无关。
+    #[test]
+    fn custom_code_selection_uses_final_background() {
+        let first = parse_custom_code_theme("test", "selection = #123456\nbackground = #ffffff").unwrap();
+        let last = parse_custom_code_theme("test", "background = #ffffff\nselection = #123456").unwrap();
+        assert_eq!(first.palette.selection, last.palette.selection);
+        assert_eq!(first.palette.selection, Color::hex(0x123456).alpha(0.2));
     }
 }

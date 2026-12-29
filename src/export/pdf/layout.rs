@@ -17,7 +17,7 @@ use crate::mermaid::{
     FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage, compute_flow_layers,
 };
 use crate::syntax::{HighlightState, highlight_line_stateful, token_color_with_palette};
-use crate::theme::{CodeBlockStyle, HeadingStyle, ThemeSpec, callout_accent_color};
+use crate::theme::{CodeBlockStyle, HeadingStyle, QuoteStyle, ThemeSpec, callout_accent_color};
 
 use super::{
     ExportImageCache, LinkDest, PdfOp, PdfPlan, PlannedBookmark, PlannedLink, PlannedPage,
@@ -754,9 +754,9 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         let lh = CODE_FONT_SIZE * 1.5;
 
         let raw_code = code.strip_suffix('\n').unwrap_or(code);
-        let raw_lines: Vec<&str> = raw_code.split('\n').collect();
+        let raw_lines = raw_code.split('\n');
         let ln_gutter_w = if show_ln {
-            let digits = raw_lines.len().max(1).to_string().len().max(2);
+            let digits = raw_lines.clone().count().to_string().len().max(2);
             let sample = "8".repeat(digits);
             (self.measurer.measure_text(FontStyle::Mono, &sample, 7.6) + 12.0).max(22.0)
         } else {
@@ -768,16 +768,16 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         // Pre-wrap code lines with stateful syntax highlighting tokens preserved.
         let mut visual_lines: Vec<CodeVisualLine> = Vec::new();
         let mut state = HighlightState::default();
-        for (line_idx, raw_line) in raw_lines.iter().enumerate() {
-            let expanded = raw_line.replace('\t', "    ");
-            let segments: Vec<(String, Color)> = if lang.is_empty() || expanded.is_empty() {
-                vec![(expanded, self.theme.code.foreground)]
+        for (line_idx, raw_line) in raw_lines.enumerate() {
+            let expanded = if raw_line.contains('\t') { Cow::Owned(raw_line.replace('\t', "    ")) } else { Cow::Borrowed(raw_line) };
+            let segments: Vec<(&str, Color)> = if lang.is_empty() || expanded.is_empty() {
+                vec![(&expanded, self.theme.code.foreground)]
             } else {
                 highlight_line_stateful(lang, &expanded, &mut state)
                     .into_iter()
                     .map(|tok| {
                         let color = token_color_with_palette(tok.kind, self.theme.code);
-                        (expanded[tok.range].to_owned(), color)
+                        (&expanded[tok.range], color)
                     })
                     .collect()
             };
@@ -802,6 +802,7 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         let (asc, _) = self.measurer.metrics(FontStyle::Mono, CODE_FONT_SIZE);
         let mut idx = 0usize;
         let total = visual_lines.len();
+        let mut visual_lines = visual_lines.into_iter();
 
         while idx < total {
             let is_first = idx == 0;
@@ -900,7 +901,7 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
             });
 
             let mut cy = top + top_chrome;
-            for (line_num, line) in &visual_lines[idx..idx + fit] {
+            for (line_num, line) in visual_lines.by_ref().take(fit) {
                 let baseline = cy + asc + (lh - CODE_FONT_SIZE) * 0.2;
                 if show_ln && let Some(n) = line_num {
                     let n_str = format!("{n}");
@@ -920,12 +921,12 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
                         self.cur_ops.push(PdfOp::Text {
                             x: cx,
                             baseline_y: baseline,
-                            text: seg_text.clone(),
+                            text: seg_text,
                             style: FontStyle::Mono,
                             font_size: CODE_FONT_SIZE,
-                            color: *seg_color,
+                            color: seg_color,
                         });
-                        cx += *seg_w;
+                        cx += seg_w;
                     }
                 }
                 cy += lh;
@@ -1178,15 +1179,26 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
                 self.max_y()
             };
             if y1 > y0 {
-                let op = PdfOp::FillRect {
+                let mut ops = Vec::new();
+                if self.theme.quote_style == QuoteStyle::Tinted {
+                    ops.push(PdfOp::FillRect {
+                        x: bar_x,
+                        y: y0,
+                        w: max_w,
+                        h: y1 - y0,
+                        radius: 3.0,
+                        color: self.theme.quote_bg,
+                    });
+                }
+                ops.push(PdfOp::FillRect {
                     x: bar_x,
                     y: y0,
                     w: 2.4,
                     h: y1 - y0,
                     radius: 1.0,
                     color: bar_color,
-                };
-                self.prepend_page_bg_ops(p, vec![op]);
+                });
+                self.prepend_page_bg_ops(p, ops);
             }
         }
         self.y += 4.0;
@@ -2365,7 +2377,7 @@ fn links_eq(a: &Option<LinkDest>, b: &Option<LinkDest>) -> bool {
 
 fn wrap_code_segments(
     measurer: &mut FontMeasurer<'_>,
-    segments: &[(String, Color)],
+    segments: &[(&str, Color)],
     max_w: f32,
     font_size: f32,
 ) -> Vec<Vec<(String, Color, f32)>> {
@@ -3036,5 +3048,49 @@ mod tests {
             matches!(&l.target, LinkDest::InternalAnchor(slug) if plan.anchors.contains_key(slug))
         });
         assert!(has_internal_link, "percent-encoded CJK anchor should resolve to heading anchor");
+    }
+
+    /// 验证跨页引用按主题绘制底色，正式纸张仅保留竖线。
+    #[test]
+    fn quote_background_follows_theme_across_pages() {
+        let opts = ExportOptions {
+            theme_spec: BuiltinTheme::Vue.spec(),
+            ..ExportOptions::default()
+        };
+        let plan = plan_for(&"> 引用\n>\n".repeat(80), &opts);
+        assert!(plan.pages.len() > 1);
+        for page in &plan.pages {
+            assert!(matches!(page.bg_ops.as_slice(), [
+                PdfOp::FillRect { color: bg, .. },
+                PdfOp::FillRect { color: bar, .. }
+            ] if *bg == opts.theme_spec.quote_bg && *bar == opts.theme_spec.quote_bar));
+        }
+        let formal = plan_for("> 引用\n", &ExportOptions::default());
+        assert_eq!(formal.pages[0].bg_ops.len(), 1);
+    }
+
+    /// 验证代码块分页时每个逻辑行只输出一次，且制表符照常展开。
+    #[test]
+    fn numbered_code_preserves_lines_across_pages() {
+        let md = format!("```rust\n{}```\n", "\tlet x = 1;\n".repeat(100));
+        let opts = ExportOptions {
+            code_line_numbers: true,
+            ..ExportOptions::default()
+        };
+        let plan = plan_for(&md, &opts);
+        assert!(plan.pages.len() > 1);
+        let mut text = String::new();
+        let mut expected = String::new();
+        for page in &plan.pages {
+            for op in &page.ops {
+                if let PdfOp::Text { text: segment, style: FontStyle::Mono, .. } = op {
+                    text.push_str(segment);
+                }
+            }
+        }
+        for n in 1..=100 {
+            expected.push_str(&format!("{n}    let x = 1;"));
+        }
+        assert_eq!(text, expected);
     }
 }

@@ -22,7 +22,7 @@ use crate::images::percent_decode;
 use crate::macos_menu::{NativeMenu, NativeMenuState};
 use crate::session::{AppView, DocumentSession, TabItemView, TabManager, TabSession};
 use crate::theme::{
-    AppearanceMode, BuiltinTheme, CodeBlockStyle, CodeThemeKey, ThemeKey, ThemeRegistry, ThemeSpec,
+    AppearanceMode, BuiltinTheme, CodeBlockStyle, ThemeKey, ThemeRegistry, ThemeSpec,
     formal_paper_spec,
 };
 use crate::ui::find_bar::{FindState, show_find_bar};
@@ -532,97 +532,37 @@ impl VellirApp {
         }
     }
 
-    /// Copies user-selected `.theme` / `.code-theme` packages into the local themes directory,
-    /// reloads the registry, and immediately activates the imported theme.
-    fn import_theme_files(&mut self, paths: &[PathBuf], ui: &mut Ui<'_>) {
-        let Some(dir) = AppConfig::themes_dir() else {
-            return;
-        };
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.set_notice(
-                format!("{}{err}", self.config.locale.strings().err_fs_op_failed),
-                NoticeKind::Error,
-            );
-            return;
+    /// 先解析选中的主题，再原子写入并刷新注册表，沿用菜单的主题切换命令。
+    fn import_theme_file(&mut self, src: &Path, dir: &Path) -> std::io::Result<Command> {
+        use std::io::ErrorKind;
+
+        let stem = src.file_stem().and_then(|s| s.to_str()).ok_or(ErrorKind::InvalidInput)?;
+        let ext = src.extension().and_then(|s| s.to_str()).ok_or(ErrorKind::InvalidInput)?;
+        let text = std::fs::read_to_string(src)?;
+        let command = if ext.eq_ignore_ascii_case("theme") {
+            crate::theme::parse_custom_theme(stem, &text, &self.themes).map(|entry| Command::SelectTheme(entry.key))
+        } else if ext.eq_ignore_ascii_case("code-theme") {
+            crate::theme::parse_custom_code_theme(stem, &text).map(|entry| Command::SelectCodeTheme(entry.key))
+        } else {
+            None
+        }.ok_or(ErrorKind::InvalidData)?;
+
+        let dst = dir.join(src.file_name().ok_or(ErrorKind::InvalidInput)?);
+        if src != dst {
+            std::fs::create_dir_all(dir)?;
+            atomic_write_file(&dst, text.as_bytes())?;
         }
-        let mut last_page_stem: Option<String> = None;
-        let mut last_code_stem: Option<String> = None;
-        let mut imported_name: Option<String> = None;
-        for src in paths {
-            let Some(ext) = src.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            let is_page = ext.eq_ignore_ascii_case("theme");
-            let is_code = ext.eq_ignore_ascii_case("code-theme");
-            if !is_page && !is_code {
-                continue;
-            }
-            let Some(file_name) = src.file_name() else {
-                continue;
-            };
-            let Some(stem) = src.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let dst = dir.join(file_name);
-            if let Err(err) = std::fs::copy(src, &dst) {
-                self.set_notice(
-                    format!("{}{err}", self.config.locale.strings().err_fs_op_failed),
-                    NoticeKind::Error,
-                );
-                return;
-            }
-            if is_page {
-                last_page_stem = Some(stem.to_owned());
-            } else {
-                last_code_stem = Some(stem.to_owned());
-            }
-            imported_name = Some(stem.to_owned());
-        }
-        let Some(name) = imported_name else {
-            return;
-        };
-        self.themes.reload_custom_themes(&dir);
+        self.themes.reload_custom_themes(dir);
         #[cfg(target_os = "macos")]
         {
             self.themes_rev = self.themes_rev.wrapping_add(1);
         }
-        if let Some(stem) = last_page_stem {
-            let key = ThemeKey::Custom(stem);
-            if let Some(entry) = self.themes.find(&key) {
-                let currently_dark = self.active_spec.ui.is_dark();
-                if entry.is_dark {
-                    self.config.dark_theme = key;
-                    if !currently_dark {
-                        self.config.appearance = AppearanceMode::Dark;
-                        ui.set_appearance(AppearanceMode::Dark.to_cpui());
-                    }
-                } else {
-                    self.config.light_theme = key;
-                    if currently_dark {
-                        self.config.appearance = AppearanceMode::Light;
-                        ui.set_appearance(AppearanceMode::Light.to_cpui());
-                    }
-                }
-            }
-        }
-        if let Some(stem) = last_code_stem {
-            let key = CodeThemeKey::Custom(stem);
-            if self.themes.find_code(&key).is_some() {
-                if self.active_spec.ui.is_dark() {
-                    self.config.dark_code_theme = key;
-                } else {
-                    self.config.light_code_theme = key;
-                }
-            }
-        }
-        self.config.save();
         self.theme_rev = self.theme_rev.wrapping_add(1);
-        self.sync_cpui_themes(ui);
-        self.sync_theme(ui);
-        self.set_notice(
-            format!("{}{name}", self.config.locale.strings().notice_theme_imported),
-            NoticeKind::Success,
-        );
+        match &command {
+            Command::SelectTheme(key) if self.themes.find(key).is_some() => Ok(command),
+            Command::SelectCodeTheme(key) if self.themes.find_code(key).is_some() => Ok(command),
+            _ => Err(ErrorKind::NotFound.into()),
+        }
     }
 
     fn sync_editor_paths(&mut self) {
@@ -2029,8 +1969,8 @@ impl VellirApp {
             let message = if self.config.locale == crate::i18n::Locale::ZhCn { "无法打开系统文件对话框" } else { "The system file dialog is unavailable" };
             self.set_notice(message.to_owned(), NoticeKind::Error);
         }
-        let import_theme_paths = match import_theme {
-            Some(FileDialogOutcome::Chosen(paths)) => Some(paths.to_vec()),
+        let import_theme_path = match import_theme {
+            Some(FileDialogOutcome::Chosen(paths)) => paths.first().cloned(),
             _ => None,
         };
         if let Some(FileDialogOutcome::Chosen(paths)) = open {
@@ -2050,8 +1990,24 @@ impl VellirApp {
             FileDialogOutcome::Chosen(paths) => Some(paths.to_vec()),
             _ => None,
         });
-        if let Some(paths) = import_theme_paths {
-            self.import_theme_files(&paths, ui);
+        if let Some(path) = import_theme_path {
+            #[cfg(windows)]
+            if !self.allow_local_path(&path) {
+                return;
+            }
+            let s = self.config.locale.strings();
+            let result = AppConfig::themes_dir().ok_or(std::io::ErrorKind::NotFound.into()).and_then(|dir| self.import_theme_file(&path, &dir));
+            match result {
+                Ok(command) => {
+                    if matches!(command, Command::SelectCodeTheme(_)) {
+                        self.sync_cpui_themes(ui);
+                    }
+                    self.dispatch(command, ui);
+                    let name = path.file_stem().expect("导入时已解析主题文件名").to_string_lossy();
+                    self.set_notice(format!("{}{name}", s.notice_theme_imported), NoticeKind::Success);
+                }
+                Err(err) => self.set_notice(format!("{}{err}", s.err_fs_op_failed), NoticeKind::Error),
+            }
         }
         if let Some(outcome) = save_paths {
             let target = self.save_dialog_tab.take();
@@ -2562,30 +2518,14 @@ impl App for VellirApp {
         let active_is_dark = active_spec.ui.is_dark();
         let (active_theme_label, active_code_label) =
             if self.export_dialog.trigger || ui.is_dialog_open("export_dialog") {
-                let (active_theme_key, active_code_key) = if active_is_dark {
-                    (&self.config.dark_theme, &self.config.dark_code_theme)
+                let (page, code_key) = if active_is_dark {
+                    (self.themes.resolve_page(&self.config.dark_theme, BuiltinTheme::Graphite), &self.config.dark_code_theme)
                 } else {
-                    (&self.config.light_theme, &self.config.light_code_theme)
+                    (self.themes.resolve_page(&self.config.light_theme, BuiltinTheme::Paper), &self.config.light_code_theme)
                 };
-                let page_lbl = self
-                    .themes
-                    .find(active_theme_key)
-                    .map(|e| e.display_name(locale).to_owned())
-                    .unwrap_or_else(|| {
-                        if active_is_dark {
-                            BuiltinTheme::Graphite.label(locale).to_owned()
-                        } else {
-                            BuiltinTheme::Paper.label(locale).to_owned()
-                        }
-                    });
-                let code_lbl = self.themes.effective_code_theme_name(
-                    active_code_key,
-                    active_theme_key,
-                    locale,
-                );
-                (page_lbl, code_lbl)
+                (page.display_name(locale), self.themes.effective_code_theme_name(code_key, page, locale))
             } else {
-                (String::new(), String::new())
+                ("", "")
             };
 
         let appearance_props = AppearanceDialogProps {
@@ -2722,8 +2662,8 @@ impl App for VellirApp {
                 ui,
                 &mut self.export_dialog,
                 locale,
-                &active_theme_label,
-                &active_code_label,
+                active_theme_label,
+                active_code_label,
                 active_is_dark,
             );
             export_complete_decision =
@@ -3006,7 +2946,10 @@ impl App for VellirApp {
                 has_document: self.view == AppView::Editor,
                 can_show_sidebar,
                 appearance: self.config.appearance,
-                active_theme_idx: self.themes.index_of(active_key),
+                active_theme_idx: self.themes.index_of(active_key).or_else(|| {
+                    let fallback = if self.active_spec.ui.is_dark() { BuiltinTheme::Graphite } else { BuiltinTheme::Paper };
+                    self.themes.index_of(&ThemeKey::Builtin(fallback))
+                }),
                 active_code_theme_idx: self.themes.code_index_of(active_code_key),
                 mode: self.editor.mode,
                 show_sidebar: show_sidebar_now,
@@ -3141,6 +3084,7 @@ fn is_supported_dropped_image(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::editor::EditorMode;
+    use crate::theme::CodeThemeKey;
 
     fn test_app() -> VellirApp {
         VellirApp::with_config_and_path(AppConfig::default(), ThemeRegistry::default(), None)
@@ -4189,5 +4133,31 @@ mod tests {
         );
         assert!(dark_spec.ui.is_dark());
         assert_eq!(dark_spec.code, crate::theme::dracula_palette());
+    }
+
+    /// 已安装主题可以直接选用，无法解析的同名导入不能破坏原文件或当前注册表。
+    #[test]
+    fn theme_import_preserves_installed_files_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let themes = dir.path().join("themes");
+        let mut app = test_app();
+        for (file, command) in [
+            ("my.theme", Command::SelectTheme(ThemeKey::Custom("my".to_owned()))),
+            ("my.code-theme", Command::SelectCodeTheme(CodeThemeKey::Custom("my".to_owned()))),
+        ] {
+            let src = dir.path().join(file);
+            let dst = themes.join(file);
+            let original = "name = 自定义\n";
+            std::fs::write(&src, original).unwrap();
+            assert_eq!(app.import_theme_file(&src, &themes).unwrap(), command);
+            assert_eq!(app.import_theme_file(&dst, &themes).unwrap(), command);
+            let before = app.theme_rev;
+            for bytes in [b"unknown = none".as_slice(), b"\xff\xfe"] {
+                std::fs::write(&src, bytes).unwrap();
+                assert_eq!(app.import_theme_file(&src, &themes).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(std::fs::read_to_string(&dst).unwrap(), original);
+                assert_eq!(app.theme_rev, before);
+            }
+        }
     }
 }

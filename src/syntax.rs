@@ -237,6 +237,7 @@ pub fn highlight_line_stateful(
                 while i < len && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
+                push_token(&mut tokens, end..i, TokenKind::Plain);
                 if i < len && bytes[i] == b'<' {
                     let s = i;
                     let close = line[i..].find('>').map_or(len, |r| i + r + 1);
@@ -1205,6 +1206,14 @@ fn is_builtin_type(lang: Lang, w: &str) -> bool {
     }
 }
 
+/// 排版只需要下一行的词法状态，跳过没有跨行标记的普通代码行。
+pub fn advance_highlight_state(lang: &str, line: &str, state: &mut HighlightState) {
+    if *state == HighlightState::Normal && !line.contains("/*") && !line.contains('`') && !line.contains("<!--") && !line.contains("\"\"\"") && !line.contains("'''") {
+        return;
+    }
+    highlight_line_stateful(lang, line, state);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1282,5 +1291,14 @@ mod tests {
         let toml = "[dependencies]";
         let tt = highlight_line("toml", toml);
         assert!(tt.iter().any(|t| t.kind == TokenKind::TypeName && &toml[t.range.clone()] == "dependencies"));
+    }
+
+    /// 高亮分段拼回原文时应保留预处理指令后的空白。
+    #[test]
+    fn include_preserves_spacing() {
+        for line in ["#include   <iostream>", "  # include\t\"标题.h\"", "#include  "] {
+            let tokens = highlight_line("cpp", line);
+            assert_eq!(tokens.iter().map(|t| &line[t.range.clone()]).collect::<String>(), line);
+        }
     }
 }
