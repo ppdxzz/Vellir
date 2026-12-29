@@ -21,6 +21,8 @@ pub struct NativeMenuState {
     pub can_show_sidebar: bool,
     pub appearance: AppearanceMode,
     pub active_theme_idx: Option<usize>,
+    /// `None` means "Follow Page Default", `Some(idx)` indexes into `ThemeRegistry::code_entries()`.
+    pub active_code_theme_idx: Option<usize>,
     pub mode: EditorMode,
     pub show_sidebar: bool,
     pub focus_mode: bool,
@@ -52,7 +54,7 @@ mod imp {
     use crate::command::Command;
     use crate::editor::EditorMode;
     use crate::i18n::Locale;
-    use crate::theme::{AppearanceMode, ColumnWidth, LineSpacing, ThemeRegistry};
+    use crate::theme::{AppearanceMode, CodeThemeKey, ColumnWidth, LineSpacing, ThemeRegistry};
     use crate::update::UpdateCheckInterval;
 
     struct Bridge {
@@ -112,6 +114,8 @@ mod imp {
         spacing_items: [(LineSpacing, Retained<NSMenuItem>); 3],
         appearance_auto_item: Retained<NSMenuItem>,
         theme_items: Vec<(usize, Retained<NSMenuItem>)>,
+        code_follow_item: Retained<NSMenuItem>,
+        code_theme_items: Vec<(usize, Retained<NSMenuItem>)>,
         back: Retained<NSMenuItem>,
         forward: Retained<NSMenuItem>,
         update_interval_items: [(UpdateCheckInterval, Retained<NSMenuItem>); 3],
@@ -705,6 +709,38 @@ mod imp {
             }
 
             theme_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let code_menu = new_submenu(mtm, if zh { "代码主题" } else { "Code Theme" });
+            let code_follow_item = make_cmd(
+                s.code_theme_follow_page,
+                "",
+                None,
+                Command::SelectCodeTheme(CodeThemeKey::FollowPage),
+                false,
+            );
+            code_menu.addItem(&code_follow_item);
+            code_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let mut code_theme_items: Vec<(usize, Retained<NSMenuItem>)> = Vec::new();
+            for (idx, centry) in themes.code_entries().iter().enumerate() {
+                let item = make_cmd(
+                    centry.display_name(locale),
+                    "",
+                    None,
+                    Command::SelectCodeTheme(centry.key.clone()),
+                    false,
+                );
+                code_menu.addItem(&item);
+                code_theme_items.push((idx, item));
+            }
+            attach_submenu(mtm, &theme_menu, &code_menu);
+
+            theme_menu.addItem(&NSMenuItem::separatorItem(mtm));
+            theme_menu.addItem(&make_cmd(
+                if zh { "导入主题样式包…" } else { "Import Theme Package…" },
+                "",
+                None,
+                Command::ImportThemeDialog,
+                false,
+            ));
             theme_menu.addItem(&make_cmd(
                 if zh { "刷新自定义主题" } else { "Refresh Custom Themes" },
                 "",
@@ -809,6 +845,8 @@ mod imp {
                 ],
                 appearance_auto_item,
                 theme_items,
+                code_follow_item,
+                code_theme_items,
                 back,
                 forward,
                 update_interval_items: [
@@ -849,6 +887,10 @@ mod imp {
                 );
                 for (idx, item) in &h.theme_items {
                     set_checked(item, state.active_theme_idx == Some(*idx));
+                }
+                set_checked(&h.code_follow_item, state.active_code_theme_idx.is_none());
+                for (idx, item) in &h.code_theme_items {
+                    set_checked(item, state.active_code_theme_idx == Some(*idx));
                 }
                 for (interval, item) in &h.update_interval_items {
                     set_checked(item, *interval == state.update_check);

@@ -16,8 +16,8 @@ use crate::math::{MathNode, format_latex_inline, parse_display_math};
 use crate::mermaid::{
     FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage, compute_flow_layers,
 };
-use crate::syntax::{highlight_line, token_color_with_palette};
-use crate::theme::{ThemeSpec, callout_accent_color};
+use crate::syntax::{HighlightState, highlight_line_stateful, token_color_with_palette};
+use crate::theme::{CodeBlockStyle, HeadingStyle, ThemeSpec, callout_accent_color};
 
 use super::{
     ExportImageCache, LinkDest, PdfOp, PdfPlan, PlannedBookmark, PlannedLink, PlannedPage,
@@ -594,17 +594,29 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
         max_w: f32,
         next_block: Option<&Block>,
     ) {
-        let (font_size, top_gap, bottom_gap, has_rule) = match level {
-            1 => (19.5, 16.0, 9.0, true),
-            2 => (15.0, 14.0, 7.0, true),
-            3 => (12.5, 11.0, 5.5, false),
-            4 => (11.2, 9.0, 4.5, false),
-            _ => (10.5, 8.0, 4.0, false),
+        let (font_size, top_gap, bottom_gap) = match level {
+            1 => (19.5, 16.0, 9.0),
+            2 => (15.0, 14.0, 7.0),
+            3 => (12.5, 11.0, 5.5),
+            4 => (11.2, 9.0, 4.5),
+            _ => (10.5, 8.0, 4.0),
+        };
+        let has_rule = match self.theme.heading_style {
+            HeadingStyle::Rule => level <= 2,
+            HeadingStyle::Bar => level == 1,
+            HeadingStyle::Clean => false,
+        };
+        let has_left_bar = self.theme.heading_style == HeadingStyle::Bar && level == 2;
+        let text_x = if has_left_bar { x + 8.0 } else { x };
+        let text_w = if has_left_bar {
+            (max_w - 8.0).max(60.0)
+        } else {
+            max_w
         };
         let top_space = if self.at_page_top() { 0.0 } else { top_gap };
         let lines = self.wrap_inlines(
             runs,
-            max_w,
+            text_w,
             font_size,
             true,
             self.theme.heading,
@@ -641,8 +653,20 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
             self.cur_section = Some(plain);
         }
 
+        if has_left_bar {
+            let bar_h = (text_h * 0.72).max(11.0);
+            let bar_y = self.y + (text_h - bar_h) * 0.4;
+            self.cur_ops.push(PdfOp::FillRect {
+                x,
+                y: bar_y,
+                w: 2.8,
+                h: bar_h,
+                radius: 1.4,
+                color: self.theme.ui.accent,
+            });
+        }
         for line in &lines {
-            self.emit_wrapped_line(line, x, max_w, TableAlign::Left);
+            self.emit_wrapped_line(line, text_x, text_w, TableAlign::Left);
             self.y += line.height;
         }
         if has_rule {
@@ -723,39 +747,58 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
     }
 
     fn layout_code_block(&mut self, lang: &str, code: &str, x: f32, max_w: f32) {
-        let pad_x = 10.0;
-        let pad_y = 8.0;
-        let lh = CODE_FONT_SIZE * 1.48;
-        let inner_w = (max_w - pad_x * 2.0).max(60.0);
+        let is_mac = self.opts.code_block_style == CodeBlockStyle::MacWindow;
+        let show_ln = self.opts.code_line_numbers;
+        let pad_x = 11.0;
+        let pad_y = 8.5;
+        let lh = CODE_FONT_SIZE * 1.5;
 
-        // Pre-wrap code lines with syntax highlighting tokens preserved.
-        let mut visual_lines: Vec<Vec<(String, Color, f32)>> = Vec::new();
         let raw_code = code.strip_suffix('\n').unwrap_or(code);
-        for raw_line in raw_code.split('\n') {
+        let raw_lines: Vec<&str> = raw_code.split('\n').collect();
+        let ln_gutter_w = if show_ln {
+            let digits = raw_lines.len().max(1).to_string().len().max(2);
+            let sample = "8".repeat(digits);
+            (self.measurer.measure_text(FontStyle::Mono, &sample, 7.6) + 12.0).max(22.0)
+        } else {
+            0.0
+        };
+        let inner_w = (max_w - pad_x * 2.0 - ln_gutter_w).max(60.0);
+
+        type CodeVisualLine = (Option<usize>, Vec<(String, Color, f32)>);
+        // Pre-wrap code lines with stateful syntax highlighting tokens preserved.
+        let mut visual_lines: Vec<CodeVisualLine> = Vec::new();
+        let mut state = HighlightState::default();
+        for (line_idx, raw_line) in raw_lines.iter().enumerate() {
             let expanded = raw_line.replace('\t', "    ");
             let segments: Vec<(String, Color)> = if lang.is_empty() || expanded.is_empty() {
-                vec![(expanded, self.theme.ui.foreground)]
+                vec![(expanded, self.theme.code.foreground)]
             } else {
-                highlight_line(lang, &expanded)
+                highlight_line_stateful(lang, &expanded, &mut state)
                     .into_iter()
                     .map(|tok| {
-                        let color = token_color_with_palette(
-                            tok.kind,
-                            self.theme.code,
-                            self.theme.ui.foreground,
-                        );
+                        let color = token_color_with_palette(tok.kind, self.theme.code);
                         (expanded[tok.range].to_owned(), color)
                     })
                     .collect()
             };
             let wrapped = wrap_code_segments(self.measurer, &segments, inner_w, CODE_FONT_SIZE);
-            visual_lines.extend(wrapped);
+            for (sub, segs) in wrapped.into_iter().enumerate() {
+                visual_lines.push((if sub == 0 { Some(line_idx + 1) } else { None }, segs));
+            }
         }
         if visual_lines.is_empty() {
-            visual_lines.push(Vec::new());
+            visual_lines.push((Some(1), Vec::new()));
         }
 
-        let header_h = if lang.is_empty() { 0.0 } else { 18.0 };
+        let show_header = is_mac || !lang.is_empty();
+        let header_h = if !show_header {
+            0.0
+        } else if is_mac {
+            21.0
+        } else {
+            18.0
+        };
+        let radius = if is_mac { 6.0 } else { 4.5 };
         let (asc, _) = self.measurer.metrics(FontStyle::Mono, CODE_FONT_SIZE);
         let mut idx = 0usize;
         let total = visual_lines.len();
@@ -780,27 +823,51 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
                 y: top,
                 w: max_w,
                 h: block_h,
-                radius: 4.5,
+                radius,
                 color: self.theme.code.background,
             });
-            if is_first && !lang.is_empty() {
+            if is_first && show_header {
                 self.cur_ops.push(PdfOp::FillTopRoundedRect {
                     x,
                     y: top,
                     w: max_w,
                     h: header_h,
-                    radius: 4.5,
+                    radius,
                     color: self.theme.code.header_bg,
                 });
-                let (h_asc, _) = self.measurer.metrics(FontStyle::MonoBold, 7.6);
-                self.cur_ops.push(PdfOp::Text {
-                    x: x + pad_x,
-                    baseline_y: top + (header_h - 7.6) * 0.5 + h_asc,
-                    text: lang.to_ascii_uppercase(),
-                    style: FontStyle::MonoBold,
-                    font_size: 7.6,
-                    color: self.theme.ui.muted_foreground,
-                });
+                if is_mac {
+                    let dot_d = 6.2;
+                    let dot_y = top + (header_h - dot_d) * 0.5;
+                    for (di, col) in [
+                        Color::hex(0xff5f56),
+                        Color::hex(0xffbd2e),
+                        Color::hex(0x27c93f),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        self.cur_ops.push(PdfOp::FillRect {
+                            x: x + pad_x + di as f32 * 10.5,
+                            y: dot_y,
+                            w: dot_d,
+                            h: dot_d,
+                            radius: dot_d * 0.5,
+                            color: col,
+                        });
+                    }
+                }
+                if !lang.is_empty() {
+                    let (h_asc, _) = self.measurer.metrics(FontStyle::MonoBold, 7.6);
+                    let lang_x = if is_mac { x + pad_x + 38.0 } else { x + pad_x };
+                    self.cur_ops.push(PdfOp::Text {
+                        x: lang_x,
+                        baseline_y: top + (header_h - 7.6) * 0.5 + h_asc,
+                        text: lang.to_ascii_uppercase(),
+                        style: FontStyle::MonoBold,
+                        font_size: 7.6,
+                        color: self.theme.code.header_fg,
+                    });
+                }
                 self.cur_ops.push(PdfOp::Line {
                     x0: x,
                     y0: top + header_h,
@@ -811,20 +878,43 @@ impl<'a, 'f> LayoutCtx<'a, 'f> {
                     dashed: false,
                 });
             }
+            if show_ln {
+                self.cur_ops.push(PdfOp::Line {
+                    x0: x + pad_x + ln_gutter_w - 5.0,
+                    y0: top + if is_first { header_h } else { 0.0 },
+                    x1: x + pad_x + ln_gutter_w - 5.0,
+                    y1: top + block_h,
+                    width: 0.45,
+                    color: self.theme.code.border,
+                    dashed: false,
+                });
+            }
             self.cur_ops.push(PdfOp::StrokeRect {
                 x,
                 y: top,
                 w: max_w,
                 h: block_h,
-                radius: 4.5,
+                radius,
                 width: 0.6,
                 color: self.theme.code.border,
             });
 
             let mut cy = top + top_chrome;
-            for line in &visual_lines[idx..idx + fit] {
-                let mut cx = x + pad_x;
+            for (line_num, line) in &visual_lines[idx..idx + fit] {
                 let baseline = cy + asc + (lh - CODE_FONT_SIZE) * 0.2;
+                if show_ln && let Some(n) = line_num {
+                    let n_str = format!("{n}");
+                    let nw = self.measurer.measure_text(FontStyle::Mono, &n_str, 7.6);
+                    self.cur_ops.push(PdfOp::Text {
+                        x: x + pad_x + ln_gutter_w - 9.0 - nw,
+                        baseline_y: baseline,
+                        text: n_str,
+                        style: FontStyle::Mono,
+                        font_size: 7.6,
+                        color: self.theme.code.line_number,
+                    });
+                }
+                let mut cx = x + pad_x + ln_gutter_w;
                 for (seg_text, seg_color, seg_w) in line {
                     if !seg_text.is_empty() {
                         self.cur_ops.push(PdfOp::Text {

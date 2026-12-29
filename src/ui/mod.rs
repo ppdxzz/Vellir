@@ -13,6 +13,7 @@ mod windows_menu;
 pub const WELCOME_LOGO_TAG: u32 = 2;
 pub const UPDATE_LOGO_TAG: u32 = 3;
 pub const THEME_SWATCH_BASE_TAG: u32 = 100;
+pub const CODE_THEME_SWATCH_BASE_TAG: u32 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {

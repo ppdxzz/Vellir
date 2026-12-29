@@ -9,7 +9,7 @@ use crate::editor::EditorMode;
 use crate::i18n::{Locale, format_ln_col, format_word_stats};
 use crate::session::{AppView, TabItemView};
 use crate::theme::{ThemeSpec, TypographyConfig};
-use crate::ui::overlays::{AppearanceDialogProps, render_appearance_panel_content};
+use crate::ui::overlays::{AppearanceDialogProps, AppearanceTab, render_appearance_panel_content};
 use crate::ui::{NoticeKind, StatusNotice};
 #[cfg(windows)]
 use crate::update::UpdateCheckInterval;
@@ -32,7 +32,12 @@ pub struct ToolbarProps<'a> {
     pub update_check: UpdateCheckInterval,
 }
 
-pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Command>) {
+pub fn show_toolbar(
+    ui: &mut Ui<'_>,
+    props: &ToolbarProps<'_>,
+    appearance_tab: &mut AppearanceTab,
+    out: &mut Vec<Command>,
+) {
     let s = props.locale.strings();
     let in_editor = props.view == AppView::Editor;
     let theme = props.spec.ui;
@@ -182,9 +187,9 @@ pub fn show_toolbar(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Com
     if let Some(trigger) = palette_resp {
         ui.popover(&trigger)
             .align(Align::End)
-            .w(348)
+            .w(372)
             .children(|ui| {
-                render_appearance_panel_content(ui, props.appearance, out);
+                render_appearance_panel_content(ui, props.appearance, appearance_tab, out);
             });
     }
 

@@ -10,7 +10,8 @@ use crate::export::{
 };
 use crate::i18n::Locale;
 use crate::theme::{
-    AppearanceMode, BuiltinTheme, ColumnWidth, LineSpacing, ThemeKey, TypographyConfig,
+    AppearanceMode, BuiltinTheme, CodeBlockStyle, CodeThemeKey, ColumnWidth, LineSpacing, ThemeKey,
+    TypographyConfig,
 };
 use crate::update::{UpdateCheckInterval, normalize_release_version};
 use crate::workspace::atomic_write_file;
@@ -29,6 +30,8 @@ pub struct AppConfig {
     pub appearance: AppearanceMode,
     pub light_theme: ThemeKey,
     pub dark_theme: ThemeKey,
+    pub light_code_theme: CodeThemeKey,
+    pub dark_code_theme: CodeThemeKey,
     pub typography: TypographyConfig,
     pub font_scale: f32,
     pub sidebar_visible: bool,
@@ -47,6 +50,8 @@ impl Default for AppConfig {
             appearance: AppearanceMode::System,
             light_theme: ThemeKey::Builtin(BuiltinTheme::Paper),
             dark_theme: ThemeKey::Builtin(BuiltinTheme::Graphite),
+            light_code_theme: CodeThemeKey::FollowPage,
+            dark_code_theme: CodeThemeKey::FollowPage,
             typography: TypographyConfig::default(),
             font_scale: 1.0,
             sidebar_visible: true,
@@ -161,6 +166,14 @@ impl AppConfig {
         out.push_str(&format!("light_theme = {}\n", self.light_theme.to_config_value()));
         out.push_str(&format!("dark_theme = {}\n", self.dark_theme.to_config_value()));
         out.push_str(&format!(
+            "light_code_theme = {}\n",
+            self.light_code_theme.to_config_value()
+        ));
+        out.push_str(&format!(
+            "dark_code_theme = {}\n",
+            self.dark_code_theme.to_config_value()
+        ));
+        out.push_str(&format!(
             "column_width = {}\n",
             self.typography.column_width.to_config_str()
         ));
@@ -172,6 +185,18 @@ impl AppConfig {
         out.push_str(&format!(
             "typewriter_mode = {}\n",
             self.typography.typewriter_mode
+        ));
+        out.push_str(&format!(
+            "code_block_style = {}\n",
+            self.typography.code_block_style.to_config_str()
+        ));
+        out.push_str(&format!(
+            "code_line_numbers = {}\n",
+            self.typography.code_line_numbers
+        ));
+        out.push_str(&format!(
+            "code_word_wrap = {}\n",
+            self.typography.code_word_wrap
         ));
         out.push_str(&format!("font_scale = {:.2}\n", self.font_scale.clamp(0.8, 1.5)));
         out.push_str(&format!("sidebar_visible = {}\n", self.sidebar_visible));
@@ -234,6 +259,12 @@ impl AppConfig {
                 "dark_theme" => {
                     cfg.dark_theme = ThemeKey::from_config_value(val, BuiltinTheme::Graphite);
                 }
+                "light_code_theme" => {
+                    cfg.light_code_theme = CodeThemeKey::from_config_value(val);
+                }
+                "dark_code_theme" => {
+                    cfg.dark_code_theme = CodeThemeKey::from_config_value(val);
+                }
                 "column_width" => cfg.typography.column_width = ColumnWidth::from_config_str(val),
                 "line_spacing" => cfg.typography.line_spacing = LineSpacing::from_config_str(val),
                 "focus_mode" => {
@@ -244,6 +275,19 @@ impl AppConfig {
                 "typewriter_mode" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.typography.typewriter_mode = b;
+                    }
+                }
+                "code_block_style" => {
+                    cfg.typography.code_block_style = CodeBlockStyle::from_config_str(val);
+                }
+                "code_line_numbers" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.typography.code_line_numbers = b;
+                    }
+                }
+                "code_word_wrap" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.typography.code_word_wrap = b;
                     }
                 }
                 "font_scale" => {
@@ -376,11 +420,16 @@ mod tests {
             appearance: AppearanceMode::Dark,
             light_theme: ThemeKey::Builtin(BuiltinTheme::Vue),
             dark_theme: ThemeKey::Builtin(BuiltinTheme::VueDark),
+            light_code_theme: CodeThemeKey::Builtin(crate::theme::BuiltinCodeTheme::AtomOneDark),
+            dark_code_theme: CodeThemeKey::Builtin(crate::theme::BuiltinCodeTheme::TokyoNight),
             typography: TypographyConfig {
                 column_width: ColumnWidth::Wide,
                 line_spacing: LineSpacing::Relaxed,
                 focus_mode: true,
                 typewriter_mode: false,
+                code_block_style: CodeBlockStyle::Minimal,
+                code_line_numbers: true,
+                code_word_wrap: true,
             },
             font_scale: 1.2,
             export: ExportDialogSettings {
@@ -412,9 +461,20 @@ mod tests {
         assert_eq!(parsed.appearance, AppearanceMode::Dark);
         assert_eq!(parsed.light_theme, ThemeKey::Builtin(BuiltinTheme::Vue));
         assert_eq!(parsed.dark_theme, ThemeKey::Builtin(BuiltinTheme::VueDark));
+        assert_eq!(
+            parsed.light_code_theme,
+            CodeThemeKey::Builtin(crate::theme::BuiltinCodeTheme::AtomOneDark)
+        );
+        assert_eq!(
+            parsed.dark_code_theme,
+            CodeThemeKey::Builtin(crate::theme::BuiltinCodeTheme::TokyoNight)
+        );
         assert_eq!(parsed.typography.column_width, ColumnWidth::Wide);
         assert_eq!(parsed.typography.line_spacing, LineSpacing::Relaxed);
         assert!(parsed.typography.focus_mode);
+        assert_eq!(parsed.typography.code_block_style, CodeBlockStyle::Minimal);
+        assert!(parsed.typography.code_line_numbers);
+        assert!(parsed.typography.code_word_wrap);
         assert_eq!(parsed.export.theme_choice, ExportThemeChoice::FollowCurrent);
         assert_eq!(parsed.export.paper, PaperSize::Letter);
         assert_eq!(parsed.export.margins, PageMargins::Wide);
