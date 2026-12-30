@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "vellir"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "cpui",
  "ed25519-compact",

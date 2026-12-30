@@ -37,7 +37,7 @@
 - **多标签与工作区**：单文稿自动收起标签栏；集可折叠大纲、文件树、跳转历史与覆盖未保存内容的全库检索于一体。
 - **Obsidian 与离线渲染**：原生支持 Frontmatter、Callouts、`[[双链]]`、异步高清贴图（64 MB LRU），内置纯 Rust LaTeX 公式、Mermaid 流程图 / 时序图与常见语言代码高亮。
 - **原生导出与协作安全**：内置纯 Rust 矢量 PDF 引擎（零浏览器依赖，支持纸张/边距、目录页、PDF 书签、跨页重复表头与主题同步）与升级版单文件 HTML（同步主题、内联 Mermaid SVG / MathML 与 Base64 嵌图），搭配应用内导出弹窗；实时监听外改冲突，同目录原子写入并保留 CRLF / LF。
-- **极简主题与双语**：内置 **Paper / Vue / Graphite / Vue Dark** 四套主题，支持浅/深色跟随系统、自定义 `.theme` 及中英双语切换。
+- **极简主题与双语**：内置 **Paper / Ivory / Vue / Graphite / Vue Dark / Midnight** 六套页面主题与六套独立代码主题，支持浅/深色跟随系统、自定义 `.theme` / `.code-theme` 及中英双语切换。
 
 ## 界面预览
 

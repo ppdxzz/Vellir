@@ -37,7 +37,7 @@
 - **Multi-Tab & Workspace**: Auto-collapsing single-file tabs, collapsible outline, file tree CRUD, jump history, and full-text vault search including unsaved edits.
 - **Obsidian & Offline Engine**: Native Frontmatter, Callouts, `[[wikilinks]]`, async Retina images (64 MB LRU), plus pure-Rust LaTeX math, Mermaid flowcharts / sequence diagrams, and built-in code highlighting.
 - **Native Export & File Safety**: Built-in pure-Rust vector PDF engine (zero browser dependency, with paper/margins, TOC, PDF bookmarks, repeated multi-page table headers, and theme sync) & theme-aware standalone HTML (inline Mermaid SVG, MathML & Base64 images) via an in-app export dialog; live disk conflict protection and atomic writes preserving CRLF / LF.
-- **Themes & Bilingual UI**: 4 built-in minimalist themes (**Paper**, **Vue**, **Graphite**, **Vue Dark**), system light/dark auto-switching, custom `.theme` support, and English / Simplified Chinese UI.
+- **Themes & Bilingual UI**: 6 built-in page themes (**Paper**, **Ivory**, **Vue**, **Graphite**, **Vue Dark**, **Midnight**) and 6 decoupled code themes, system light/dark auto-switching, custom `.theme` / `.code-theme` support, and English / Simplified Chinese UI.
 
 ## Screenshots
 

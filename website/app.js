@@ -1,6 +1,6 @@
 (() => {
   const REPO = "ppdxzz/Vellir";
-  const FALLBACK_VERSION = "0.15.0";
+  const FALLBACK_VERSION = "0.16.0";
 
   const PREVIEWS = {
     light: "./assets/preview-light.png",
@@ -49,7 +49,7 @@
       h1_electron: "Electron 编辑器",
       h2_kicker: "OFFLINE ENGINE",
       h2_title: "离线公式、流程图与高亮",
-      h2_desc: "零依赖绘制 LaTeX、Mermaid 流程图/时序图与常见语言代码。",
+      h2_desc: "零依赖绘制 LaTeX、Mermaid 流程图/时序图，支持多语言与独立代码主题。",
       h3_kicker: "WORKSPACE",
       h3_title: "多标签与全库检索",
       h3_desc: "单文稿收起标签栏；集大纲、文件树与全文搜索于一体。",
@@ -62,7 +62,7 @@
       h4_desc: "截屏与拖图自动存本地并防外改冲突，内置纯 Rust 矢量 PDF 引擎与主题同步 HTML 导出。",
       c_atomic: "原子写入",
       c_watch: "外改监听",
-      c_themes: "4 套主题",
+      c_themes: "6 套主题",
       dl_eyebrow: "DOWNLOAD",
       dl_title: "立即下载 Vellir",
       dl_desc: (v) => `最新版本 <strong>v${v}</strong> · 附带 SHA-256 校验`,
@@ -119,7 +119,7 @@
       h1_electron: "Electron Editors",
       h2_kicker: "OFFLINE ENGINE",
       h2_title: "Offline Math, Diagrams & Code",
-      h2_desc: "Zero-dependency LaTeX, Mermaid flowcharts / sequence diagrams & code highlighting.",
+      h2_desc: "Zero-dependency LaTeX, Mermaid diagrams & syntax highlighting with code themes.",
       h3_kicker: "WORKSPACE",
       h3_title: "Multi-Tab & Vault Search",
       h3_desc: "Auto-collapsing tabs with outline, file tree & full-text search.",
@@ -132,7 +132,7 @@
       h4_desc: "Screenshot paste & image drop, conflict safety, native pure-Rust vector PDF & theme-aware HTML export.",
       c_atomic: "Atomic Save",
       c_watch: "Live Reload",
-      c_themes: "4 Themes",
+      c_themes: "6 Themes",
       dl_eyebrow: "DOWNLOAD",
       dl_title: "Download Vellir",
       dl_desc: (v) => `Latest release <strong>v${v}</strong> · Includes SHA-256 checksums`,
