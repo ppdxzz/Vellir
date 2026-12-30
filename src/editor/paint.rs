@@ -1920,14 +1920,14 @@ impl EditorView {
                 if spec.quote_style == QuoteStyle::Tinted {
                     frame.rect(
                         Rect::new(content_x + 2.0, screen_y, content_w - 2.0, row.height),
-                        spec.quote_bg.alpha(fa),
+                        spec.quote_bg.alpha(spec.quote_bg.a * fa),
                     );
                 }
                 let bar_w = if spec.quote_style == QuoteStyle::Line { 2.5 } else { 3.0 };
                 frame.rounded(
                     Rect::new(content_x + 2.0, screen_y, bar_w, row.height),
                     1.5,
-                    spec.quote_bar.alpha(fa),
+                    spec.quote_bar.alpha(spec.quote_bar.a * fa),
                 );
             }
             LineKind::Rule if !is_active => {
@@ -2200,4 +2200,56 @@ fn mermaid_source_uses_code_foreground() {
     app.0.set_theme_spec(spec);
     ctx.frame(&mut screen, &mut app);
     assert!(before != screen.snapshot().pixels);
+}
+
+/// 卡片式引用背景应保留主题自带透明度，不能在非专注模式下被覆盖为不透明色块。
+#[test]
+fn tinted_quote_preserves_theme_alpha() {
+    struct Preview(EditorView);
+
+    impl cpui::App for Preview {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            self.0.show(ui);
+        }
+
+        fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.0.paint(frame, rect);
+        }
+    }
+
+    for builtin in [crate::theme::BuiltinTheme::Vue, crate::theme::BuiltinTheme::VueDark] {
+        let mut view = EditorView::new("> 引用示例\n\n正文", crate::i18n::Locale::ZhCn);
+        let spec = builtin.spec();
+        view.set_theme_spec(spec);
+        let end = view.buffer.len_bytes();
+        view.buffer.set_caret(end, false);
+        let mut app = Preview(view);
+        let mut ctx = cpui::Context::new(spec.ui);
+        let mut screen = cpui::Offscreen::new(600.0, 200.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+
+        let snap = screen.snapshot();
+        // 采样引用行右侧空白背景（远离文字与左侧竖条），验证已按透明度与页面背景混合而非实心强调色。
+        let quote_row = &app.0.layout.rows[0];
+        let sample_y = (quote_row.y + quote_row.height * 0.5) as usize;
+        let sample_x = (snap.width as usize * 3) / 4;
+        let px = snap.pixels[sample_y * snap.width as usize + sample_x];
+        let r = ((px >> 16) & 0xff) as i32;
+        let g = ((px >> 8) & 0xff) as i32;
+        let b = (px & 0xff) as i32;
+        let bg = spec.ui.background;
+        let bg_r = (bg.r * 255.0).round() as i32;
+        let bg_g = (bg.g * 255.0).round() as i32;
+        let bg_b = (bg.b * 255.0).round() as i32;
+        // 浅色/深色主题的引用底色透明度约 0.08~0.09，RGB 距页面底色应很小，远低于实心强调色。
+        assert!((r - bg_r).abs() <= 24 && (g - bg_g).abs() <= 24 && (b - bg_b).abs() <= 24,
+            "quote background for {:?} lost alpha: got ({r},{g},{b}) vs bg ({bg_r},{bg_g},{bg_b})",
+            builtin
+        );
+        assert!(px != ((bg_r as u32) << 16 | (bg_g as u32) << 8 | bg_b as u32),
+            "quote background for {:?} should still be visibly tinted",
+            builtin
+        );
+    }
 }
