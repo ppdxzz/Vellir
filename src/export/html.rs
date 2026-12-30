@@ -21,8 +21,8 @@ use crate::math::{MathNode, format_latex_inline, parse_display_math};
 use crate::mermaid::{
     FlowDir, FlowEdge, FlowNode, MermaidDiagram, NodeShape, SeqMessage, compute_flow_layers,
 };
-use crate::syntax::{TokenKind, highlight_line};
-use crate::theme::callout_accent_color;
+use crate::syntax::{HighlightState, TokenKind, highlight_line_stateful};
+use crate::theme::{CodeBlockStyle, HeadingStyle, QuoteStyle, callout_accent_color};
 
 pub fn render_html(
     doc: &ExportDoc,
@@ -101,6 +101,36 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     let co_warn = color_hex(callout_accent_color(CalloutKind::Warning, spec.ui));
     let co_caut = color_hex(callout_accent_color(CalloutKind::Caution, spec.ui));
 
+    let h1_css = match spec.heading_style {
+        HeadingStyle::Clean => "font-size: 2em;",
+        HeadingStyle::Rule | HeadingStyle::Bar => {
+            "font-size: 2em; padding-bottom: 0.28em; border-bottom: 1px solid var(--heading-rule);"
+        }
+    };
+    let h2_css = match spec.heading_style {
+        HeadingStyle::Rule => {
+            "font-size: 1.48em; padding-bottom: 0.22em; border-bottom: 1px solid var(--heading-rule);"
+        }
+        HeadingStyle::Bar => {
+            "font-size: 1.48em; padding-left: 11px; border-left: 3.5px solid var(--accent);"
+        }
+        HeadingStyle::Clean => "font-size: 1.48em;",
+    };
+    let quote_bg_css = if spec.quote_style == QuoteStyle::Tinted {
+        "background: var(--quote-bg); border-radius: 0 6px 6px 0; padding: 8px 16px;"
+    } else {
+        "padding: 4px 16px;"
+    };
+    let code_shadow_css = if opts.code_block_style == CodeBlockStyle::MacWindow && !opts.theme_is_dark {
+        if spec.code.is_dark {
+            "box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);"
+        } else {
+            "box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);"
+        }
+    } else {
+        ""
+    };
+
     format!(
         r#"  :root {{
     --bg: {bg};
@@ -113,12 +143,16 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     --accent: {accent};
     --link: {link};
     --quote-bar: {quote_bar};
+    --quote-bg: {quote_bg};
     --inline-code-fg: {ic_fg};
     --inline-code-bg: {ic_bg};
     --mark: {mark};
     --code-bg: {code_bg};
+    --code-fg: {code_fg};
     --code-header: {code_hdr};
+    --code-hdr-fg: {code_hdr_fg};
     --code-border: {code_border};
+    --code-ln: {code_ln};
     --tok-kw: {tok_kw};
     --tok-ty: {tok_ty};
     --tok-str: {tok_str};
@@ -126,6 +160,9 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     --tok-cmt: {tok_cmt};
     --tok-fn: {tok_fn};
     --tok-attr: {tok_attr};
+    --tok-op: {tok_op};
+    --tok-const: {tok_const};
+    --tok-prop: {tok_prop};
     --tok-punc: {tok_punc};
     --tbl-head: {tbl_head};
     --tbl-stripe: {tbl_stripe};
@@ -153,8 +190,8 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     line-height: 1.32;
     font-weight: 650;
   }}
-  h1 {{ font-size: 2em; padding-bottom: 0.28em; border-bottom: 1px solid var(--heading-rule); }}
-  h2 {{ font-size: 1.48em; padding-bottom: 0.22em; border-bottom: 1px solid var(--heading-rule); }}
+  h1 {{ {h1_css} }}
+  h2 {{ {h2_css} }}
   h3 {{ font-size: 1.22em; }}
   p, ul, ol, blockquote, table, pre, figure {{ margin: 0.85em 0; }}
   a {{ color: var(--link); text-decoration: none; }}
@@ -169,23 +206,53 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     border-radius: 4px;
   }}
   .vellir-code {{
-    margin: 1em 0;
+    margin: 1.15em 0;
     border: 1px solid var(--code-border);
-    border-radius: 8px;
+    border-radius: 10px;
     overflow: hidden;
     background: var(--code-bg);
+    {code_shadow_css}
   }}
-  .vellir-code-lang {{
-    padding: 5px 14px;
-    font: 600 11px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
+  .vellir-code-bar {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
     background: var(--code-header);
     border-bottom: 1px solid var(--code-border);
   }}
-  .vellir-code pre {{ margin: 0; padding: 13px 16px; overflow-x: auto; background: transparent; border: none; }}
-  .vellir-code pre code {{ background: none; color: var(--fg); padding: 0; font-size: 13px; line-height: 1.55; }}
+  .vellir-mac-dots {{ display: inline-flex; gap: 6px; align-items: center; }}
+  .vellir-mac-dots i {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; }}
+  .vellir-mac-dots .r {{ background: #ff5f56; }}
+  .vellir-mac-dots .y {{ background: #ffbd2e; }}
+  .vellir-mac-dots .g {{ background: #27c93f; }}
+  .vellir-code-lang {{
+    font: 600 11px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    letter-spacing: 0.04em;
+    color: var(--code-hdr-fg);
+  }}
+  .vellir-code pre {{ margin: 0; padding: 14px 16px; overflow-x: auto; background: transparent; border: none; }}
+  .vellir-code pre code {{
+    background: none;
+    color: var(--code-fg);
+    padding: 0;
+    font-size: 13px;
+    line-height: 1.6;
+    display: block;
+    counter-reset: code-line;
+    margin-left: var(--ln-gutter, 0px);
+  }}
+  .vellir-code-ln {{
+    counter-increment: code-line;
+    user-select: none;
+    display: inline-block;
+    text-align: right;
+    width: var(--ln-gutter);
+    margin-left: calc(-1 * var(--ln-gutter));
+    padding-right: 14px;
+    color: var(--code-ln);
+  }}
+  .vellir-code-ln::before {{ content: counter(code-line); }}
   .tok-kw {{ color: var(--tok-kw); }}
   .tok-ty {{ color: var(--tok-ty); }}
   .tok-str {{ color: var(--tok-str); }}
@@ -193,10 +260,13 @@ fn build_theme_css(opts: &ExportOptions) -> String {
   .tok-cmt {{ color: var(--tok-cmt); font-style: italic; }}
   .tok-fn {{ color: var(--tok-fn); }}
   .tok-attr {{ color: var(--tok-attr); }}
+  .tok-op {{ color: var(--tok-op); }}
+  .tok-const {{ color: var(--tok-const); }}
+  .tok-prop {{ color: var(--tok-prop); }}
   .tok-punc {{ color: var(--tok-punc); }}
   blockquote {{
     margin-left: 0;
-    padding: 4px 16px;
+    {quote_bg_css}
     border-left: 3px solid var(--quote-bar);
     color: var(--muted);
   }}
@@ -294,9 +364,13 @@ fn build_theme_css(opts: &ExportOptions) -> String {
       --muted: #59636e;
       --surface: #f6f8fa;
       --border: #d0d7de;
+      --quote-bg: #f6f8fa;
       --code-bg: #f6f8fa;
+      --code-fg: #24292f;
       --code-header: #eef1f4;
+      --code-hdr-fg: #57606a;
       --code-border: #d8dee4;
+      --code-ln: #8c959f;
       --inline-code-bg: #f0f2f5;
       --inline-code-fg: #1e40af;
       --tok-kw: #6d28d9;
@@ -306,6 +380,9 @@ fn build_theme_css(opts: &ExportOptions) -> String {
       --tok-cmt: #59636e;
       --tok-fn: #1d4ed8;
       --tok-attr: #be185d;
+      --tok-op: #cf222e;
+      --tok-const: #0550ae;
+      --tok-prop: #0550ae;
       --tok-punc: #59636e;
       --tbl-head: #f6f8fa;
       --tbl-stripe: #fafbfc;
@@ -329,12 +406,16 @@ fn build_theme_css(opts: &ExportOptions) -> String {
         accent = color_hex(spec.ui.accent),
         link = color_hex(spec.link),
         quote_bar = color_hex(spec.quote_bar),
+        quote_bg = color_hex(spec.quote_bg),
         ic_fg = color_hex(spec.inline_code_fg),
         ic_bg = color_hex(spec.inline_code_bg),
         mark = color_hex(spec.highlight_bg),
         code_bg = color_hex(spec.code.background),
+        code_fg = color_hex(spec.code.foreground),
         code_hdr = color_hex(spec.code.header_bg),
+        code_hdr_fg = color_hex(spec.code.header_fg),
         code_border = color_hex(spec.code.border),
+        code_ln = color_hex(spec.code.line_number),
         tok_kw = color_hex(spec.code.keyword),
         tok_ty = color_hex(spec.code.type_name),
         tok_str = color_hex(spec.code.string),
@@ -342,6 +423,9 @@ fn build_theme_css(opts: &ExportOptions) -> String {
         tok_cmt = color_hex(spec.code.comment),
         tok_fn = color_hex(spec.code.function),
         tok_attr = color_hex(spec.code.attribute),
+        tok_op = color_hex(spec.code.operator),
+        tok_const = color_hex(spec.code.constant),
+        tok_prop = color_hex(spec.code.property),
         tok_punc = color_hex(spec.code.punct),
         tbl_head = color_hex(spec.table.header_bg),
         tbl_stripe = color_hex(spec.table.stripe_bg),
@@ -415,7 +499,7 @@ fn render_blocks_html(
                 out.push_str("</p>\n");
             }
             Block::CodeBlock { lang, code } => {
-                render_code_block_html(lang, code, out);
+                render_code_block_html(lang, code, opts, out);
             }
             Block::MathBlock { raw } => {
                 render_math_block_html(raw, out);
@@ -676,29 +760,48 @@ fn close_inline_tags(style: &crate::export::doc::InlineStyle, out: &mut String) 
     }
 }
 
-fn render_code_block_html(lang: &str, code: &str, out: &mut String) {
+fn render_code_block_html(lang: &str, code: &str, opts: &ExportOptions, out: &mut String) {
+    let is_mac = opts.code_block_style == CodeBlockStyle::MacWindow;
     out.push_str("<div class=\"vellir-code\">");
-    if !lang.is_empty() {
-        out.push_str("<div class=\"vellir-code-lang\">");
-        out.push_str(&escape_html(lang));
+    if is_mac || !lang.is_empty() {
+        out.push_str("<div class=\"vellir-code-bar\">");
+        if is_mac {
+            out.push_str("<span class=\"vellir-mac-dots\"><i class=\"r\"></i><i class=\"y\"></i><i class=\"g\"></i></span>");
+        }
+        if !lang.is_empty() {
+            out.push_str("<span class=\"vellir-code-lang\">");
+            out.push_str(&escape_html(lang));
+            out.push_str("</span>");
+        }
         out.push_str("</div>");
     }
-    if lang.is_empty() {
-        out.push_str("<pre><code>");
+    if opts.code_line_numbers {
+        let digits = code.lines().count().to_string().len().max(2);
+        out.push_str(&format!("<pre style=\"--ln-gutter: calc({digits}ch + 14px)\">"));
     } else {
-        out.push_str("<pre><code class=\"language-");
+        out.push_str("<pre>");
+    }
+    if lang.is_empty() {
+        out.push_str("<code>");
+    } else {
+        out.push_str("<code class=\"language-");
         out.push_str(&escape_html(lang));
         out.push_str("\">");
     }
+    let mut state = HighlightState::default();
     for line in code.split_inclusive('\n') {
         let (body, nl) = match line.strip_suffix('\n') {
             Some(b) => (b, "\n"),
             None => (line, ""),
         };
+        if opts.code_line_numbers {
+            // 用 CSS 生成行号，复制代码时保留原始空行、缩进和换行。
+            out.push_str("<span class=\"vellir-code-ln\" aria-hidden=\"true\"></span>");
+        }
         if lang.is_empty() || body.is_empty() {
             out.push_str(&escape_html(body));
         } else {
-            for tok in highlight_line(lang, body) {
+            for tok in highlight_line_stateful(lang, body, &mut state) {
                 let seg = escape_html(&body[tok.range]);
                 if let Some(cls) = token_css_class(tok.kind) {
                     out.push_str("<span class=\"");
@@ -773,7 +876,7 @@ fn render_mermaid_svg_html(
             out.push_str(&svg);
             out.push_str("</div>\n");
         }
-        _ => render_code_block_html("mermaid", source, out),
+        _ => render_code_block_html("mermaid", source, opts, out),
     }
 }
 
@@ -1097,6 +1200,9 @@ fn token_css_class(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Comment => Some("tok-cmt"),
         TokenKind::Function => Some("tok-fn"),
         TokenKind::Attribute => Some("tok-attr"),
+        TokenKind::Operator => Some("tok-op"),
+        TokenKind::Constant => Some("tok-const"),
+        TokenKind::Property => Some("tok-prop"),
         TokenKind::Punct => Some("tok-punc"),
     }
 }

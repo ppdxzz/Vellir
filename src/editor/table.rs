@@ -1231,6 +1231,11 @@ impl EditorView {
                 m.top_y += dy;
                 m.bottom_y += dy;
             }
+            let first_block = self.layout.code_blocks.partition_point(|block| block.open_line <= table.last_line);
+            for block in &mut self.layout.code_blocks[first_block..] {
+                block.top_y += dy;
+                block.bottom_y += dy;
+            }
             self.layout.total_height += dy;
         }
 
@@ -2517,7 +2522,7 @@ mod tests {
     #[test]
     fn cached_table_widths_match_fresh_layout_when_maxima_change() {
         let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
-        let doc = "| 标题 | 说明 |\n| --- | --- |\n| 同样长的名称 | **格式** |\n| 同样长的名称 | 乙 |\n\n| 空表 | 列名 |\n| --- | --- |\n\n正文";
+        let doc = "| 标题 | 说明 |\n| --- | --- |\n| 同样长的名称 | **格式** |\n| 同样长的名称 | 乙 |\n\n| 空表 | 列名 |\n| --- | --- |\n\n正文\n\n```rs\nfn main() {}\n```";
         let mut ed = EditorView::new(doc, Locale::ZhCn);
         ed.ensure_layout(&fonts, 2.0);
         let stable_row = ed.layout.line_first_row[2];
@@ -2546,6 +2551,9 @@ mod tests {
             assert_eq!(ed.layout.line_kinds, fresh.layout.line_kinds);
             assert_eq!(ed.layout.total_height, fresh.layout.total_height);
             assert_eq!(ed.layout.line_first_row, fresh.layout.line_first_row);
+            let block = &ed.layout.code_blocks[0];
+            let expected = &fresh.layout.code_blocks[0];
+            assert_eq!((block.top_y, block.bottom_y), (expected.top_y, expected.bottom_y));
             for (a, b) in ed.layout.table_metrics.iter().zip(&fresh.layout.table_metrics) {
                 assert_eq!(a.natural_widths, b.natural_widths);
                 assert_eq!(a.col_widths, b.col_widths);

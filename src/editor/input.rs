@@ -131,13 +131,16 @@ impl EditorView {
     }
 
     pub(super) fn code_copy_button_rect(&self, row: &VisualRow) -> Rect {
-        let btn_w = 48.0;
+        let is_copied = self
+            .copied_fence
+            .is_some_and(|(line, _)| line == row.line_idx);
+        let btn_w = if is_copied { 68.0 } else { 28.0 };
         let header_h = if row.mermaid().is_some() {
             MERMAID_HEADER_H
         } else {
             row.height
         };
-        let btn_h = (header_h - 6.0).clamp(16.0, 20.0);
+        let btn_h = (header_h - 10.0).clamp(20.0, 24.0);
         let x = self.layout.content_x + self.layout.content_w - btn_w + 2.0;
         let y = row.y - self.scroll_y + (header_h - btn_h) * 0.5;
         Rect::new(x, y, btn_w, btn_h)

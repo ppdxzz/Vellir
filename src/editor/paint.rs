@@ -1,11 +1,12 @@
 use std::ops::Range;
 
-use cpui::{Color, Font, Frame, Rect, TextDirection, Theme};
+use cpui::{Color, Font, Frame, Path, Rect, StrokeStyle, TextDirection, Theme};
 
 use crate::markdown::{InlineSpan, LineKind, line_prefix_bytes, parse_inline_spans, prefix_marker_range};
 use crate::math::paint_display_math_nodes;
 use crate::mermaid::paint_prepared_mermaid;
-use crate::syntax::{SyntaxToken, highlight_line, token_color_with_palette};
+use crate::syntax::{HighlightState, SyntaxToken, highlight_line_stateful, token_color_with_palette};
+use crate::theme::{CodeBlockStyle, HeadingStyle, QuoteStyle};
 
 use super::inline::{callout_accent_color, runs_from_spans, styled_font};
 use super::{
@@ -48,6 +49,8 @@ impl EditorView {
                 Rect::new(rect.x + SOURCE_GUTTER_WIDTH - 1.0, rect.y, 1.0, rect.h),
                 theme.border,
             );
+        } else {
+            self.paint_visible_code_block_cards(frame, rect, visible_top, visible_bottom);
         }
 
         let mut tokens = LineTokens::default();
@@ -601,7 +604,7 @@ impl EditorView {
             clip,
         );
 
-        // Reuse the unified Copy button pill on top-right!
+        // Reuse the unified minimalist vector Copy icon button on top-right!
         let copy_rect = self.code_copy_button_rect(row);
         let screen_btn = Rect::new(
             clip.x + copy_rect.x,
@@ -613,30 +616,16 @@ impl EditorView {
             .copied_fence
             .is_some_and(|(line, _)| line == row.line_idx);
         let is_hovered = self.hovered_copy_fence == Some(row.line_idx);
-        if is_copied {
-            frame.rounded(screen_btn, 4.0, theme.accent.alpha(0.2));
-        } else if is_hovered {
-            frame.rounded(screen_btn, 4.0, theme.border.alpha(0.9));
-        } else {
-            frame.rounded(screen_btn, 4.0, theme.surface.alpha(0.75));
-        }
-        let btn_label = if is_copied { s.copied_btn } else { s.copy_btn };
-        let btn_font = Font::ui(11.0);
-        let m = frame.metrics(btn_font);
-        let lw = frame.measure(btn_font, btn_label);
-        frame.text(
-            btn_font,
-            (
-                screen_btn.x + (screen_btn.w - lw) * 0.5,
-                screen_btn.y + (screen_btn.h - m.ascent - m.descent) * 0.5 + m.ascent,
-            ),
-            btn_label,
-            if is_copied {
-                theme.accent
-            } else {
-                theme.muted_foreground
-            },
+        paint_code_copy_button(
+            frame,
+            screen_btn,
             clip,
+            is_copied.then_some(s.copied_btn),
+            is_hovered,
+            theme.is_dark(),
+            theme.muted_foreground,
+            theme.foreground,
+            theme.border.alpha(0.75),
         );
 
         // Paint the pre-parsed vector diagram inside the card body (zero per-frame parsing/layering).
@@ -814,17 +803,79 @@ impl EditorView {
                 | LineKind::MathFence { .. }
                 | LineKind::MathBlockLine { .. }
         ) {
-            self.paint_search_highlights_for_source_row(frame, clip, row, screen_y, line_text, theme);
-            self.paint_source_selection(frame, clip, row, screen_y, line_text, sel_range, theme);
-            self.paint_source_row(
+            // 展开的 Mermaid 源码有独立的背景绘制路径，也需要与该背景配套的代码配色。
+            let is_code_card = matches!(kind, LineKind::CodeBlockLine { .. } | LineKind::CodeFence { .. });
+            let (code_clip, scroll_x) = if let Some(blk) = self.code_block_at_line(row.line_idx) {
+                let card_x = clip.x + self.layout.content_x - 10.0;
+                let card_w = self.layout.content_w + 20.0;
+                if matches!(kind, LineKind::CodeBlockLine { .. }) {
+                    let sx = if self.typography.code_word_wrap {
+                        0.0
+                    } else {
+                        self.code_block_scroll_x(blk.open_line)
+                    };
+                    let inner = Rect::new(
+                        card_x + blk.gutter_w + 10.0,
+                        clip.y,
+                        (card_w - blk.gutter_w - 24.0).max(8.0),
+                        clip.h,
+                    )
+                    .intersect(clip);
+                    (inner, sx)
+                } else if matches!(kind, LineKind::CodeFence { opening: true, .. }) {
+                    let left = if self.typography.code_block_style == CodeBlockStyle::MacWindow {
+                        card_x + 72.0
+                    } else {
+                        card_x + 10.0
+                    };
+                    let right = (card_x + card_w - 68.0).max(left + 16.0);
+                    let inner = Rect::new(left, clip.y, right - left, clip.h).intersect(clip);
+                    (inner, 0.0)
+                } else {
+                    let inner = Rect::new(card_x + 8.0, clip.y, (card_w - 16.0).max(8.0), clip.h)
+                        .intersect(clip);
+                    (inner, 0.0)
+                }
+            } else {
+                (clip, 0.0)
+            };
+            self.paint_search_highlights_for_source_row_shifted(
                 frame,
                 clip,
+                code_clip,
+                row,
+                screen_y,
+                line_text,
+                scroll_x,
+                theme,
+            );
+            self.paint_source_selection_shifted(
+                frame,
+                clip,
+                code_clip,
+                row,
+                screen_y,
+                line_text,
+                sel_range,
+                scroll_x,
+                if is_code_card {
+                    self.theme_spec.code.selection
+                } else {
+                    theme.selection
+                },
+            );
+            self.paint_source_row_shifted(
+                frame,
+                clip,
+                code_clip,
                 row,
                 screen_y,
                 line_text,
                 kind,
                 is_caret_row,
                 caret_col,
+                scroll_x,
+                is_code_card,
                 tokens,
                 theme,
             );
@@ -1139,6 +1190,23 @@ impl EditorView {
         line_text: &str,
         theme: Theme,
     ) {
+        self.paint_search_highlights_for_source_row_shifted(
+            frame, rect, rect, row, screen_y, line_text, 0.0, theme,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_search_highlights_for_source_row_shifted(
+        &self,
+        frame: &mut Frame<'_>,
+        rect: Rect,
+        text_clip: Rect,
+        row: &VisualRow,
+        screen_y: f32,
+        line_text: &str,
+        scroll_x: f32,
+        theme: Theme,
+    ) {
         if self.search_matches.is_empty() {
             return;
         }
@@ -1146,7 +1214,7 @@ impl EditorView {
         let row_abs_start = line_start_byte + row.byte_range.start;
         let row_abs_end = line_start_byte + row.byte_range.end;
         let slice = &line_text[row.byte_range.clone()];
-        let base_x = rect.x + row.text_x;
+        let base_x = rect.x + row.text_x - scroll_x;
 
         let first = self.search_matches.partition_point(|m| m.end <= row_abs_start);
         for (mi, m) in self.search_matches.iter().enumerate().skip(first) {
@@ -1165,11 +1233,16 @@ impl EditorView {
                 theme.warning.alpha(0.24)
             };
             for (l, r) in spans {
-                frame.rounded(
-                    Rect::new(base_x + l, screen_y + 2.0, (r - l).max(4.0), row.height - 4.0),
-                    3.0,
-                    bg,
-                );
+                let hl = Rect::new(
+                    base_x + l,
+                    screen_y + 2.0,
+                    (r - l).max(4.0),
+                    row.height - 4.0,
+                )
+                .intersect(text_clip);
+                if hl.w > 0.0 && hl.h > 0.0 {
+                    frame.rounded(hl, 3.0, bg);
+                }
             }
         }
     }
@@ -1185,6 +1258,32 @@ impl EditorView {
         sel_range: &Range<usize>,
         theme: Theme,
     ) {
+        self.paint_source_selection_shifted(
+            frame,
+            rect,
+            rect,
+            row,
+            screen_y,
+            line_text,
+            sel_range,
+            0.0,
+            theme.selection,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_source_selection_shifted(
+        &self,
+        frame: &mut Frame<'_>,
+        rect: Rect,
+        text_clip: Rect,
+        row: &VisualRow,
+        screen_y: f32,
+        line_text: &str,
+        sel_range: &Range<usize>,
+        scroll_x: f32,
+        sel_color: Color,
+    ) {
         if sel_range.start >= sel_range.end {
             return;
         }
@@ -1196,7 +1295,7 @@ impl EditorView {
             let local_start = sel_range.start.saturating_sub(row_abs_start);
             let local_end = (sel_range.end - row_abs_start).min(row.byte_range.len());
             let slice = &line_text[row.byte_range.clone()];
-            let base_x = rect.x + row.text_x;
+            let base_x = rect.x + row.text_x - scroll_x;
             let mut spans = Vec::new();
             frame.selection_spans(
                 row.font,
@@ -1207,21 +1306,26 @@ impl EditorView {
             );
             for (left, right) in spans {
                 let w = (right - left).max(4.0);
-                frame.rounded(
-                    Rect::new(base_x + left, screen_y + 2.0, w, row.height - 4.0),
-                    3.0,
-                    theme.selection,
-                );
+                let sel_rect = Rect::new(base_x + left, screen_y + 2.0, w, row.height - 4.0)
+                    .intersect(text_clip);
+                if sel_rect.w > 0.0 && sel_rect.h > 0.0 {
+                    frame.rounded(sel_rect, 3.0, sel_color);
+                }
             }
         } else if row.byte_range.is_empty()
             && sel_range.start <= row_abs_start
             && sel_range.end > row_abs_start
         {
-            frame.rounded(
-                Rect::new(rect.x + row.text_x, screen_y + 2.0, 8.0, row.height - 4.0),
-                2.0,
-                theme.selection,
-            );
+            let sel_rect = Rect::new(
+                rect.x + row.text_x - scroll_x,
+                screen_y + 2.0,
+                8.0,
+                row.height - 4.0,
+            )
+            .intersect(text_clip);
+            if sel_rect.w > 0.0 && sel_rect.h > 0.0 {
+                frame.rounded(sel_rect, 2.0, sel_color);
+            }
         }
     }
 
@@ -1239,18 +1343,54 @@ impl EditorView {
         tokens: &mut LineTokens,
         theme: Theme,
     ) {
+        self.paint_source_row_shifted(
+            frame, clip, clip, row, screen_y, line_text, kind, is_caret_row, caret_col, 0.0, false,
+            tokens, theme,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_source_row_shifted(
+        &self,
+        frame: &mut Frame<'_>,
+        origin_rect: Rect,
+        clip: Rect,
+        row: &VisualRow,
+        screen_y: f32,
+        line_text: &str,
+        kind: &LineKind,
+        is_caret_row: bool,
+        caret_col: usize,
+        scroll_x: f32,
+        is_code_card: bool,
+        tokens: &mut LineTokens,
+        theme: Theme,
+    ) {
         let slice = &line_text[row.byte_range.clone()];
         let baseline_y = screen_y + row.baseline;
-        let x0 = clip.x + row.text_x;
+        let x0 = origin_rect.x + row.text_x - scroll_x;
+        let code_pal = self.theme_spec.code;
 
-        let default_color = match kind {
-            LineKind::CodeFence { .. }
-            | LineKind::FrontmatterFence { .. }
-            | LineKind::MathFence { .. }
-            | LineKind::Rule => theme.muted_foreground,
-            LineKind::Quote { .. } => theme.muted_foreground,
-            LineKind::CalloutHeader { kind: ckind, .. } => callout_accent_color(*ckind, theme),
-            _ => theme.foreground,
+        let default_color = if is_code_card {
+            match kind {
+                LineKind::CodeFence { .. } => code_pal.header_fg,
+                _ => code_pal.foreground,
+            }
+        } else {
+            match kind {
+                LineKind::CodeFence { .. }
+                | LineKind::FrontmatterFence { .. }
+                | LineKind::MathFence { .. }
+                | LineKind::Rule => theme.muted_foreground,
+                LineKind::Quote { .. } => theme.muted_foreground,
+                LineKind::CalloutHeader { kind: ckind, .. } => callout_accent_color(*ckind, theme),
+                _ => theme.foreground,
+            }
+        };
+        let caret_color = if is_code_card {
+            code_pal.caret
+        } else {
+            theme.accent
         };
 
         let caret_in_body = is_caret_row && caret_col >= row.byte_range.start;
@@ -1271,18 +1411,11 @@ impl EditorView {
                 row.font,
                 (preedit_start_x, baseline_y),
                 &self.preedit,
-                theme.foreground,
+                default_color,
                 clip,
             );
-            frame.rect(
-                Rect::new(
-                    preedit_start_x,
-                    baseline_y + 2.5,
-                    (preedit_end_x - preedit_start_x).max(2.0),
-                    1.5,
-                ),
-                theme.accent,
-            );
+            let underline = Rect::new(preedit_start_x, baseline_y + 2.5, (preedit_end_x - preedit_start_x).max(2.0), 1.5);
+            frame.rect(underline.intersect(clip), caret_color);
             let caret_x = match &self.preedit_cursor {
                 Some(range) => {
                     preedit_start_x
@@ -1299,11 +1432,13 @@ impl EditorView {
                     clip,
                 );
             }
-            frame.rounded(
-                Rect::new(caret_x, screen_y + 3.0, 2.0, row.height - 6.0),
-                1.0,
-                theme.accent,
-            );
+            if caret_x >= clip.x - 1.0 && caret_x <= clip.x + clip.w + 1.0 {
+                frame.rounded(
+                    Rect::new(caret_x, screen_y + 3.0, 2.0, row.height - 6.0),
+                    1.0,
+                    caret_color,
+                );
+            }
             return;
         }
 
@@ -1317,19 +1452,30 @@ impl EditorView {
             && !lang.is_empty()
             && !slice.is_empty()
         {
-            let tokens = tokens.code.get_or_insert_with(|| highlight_line(lang, line_text));
+            let tokens = tokens.code.get_or_insert_with(|| {
+                let mut st = self.code_block_at_line(row.line_idx).map_or(HighlightState::Normal, |blk| blk.line_states[row.line_idx - blk.open_line - 1]);
+                highlight_line_stateful(lang, line_text, &mut st)
+            });
             let row_start = row.byte_range.start;
             let row_end = row.byte_range.end;
             let mut x = x0;
+            // 源码模式的背景取自页面，每行只需选择一次与背景匹配的调色板。
+            let palette = if is_code_card || theme.is_dark() == code_pal.is_dark {
+                code_pal
+            } else if theme.is_dark() {
+                crate::theme::atom_one_dark_palette()
+            } else {
+                crate::theme::github_light_palette()
+            };
             let first = tokens.partition_point(|tok| tok.range.end <= row_start);
             for tok in &tokens[first..] {
-                if tok.range.start >= row_end {
+                if tok.range.start >= row_end || x >= clip.x + clip.w {
                     break;
                 }
                 let s = tok.range.start.max(row_start);
                 let e = tok.range.end.min(row_end);
                 if s < e {
-                    let col = token_color_with_palette(tok.kind, self.theme_spec.code, theme.foreground);
+                    let col = token_color_with_palette(tok.kind, palette);
                     x = frame.text(row.font, (x, baseline_y), &line_text[s..e], col, clip);
                 }
             }
@@ -1378,11 +1524,144 @@ impl EditorView {
                 .saturating_sub(row.byte_range.start)
                 .min(slice.len());
             let caret_offset = frame.caret_x(row.font, slice, TextDirection::Ltr, local_caret);
-            frame.rounded(
-                Rect::new(x0 + caret_offset, screen_y + 3.0, 2.0, row.height - 6.0),
-                1.0,
-                theme.accent,
+            let cx = x0 + caret_offset;
+            if cx >= clip.x - 1.0 && cx <= clip.x + clip.w + 1.0 {
+                frame.rounded(
+                    Rect::new(cx, screen_y + 3.0, 2.0, row.height - 6.0),
+                    1.0,
+                    caret_color,
+                );
+            }
+        }
+    }
+
+    /// Paints complete, rounded code block cards (with subtle elevation shadow, macOS traffic
+    /// lights, header bar, line-number divider, and horizontal scroll indicator) once per block.
+    fn paint_visible_code_block_cards(
+        &self,
+        frame: &mut Frame<'_>,
+        clip: Rect,
+        visible_top: f32,
+        visible_bottom: f32,
+    ) {
+        if self.layout.code_blocks.is_empty() {
+            return;
+        }
+        let code = self.theme_spec.code;
+        let page_is_dark = self.theme_spec.ui.is_dark();
+        let is_mac = self.typography.code_block_style == CodeBlockStyle::MacWindow;
+        let radius = if is_mac { 10.0 } else { 8.0 };
+        let card_x = clip.x + self.layout.content_x - 10.0;
+        let card_w = self.layout.content_w + 20.0;
+
+        let start = self
+            .layout
+            .code_blocks
+            .partition_point(|b| b.bottom_y < visible_top);
+        for blk in &self.layout.code_blocks[start..] {
+            if blk.top_y > visible_bottom {
+                break;
+            }
+            let top_y = clip.y + blk.top_y - self.scroll_y;
+            let card_h = (blk.bottom_y - blk.top_y).max(blk.header_h + 12.0);
+            let card_rect = Rect::new(card_x, top_y, card_w, card_h);
+
+            // Smooth native Gaussian elevation shadow (skips covered interior pixels for 0 overhead).
+            if !page_is_dark {
+                let (blur, offset, alpha) = if code.is_dark {
+                    (16.0, 6.0, 0.16)
+                } else if is_mac {
+                    (10.0, 3.0, 0.065)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                if alpha > 0.0 {
+                    let covered = frame.covered(card_rect, radius);
+                    frame.shadow(
+                        card_rect,
+                        radius,
+                        blur,
+                        offset,
+                        Color::hex(0x000000).alpha(alpha),
+                        Some(covered),
+                    );
+                }
+            }
+
+            // Main card fill
+            frame.rounded(card_rect, radius, code.background);
+
+            // Header bar
+            let hdr_h = blk.header_h.min(card_h);
+            let hdr_rect = Rect::new(card_x, top_y, card_w, hdr_h);
+            frame.rounded(hdr_rect, [radius, radius, 0.0, 0.0], code.header_bg);
+            frame.rect(
+                Rect::new(card_x + 1.0, top_y + hdr_h - 1.0, card_w - 2.0, 1.0),
+                code.border.alpha(0.55),
             );
+
+            // macOS traffic-light dots
+            if is_mac {
+                let dot_d = 10.5;
+                let dot_r = dot_d * 0.5;
+                let dot_y = top_y + (hdr_h - dot_d) * 0.5;
+                let dot_colors = [
+                    Color::hex(0xff5f56),
+                    Color::hex(0xffbd2e),
+                    Color::hex(0x27c93f),
+                ];
+                for (i, col) in dot_colors.into_iter().enumerate() {
+                    let dx = card_x + 14.0 + i as f32 * 18.0;
+                    frame.rounded(Rect::new(dx, dot_y, dot_d, dot_d), dot_r, col);
+                }
+            }
+
+            // Optional line-number gutter divider
+            if blk.gutter_w > 0.0 && card_h > hdr_h + 2.0 {
+                frame.rect(
+                    Rect::new(
+                        card_x + blk.gutter_w,
+                        top_y + hdr_h,
+                        1.0,
+                        (card_h - hdr_h - 1.0).max(0.0),
+                    ),
+                    code.border.alpha(0.45),
+                );
+            }
+
+            // Outer crisp card border
+            frame.stroke_rounded(
+                card_rect,
+                radius,
+                cpui::StrokeStyle::new(1.0),
+                code.border,
+                clip,
+            );
+
+            // Subtle horizontal scroll indicator at the bottom edge when overflowing
+            if !self.typography.code_word_wrap && blk.has_closing_fence {
+                let max_sx = blk.max_scroll_x();
+                if max_sx > 0.5 {
+                    let track_x = card_x + blk.gutter_w + 14.0;
+                    let track_w = (card_w - blk.gutter_w - 28.0).max(24.0);
+                    let track_y = top_y + card_h - 7.5;
+                    let total_w = blk.viewport_w + max_sx;
+                    let thumb_w = (track_w * (blk.viewport_w / total_w)).clamp(28.0, track_w);
+                    let sx = self.code_block_scroll_x(blk.open_line);
+                    let progress = (sx / max_sx).clamp(0.0, 1.0);
+                    let thumb_x = track_x + (track_w - thumb_w) * progress;
+                    frame.rounded(
+                        Rect::new(track_x, track_y, track_w, 3.5),
+                        1.75,
+                        code.border.alpha(0.35),
+                    );
+                    frame.rounded(
+                        Rect::new(thumb_x, track_y, thumb_w, 3.5),
+                        1.75,
+                        code.header_fg.alpha(0.55),
+                    );
+                }
+            }
         }
     }
 
@@ -1522,43 +1801,50 @@ impl EditorView {
                 );
             }
             LineKind::CodeFence { opening, lang } => {
-                let spec = self.theme_spec;
+                let code = self.theme_spec.code;
                 let card_x = content_x - 10.0;
                 let card_w = content_w + 20.0;
-                let corners = if *opening {
-                    [8.0, 8.0, 0.0, 0.0]
-                } else {
-                    [0.0, 0.0, 8.0, 8.0]
-                };
-                let fill = if *opening {
-                    spec.code.header_bg
-                } else {
-                    spec.code.background
-                };
-                frame.rounded(
-                    Rect::new(card_x, screen_y, card_w, row.height),
-                    corners,
-                    fill,
-                );
-                frame.rect(Rect::new(card_x, screen_y, 1.0, row.height), spec.code.border);
-                frame.rect(
-                    Rect::new(card_x + card_w - 1.0, screen_y, 1.0, row.height),
-                    spec.code.border,
-                );
-                if *opening {
-                    frame.rect(Rect::new(card_x, screen_y, card_w, 1.0), spec.code.border);
-                    frame.rect(
-                        Rect::new(card_x + 1.0, screen_y + row.height - 1.0, card_w - 2.0, 1.0),
-                        spec.code.border.alpha(0.6),
+                let in_card = self.code_block_at_line(row.line_idx).is_some();
+
+                // Fallback strip fill for Mermaid source drawer fences (not in `code_blocks`).
+                if !in_card {
+                    let corners = if *opening {
+                        [8.0, 8.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 8.0, 8.0]
+                    };
+                    let fill = if *opening {
+                        code.header_bg
+                    } else {
+                        code.background
+                    };
+                    frame.rounded(
+                        Rect::new(card_x, screen_y, card_w, row.height),
+                        corners,
+                        fill,
                     );
-                } else {
+                    frame.rect(Rect::new(card_x, screen_y, 1.0, row.height), code.border);
                     frame.rect(
-                        Rect::new(card_x, screen_y + row.height - 1.0, card_w, 1.0),
-                        spec.code.border,
+                        Rect::new(card_x + card_w - 1.0, screen_y, 1.0, row.height),
+                        code.border,
                     );
+                    if *opening {
+                        frame.rect(Rect::new(card_x, screen_y, card_w, 1.0), code.border);
+                        frame.rect(
+                            Rect::new(card_x + 1.0, screen_y + row.height - 1.0, card_w - 2.0, 1.0),
+                            code.border.alpha(0.6),
+                        );
+                    } else {
+                        frame.rect(
+                            Rect::new(card_x, screen_y + row.height - 1.0, card_w, 1.0),
+                            code.border,
+                        );
+                    }
                 }
+
                 if *opening {
-                    // Draw Copy button pill on top-right of every code block header!
+                    // Minimalist ghost vector Copy icon (transparent at rest, soft pill on hover,
+                    // expands to `✓ Copied` feedback pill on click).
                     let copy_rect = self.code_copy_button_rect(row);
                     let screen_btn = Rect::new(
                         clip.x + copy_rect.x,
@@ -1570,62 +1856,76 @@ impl EditorView {
                         .copied_fence
                         .is_some_and(|(line, _)| line == row.line_idx);
                     let is_hovered = self.hovered_copy_fence == Some(row.line_idx);
-                    if is_copied {
-                        frame.rounded(screen_btn, 4.0, theme.accent.alpha(0.2));
-                    } else if is_hovered {
-                        frame.rounded(screen_btn, 4.0, theme.border.alpha(0.9));
-                    } else {
-                        frame.rounded(screen_btn, 4.0, theme.background.alpha(0.65));
-                    }
-                    let s = self.locale.strings();
-                    let btn_label = if is_copied { s.copied_btn } else { s.copy_btn };
-                    let btn_font = Font::ui(11.0);
-                    let m = frame.metrics(btn_font);
-                    let lw = frame.measure(btn_font, btn_label);
-                    let lx = screen_btn.x + (screen_btn.w - lw) * 0.5;
-                    let ly = screen_btn.y + (screen_btn.h - m.ascent - m.descent) * 0.5 + m.ascent;
-                    let lcolor = if is_copied {
-                        theme.accent
-                    } else {
-                        theme.muted_foreground
-                    };
-                    frame.text(btn_font, (lx, ly), btn_label, lcolor, clip);
+                    paint_code_copy_button(
+                        frame,
+                        screen_btn,
+                        clip,
+                        is_copied.then_some(self.locale.strings().copied_btn),
+                        is_hovered,
+                        code.is_dark,
+                        code.copy_fg,
+                        code.foreground,
+                        code.copy_hover_bg,
+                    );
 
                     if !is_active && !lang.is_empty() {
                         let badge_font = Font::mono(11.0);
-                        frame.text(
-                            badge_font,
-                            (content_x + 4.0, screen_y + row.baseline),
-                            lang,
-                            theme.muted_foreground.alpha(0.85),
-                            clip,
-                        );
+                        let bm = frame.metrics(badge_font);
+                        let by = screen_y + (row.height - bm.ascent - bm.descent) * 0.5 + bm.ascent;
+                        let badge_x = if in_card
+                            && self.typography.code_block_style == CodeBlockStyle::MacWindow
+                        {
+                            card_x + 76.0
+                        } else {
+                            card_x + 14.0
+                        };
+                        frame.text(badge_font, (badge_x, by), lang, code.header_fg, clip);
                     }
                 }
             }
             LineKind::CodeBlockLine { .. } => {
-                let spec = self.theme_spec;
+                let code = self.theme_spec.code;
                 let card_x = content_x - 10.0;
                 let card_w = content_w + 20.0;
-                frame.rect(
-                    Rect::new(card_x, screen_y, card_w, row.height),
-                    spec.code.background,
-                );
-                frame.rect(Rect::new(card_x, screen_y, 1.0, row.height), spec.code.border);
-                frame.rect(
-                    Rect::new(card_x + card_w - 1.0, screen_y, 1.0, row.height),
-                    spec.code.border,
-                );
+                if let Some(blk) = self.code_block_at_line(row.line_idx) {
+                    if blk.gutter_w > 0.0 && row.is_first_of_line {
+                        let line_num = row.line_idx.saturating_sub(blk.open_line);
+                        let num_str = format!("{line_num}");
+                        let num_font = Font::mono(11.5 * self.font_scale).tabular_nums();
+                        let num_w = frame.measure(num_font, &num_str);
+                        let nx = card_x + blk.gutter_w - 10.0 - num_w;
+                        frame.text(
+                            num_font,
+                            (nx, screen_y + row.baseline),
+                            &num_str,
+                            code.line_number,
+                            clip,
+                        );
+                    }
+                } else {
+                    frame.rect(
+                        Rect::new(card_x, screen_y, card_w, row.height),
+                        code.background,
+                    );
+                    frame.rect(Rect::new(card_x, screen_y, 1.0, row.height), code.border);
+                    frame.rect(
+                        Rect::new(card_x + card_w - 1.0, screen_y, 1.0, row.height),
+                        code.border,
+                    );
+                }
             }
             LineKind::Quote { .. } => {
                 let spec = self.theme_spec;
                 let fa = if self.typography.focus_mode && !is_active { 0.35 } else { 1.0 };
-                frame.rect(
-                    Rect::new(content_x + 2.0, screen_y, content_w - 2.0, row.height),
-                    spec.quote_bg.alpha(fa),
-                );
+                if spec.quote_style == QuoteStyle::Tinted {
+                    frame.rect(
+                        Rect::new(content_x + 2.0, screen_y, content_w - 2.0, row.height),
+                        spec.quote_bg.alpha(fa),
+                    );
+                }
+                let bar_w = if spec.quote_style == QuoteStyle::Line { 2.5 } else { 3.0 };
                 frame.rounded(
-                    Rect::new(content_x + 2.0, screen_y, 3.0, row.height),
+                    Rect::new(content_x + 2.0, screen_y, bar_w, row.height),
                     1.5,
                     spec.quote_bar.alpha(fa),
                 );
@@ -1634,12 +1934,33 @@ impl EditorView {
                 let mid_y = screen_y + row.height * 0.5;
                 frame.rect(Rect::new(content_x, mid_y, content_w, 1.0), theme.border);
             }
-            LineKind::Heading { level, .. } if *level <= 2 && self.is_last_row_of_line(row) => {
-                let fa = if self.typography.focus_mode && !is_active { 0.30 } else { 0.75 };
-                frame.rect(
-                    Rect::new(content_x, screen_y + row.height - 2.0, content_w, 1.0),
-                    self.theme_spec.heading_rule.alpha(fa),
-                );
+            LineKind::Heading { level, .. } => {
+                let fa = if self.typography.focus_mode && !is_active { 0.30 } else { 0.80 };
+                match self.theme_spec.heading_style {
+                    HeadingStyle::Rule if *level <= 2 && self.is_last_row_of_line(row) => {
+                        frame.rect(
+                            Rect::new(content_x, screen_y + row.height - 2.0, content_w, 1.0),
+                            self.theme_spec.heading_rule.alpha(fa),
+                        );
+                    }
+                    HeadingStyle::Bar => {
+                        if *level == 1 && self.is_last_row_of_line(row) {
+                            frame.rect(
+                                Rect::new(content_x, screen_y + row.height - 2.0, content_w, 1.0),
+                                self.theme_spec.heading_rule.alpha(fa),
+                            );
+                        } else if *level == 2 && row.is_first_of_line {
+                            let bar_h = (row.height * 0.62).max(14.0);
+                            let bar_y = screen_y + (row.height - bar_h) * 0.5;
+                            frame.rounded(
+                                Rect::new(content_x - 10.0, bar_y, 3.5, bar_h),
+                                1.75,
+                                theme.accent.alpha(fa),
+                            );
+                        }
+                    }
+                    HeadingStyle::Clean | HeadingStyle::Rule => {}
+                }
             }
             // Always keep block visuals rendered cleanly in Live Preview (Typora-style):
             // bullet dots, task checkboxes, ordered numbers, and quote bars stay steady
@@ -1780,5 +2101,103 @@ impl EditorView {
             theme.muted_foreground.alpha(0.32),
         );
     }
+}
 
+/// 绘制代码块的复制按钮，复制成功后显示勾号和本地化提示。
+#[allow(clippy::too_many_arguments)]
+fn paint_code_copy_button(
+    frame: &mut Frame<'_>,
+    btn: Rect,
+    clip: Rect,
+    copied_label: Option<&str>,
+    is_hovered: bool,
+    is_dark_surface: bool,
+    muted_fg: Color,
+    active_fg: Color,
+    hover_bg: Color,
+) {
+    if let Some(label) = copied_label {
+        let ok_color = if is_dark_surface {
+            Color::hex(0x4ade80)
+        } else {
+            Color::hex(0x15803d)
+        };
+        frame.rounded(btn, 5.0, ok_color.alpha(0.16));
+
+        // Crisp vector checkmark on the left
+        let cx = btn.x + 11.5;
+        let cy = btn.y + btn.h * 0.5;
+        let mut check = Path::new();
+        check.move_to(cx - 3.6, cy + 0.3);
+        check.line_to(cx - 1.0, cy + 3.0);
+        check.line_to(cx + 4.0, cy - 2.6);
+        frame.stroke_path(&check, StrokeStyle::new(1.5), ok_color, clip);
+
+        let font = Font::ui(11.0).bold();
+        let m = frame.metrics(font);
+        let ly = btn.y + (btn.h - m.ascent - m.descent) * 0.5 + m.ascent;
+        frame.text(font, (btn.x + 19.5, ly), label, ok_color, clip);
+        return;
+    }
+
+    if is_hovered {
+        frame.rounded(btn, 5.0, hover_bg);
+    }
+
+    let icon_color = if is_hovered {
+        active_fg
+    } else {
+        muted_fg.alpha(0.78)
+    };
+    let cx = btn.x + btn.w * 0.5;
+    let cy = btn.y + btn.h * 0.5;
+
+    // Back sheet: crisp top-left L-bracket with rounded top-left corner (Lucide Copy geometry)
+    let mut back = Path::new();
+    back.move_to(cx - 2.6, cy + 2.2);
+    back.line_to(cx - 4.0, cy + 2.2);
+    back.quad_to(cx - 5.4, cy + 2.2, cx - 5.4, cy + 0.8);
+    back.line_to(cx - 5.4, cy - 4.0);
+    back.quad_to(cx - 5.4, cy - 5.4, cx - 4.0, cy - 5.4);
+    back.line_to(cx + 0.8, cy - 5.4);
+    back.quad_to(cx + 2.2, cy - 5.4, cx + 2.2, cy - 4.0);
+    back.line_to(cx + 2.2, cy - 2.6);
+    frame.stroke_path(&back, StrokeStyle::new(1.25), icon_color, clip);
+
+    // Front sheet: crisp rounded square overlapping bottom-right
+    let front = Rect::new(cx - 1.6, cy - 1.6, 7.2, 7.2);
+    frame.stroke_rounded(front, 1.7, StrokeStyle::new(1.25), icon_color, clip);
+}
+
+/// 浅色页面配深色代码主题时，展开的 Mermaid 源码也应响应代码前景色变化。
+#[test]
+fn mermaid_source_uses_code_foreground() {
+    struct Preview(EditorView);
+
+    impl cpui::App for Preview {
+        /// 让编辑器按实际视口排版。
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            self.0.show(ui);
+        }
+
+        /// 通过编辑器的真实绘制路径生成离屏画面。
+        fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.0.paint(frame, rect);
+        }
+    }
+
+    let mut app = Preview(EditorView::new("```mermaid\ngraph LR\nA --> B\n```", crate::i18n::Locale::ZhCn));
+    let mut spec = app.0.theme_spec;
+    spec.code = crate::theme::atom_one_dark_palette();
+    app.0.set_theme_spec(spec);
+    app.0.buffer.set_caret(app.0.buffer.line_content_byte_range(1).start, false);
+    let mut ctx = cpui::Context::new(spec.ui);
+    let mut screen = cpui::Offscreen::new(800.0, 600.0, 1.0).unwrap();
+    ctx.frame(&mut screen, &mut app);
+    ctx.frame(&mut screen, &mut app);
+    let before = screen.snapshot().pixels.to_vec();
+    spec.code.foreground = Color::hex(0x00ff00);
+    app.0.set_theme_spec(spec);
+    ctx.frame(&mut screen, &mut app);
+    assert!(before != screen.snapshot().pixels);
 }

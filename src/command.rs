@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 
 use crate::export::ExportFormat;
-use crate::theme::{AppearanceMode, ColumnWidth, LineSpacing, ThemeKey};
+use crate::theme::{
+    AppearanceMode, CodeBlockStyle, CodeThemeKey, ColumnWidth, LineSpacing, ThemeKey,
+};
 use crate::update::UpdateCheckInterval;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +90,12 @@ pub enum Command {
     // Theme & Appearance
     SetAppearance(AppearanceMode),
     SelectTheme(ThemeKey),
+    SelectCodeTheme(CodeThemeKey),
+    SetCodeBlockStyle(CodeBlockStyle),
+    ToggleCodeLineNumbers,
+    ToggleCodeWordWrap,
     OpenAppearancePanel,
+    ImportThemeDialog,
     OpenThemesFolder,
     RefreshCustomThemes,
 

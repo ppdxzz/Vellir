@@ -4,6 +4,7 @@ mod layout;
 mod paint;
 mod table;
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,6 +172,34 @@ struct RenderRun {
     target: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CodeBlockMetrics {
+    pub open_line: usize,
+    pub close_line: usize,
+    pub has_closing_fence: bool,
+    pub lang: String,
+    pub max_line_w: f32,
+    pub gutter_w: f32,
+    pub viewport_w: f32,
+    pub top_y: f32,
+    pub bottom_y: f32,
+    pub header_h: f32,
+    /// 按块内正文行保存入行状态，块前增删行时无需搬移。
+    line_states: Vec<crate::syntax::HighlightState>,
+    /// 仅横向滚动时记录每行宽度。
+    line_widths: Vec<f32>,
+}
+
+impl CodeBlockMetrics {
+    pub fn max_scroll_x(&self) -> f32 {
+        if self.max_line_w > self.viewport_w {
+            self.max_line_w - self.viewport_w + 20.0
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LayoutCache {
     doc_id: u64,
@@ -181,6 +210,9 @@ struct LayoutCache {
     font_scale: f32,
     column_width: ColumnWidth,
     line_spacing: LineSpacing,
+    code_block_style: crate::theme::CodeBlockStyle,
+    code_word_wrap: bool,
+    code_line_numbers: bool,
     font_rev: u64,
     active_special_block: Option<usize>,
     special_blocks: Vec<SpecialBlockRange>,
@@ -191,6 +223,7 @@ struct LayoutCache {
     line_texts: Vec<String>,
     tables: Vec<TableBlock>,
     table_metrics: Vec<TableMetrics>,
+    code_blocks: Vec<CodeBlockMetrics>,
     rows: Vec<VisualRow>,
     line_first_row: Vec<usize>,
 }
@@ -206,6 +239,9 @@ impl Default for LayoutCache {
             font_scale: 1.0,
             column_width: ColumnWidth::Standard,
             line_spacing: LineSpacing::Comfortable,
+            code_block_style: crate::theme::CodeBlockStyle::MacWindow,
+            code_word_wrap: false,
+            code_line_numbers: false,
             font_rev: 0,
             active_special_block: None,
             special_blocks: Vec::new(),
@@ -216,6 +252,7 @@ impl Default for LayoutCache {
             line_texts: Vec::new(),
             tables: Vec::new(),
             table_metrics: Vec::new(),
+            code_blocks: Vec::new(),
             rows: Vec::new(),
             line_first_row: Vec::new(),
         }
@@ -247,6 +284,7 @@ struct ImeCaretCacheKey {
     mode: EditorMode,
     caret: usize,
     scroll_y_bits: u32,
+    code_scroll_x_bits: u32,
     viewport_w_bits: u32,
     font_scale_bits: u32,
     preedit: String,
@@ -294,6 +332,8 @@ pub struct EditorView {
     preferred_x: Option<f32>,
     pending_jump_line: Option<usize>,
     ime_caret_cache: Option<(ImeCaretCacheKey, Option<Rect>)>,
+    /// Per-code-block horizontal scroll offsets (keyed by opening fence line index).
+    code_scroll_x: HashMap<usize, f32>,
 }
 
 impl EditorView {
@@ -341,6 +381,7 @@ impl EditorView {
             preferred_x: None,
             pending_jump_line: None,
             ime_caret_cache: None,
+            code_scroll_x: HashMap::new(),
         }
     }
 
@@ -370,8 +411,13 @@ impl EditorView {
         if self.typography != typography {
             if self.typography.column_width != typography.column_width
                 || self.typography.line_spacing != typography.line_spacing
+                || self.typography.code_word_wrap != typography.code_word_wrap
+                || self.typography.code_line_numbers != typography.code_line_numbers
             {
                 self.pending_scroll_anchor = self.scroll_anchor();
+            }
+            if typography.code_word_wrap {
+                self.code_scroll_x.clear();
             }
             self.typography = typography;
             if self.typography.typewriter_mode {
@@ -554,6 +600,7 @@ impl EditorView {
 
     pub fn load_text(&mut self, text: &str) {
         self.buffer = DocumentBuffer::new(text);
+        self.code_scroll_x.clear();
         self.scroll_y = 0.0;
         self.table_selection = None;
         self.preedit.clear();
@@ -587,6 +634,7 @@ impl EditorView {
         self.need_scroll_to_caret = false;
         self.search_matches = Arc::default();
         self.active_search_match = None;
+        self.code_scroll_x.clear();
         self.bump_paint();
         (prev_buffer, prev_mode, prev_scroll)
     }
@@ -886,11 +934,56 @@ impl EditorView {
             ui.set_cursor(cursor);
         }
 
-        // Smooth trackpad/wheel scrolling when pointer is over the editor.
+        // Smooth trackpad/wheel scrolling when pointer is over the editor, including
+        // horizontal scrolling inside overflowing code blocks (trackpad horizontal scroll or Shift+wheel).
         if is_hovered {
-            let wheel = ui.input().scroll;
-            if wheel.abs() > 0.01 {
-                let next = (self.scroll_y + wheel).clamp(0.0, self.max_scroll());
+            let wheel_y = ui.input().scroll;
+            let wheel_x = ui.input().scroll_x;
+            let shift = ui.input().shift;
+            let mut consumed_y = false;
+
+            if self.mode == EditorMode::LivePreview
+                && !self.typography.code_word_wrap
+                && let Some((px, py)) = ui.pointer()
+            {
+                let rect = response.rect();
+                let doc_y = (py - rect.y) + self.scroll_y;
+                let local_x = px - rect.x;
+                let card_left = self.layout.content_x - 10.0;
+                let card_right = self.layout.content_x + self.layout.content_w + 10.0;
+                if local_x >= card_left
+                    && local_x <= card_right
+                    && let Some(blk) = self.code_block_at_doc_y(doc_y)
+                {
+                    let open_line = blk.open_line;
+                    let max_sx = blk.max_scroll_x();
+                    if max_sx > 0.5 {
+                        let dx = if wheel_x.abs() > 0.01 {
+                            wheel_x
+                        } else if shift && wheel_y.abs() > 0.01 {
+                            consumed_y = true;
+                            wheel_y
+                        } else {
+                            0.0
+                        };
+                        if dx.abs() > 0.01 {
+                            let cur = self.code_scroll_x.get(&open_line).copied().unwrap_or(0.0);
+                            let next = (cur + dx).clamp(0.0, max_sx);
+                            if (next - cur).abs() > 0.01 {
+                                if next <= 0.01 {
+                                    self.code_scroll_x.remove(&open_line);
+                                } else {
+                                    self.code_scroll_x.insert(open_line, next);
+                                }
+                                self.bump_paint();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !consumed_y && wheel_y.abs() > 0.01 {
+                let next = (self.scroll_y + wheel_y).clamp(0.0, self.max_scroll());
                 if (next - self.scroll_y).abs() > 0.01 {
                     self.scroll_y = next;
                     self.bump_paint();
@@ -912,6 +1005,7 @@ impl EditorView {
 
         if std::mem::take(&mut self.need_scroll_to_caret) {
             self.scroll_caret_into_view();
+            self.scroll_code_caret_into_view(ui.font_system());
         }
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
 
@@ -921,12 +1015,17 @@ impl EditorView {
         self.images.resolve_pending(self.workspace_dir.as_deref(), &waker);
 
         if response.focused() {
+            let (caret_line, _) = self.buffer.byte_to_line_col(self.buffer.caret());
+            let code_sx = self
+                .code_block_at_line(caret_line)
+                .map_or(0.0, |b| self.code_block_scroll_x(b.open_line));
             let cache_key = ImeCaretCacheKey {
                 doc_id: self.buffer.doc_id(),
                 doc_version: self.buffer.version(),
                 mode: self.mode,
                 caret: self.buffer.caret(),
                 scroll_y_bits: self.scroll_y.to_bits(),
+                code_scroll_x_bits: code_sx.to_bits(),
                 viewport_w_bits: self.viewport_size.0.to_bits(),
                 font_scale_bits: self.font_scale.to_bits(),
                 preedit: self.preedit.clone(),

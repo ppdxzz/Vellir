@@ -14,7 +14,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use crate::i18n::Locale;
-use crate::theme::{BuiltinTheme, ThemeSpec};
+#[cfg(test)]
+use crate::theme::BuiltinTheme;
+use crate::theme::{CodeBlockStyle, ThemeSpec, formal_paper_spec};
 use crate::workspace::atomic_write_file;
 
 use self::doc::parse_export_doc;
@@ -192,6 +194,8 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub theme_spec: ThemeSpec,
     pub theme_is_dark: bool,
+    pub code_block_style: CodeBlockStyle,
+    pub code_line_numbers: bool,
     pub paper: PaperSize,
     pub margins: PageMargins,
     pub include_toc: bool,
@@ -207,8 +211,10 @@ impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             format: ExportFormat::Pdf,
-            theme_spec: BuiltinTheme::Paper.spec(),
+            theme_spec: formal_paper_spec(),
             theme_is_dark: false,
+            code_block_style: CodeBlockStyle::Minimal,
+            code_line_numbers: false,
             paper: PaperSize::A4,
             margins: PageMargins::Standard,
             include_toc: false,
@@ -691,6 +697,8 @@ mod tests {
         let (screen, print) = html.split_once("@media print").unwrap();
         assert!(print.contains("--bg: #ffffff;"));
         assert!(print.contains("--tbl-stripe: #fafbfc;"));
+        assert!(screen.contains("background: var(--quote-bg);"));
+        assert!(print.contains("--quote-bg: #f6f8fa;"));
         // 打印用白底时，所有代码文字和表格背景必须覆盖屏幕上的深色主题变量。
         for line in screen.lines().map(str::trim) {
             if line.starts_with("--tok-") || line.starts_with("--tbl-") || line.starts_with("--inline-code-") {
@@ -705,5 +713,83 @@ mod tests {
         };
         let pdf = render_pdf_bytes("Report", &md, None, None, &pdf_opts).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn decoupled_light_page_with_dark_code_and_formal_pdf_export_cleanly() {
+        let md = "# Go Error Handling\n\n```go\nfunc Chat(q string) string {\n    return q\n}\n```\n";
+        let mut reg = crate::theme::ThemeRegistry::new();
+        let _ = &mut reg;
+        let mixed_spec = reg.resolve_active_with_code(
+            &crate::theme::ThemeKey::Builtin(BuiltinTheme::Paper),
+            &crate::theme::ThemeKey::Builtin(BuiltinTheme::Graphite),
+            &crate::theme::CodeThemeKey::Builtin(crate::theme::BuiltinCodeTheme::AtomOneDark),
+            &crate::theme::CodeThemeKey::FollowPage,
+            crate::theme::AppearanceMode::Light,
+            false,
+        );
+        assert!(!mixed_spec.ui.is_dark());
+        assert!(mixed_spec.code.is_dark);
+
+        let mixed_html = render_standalone_html(
+            "Go",
+            md,
+            None,
+            None,
+            &ExportOptions {
+                format: ExportFormat::Html,
+                theme_spec: mixed_spec,
+                theme_is_dark: false,
+                code_block_style: CodeBlockStyle::MacWindow,
+                ..ExportOptions::default()
+            },
+        );
+        assert!(mixed_html.contains("--code-bg: #282c34;"));
+        assert!(mixed_html.contains("--code-fg: #dcdfe4;"));
+        assert!(mixed_html.contains("vellir-mac-dots"));
+        assert!(mixed_html.contains("tok-fn"));
+
+        // Formal native PDF uses pure white formal paper and minimal code frame (no macOS dots).
+        let formal_html = render_standalone_html("Go", md, None, None, &ExportOptions::default());
+        assert!(formal_html.contains("--bg: #ffffff;"));
+        assert!(!formal_html.contains("<span class=\"vellir-mac-dots\">"));
+
+        let formal_pdf = render_pdf_bytes("Go", md, None, None, &ExportOptions::default()).unwrap();
+        assert!(formal_pdf.starts_with(b"%PDF-"));
+
+        let styled_pdf = render_pdf_bytes(
+            "Go",
+            md,
+            None,
+            None,
+            &ExportOptions {
+                format: ExportFormat::Pdf,
+                theme_spec: mixed_spec,
+                theme_is_dark: false,
+                code_block_style: CodeBlockStyle::MacWindow,
+                code_line_numbers: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(styled_pdf.starts_with(b"%PDF-"));
+    }
+
+    /// 验证三位数行号不会混入代码正文，也不会改变空行和缩进。
+    #[test]
+    fn html_line_numbers_preserve_code_text() {
+        let code = "    示例\n\n".repeat(50);
+        let md = format!("```\n{code}```\n");
+        let opts = ExportOptions {
+            format: ExportFormat::Html,
+            code_line_numbers: true,
+            ..ExportOptions::default()
+        };
+        let html = render_standalone_html("Code", &md, None, None, &opts);
+        assert!(html.contains("--ln-gutter: calc(3ch + 14px)"));
+        let content = html.split_once("<code>").unwrap().1.split_once("</code>").unwrap().0;
+        let marker = "<span class=\"vellir-code-ln\" aria-hidden=\"true\"></span>";
+        assert_eq!(content.matches(marker).count(), 100);
+        assert_eq!(content.replace(marker, ""), code);
     }
 }
