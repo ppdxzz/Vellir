@@ -18,6 +18,8 @@ pub struct FindState {
     pub active: Option<usize>,
     pub cache_key: (u64, u64, String, bool),
     pub focus_input: bool,
+    /// 与命中范围对应的文稿长度，用于平移编辑区之后的字节偏移。
+    pub matched_doc_bytes: usize,
 }
 
 impl FindState {

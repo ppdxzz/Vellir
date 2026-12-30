@@ -302,17 +302,7 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
     let mut next_math_block_id = 0usize;
     let mut i = 0usize;
 
-    // 1. Detect YAML Frontmatter at line 0 (`---` ... `---` / `...`), verifying the interior
-    // actually looks like YAML so a leading Markdown horizontal rule (`---`) is never misclassified.
-    if raw_lines.len() >= 3
-        && raw_lines[0].trim() == "---"
-        && let Some(close_idx) = raw_lines[1..]
-            .iter()
-            .position(|l| l.trim() == "---" || l.trim() == "...")
-            .map(|rel| rel + 1)
-        && close_idx > 1
-        && looks_like_yaml_frontmatter(&raw_lines[1..close_idx])
-    {
+    if let Some(close_idx) = frontmatter_end(raw_lines.iter().copied()) {
         result[0] = LineKind::FrontmatterFence { opening: true };
         for row_i in 1..close_idx {
             let line = raw_lines[row_i];
@@ -506,14 +496,14 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
     const NO_BOLD: u8 = 1 << 3;
     const NO_STRIKE: u8 = 1 << 4;
     const NO_WIKILINK: u8 = 1 << 5;
-    const NO_LINK: u8 = 1 << 6;
-    const NO_ITALIC: u8 = 1 << 7;
+    const NO_ITALIC: u8 = 1 << 6;
 
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut plain_start = 0;
     let mut exhausted: u8 = 0;
+    let mut next_link_start = 0;
 
     let flush_plain = |spans: &mut Vec<InlineSpan>, start: usize, end: usize| {
         if start < end {
@@ -692,28 +682,26 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
             }
         }
 
-        // Link: [label](url)
-        if bytes[i] == b'['
-            && (i == 0 || bytes[i - 1] != b'!')
-            && (exhausted & NO_LINK) == 0
-        {
-            if let Some((label_range, url, end_idx)) = parse_link_at(text, i) {
-                flush_plain(&mut spans, plain_start, i);
-                spans.push(InlineSpan {
-                    text: text[label_range.clone()].to_owned(),
-                    style: InlineStyle {
-                        link: true,
-                        ..InlineStyle::default()
-                    },
-                    full_range: i..end_idx,
-                    inner_range: label_range,
-                    target: Some(url),
-                });
-                i = end_idx;
-                plain_start = i;
-                continue;
-            } else if !text[i + 1..].contains("](") {
-                exhausted |= NO_LINK;
+        // 只跳过已排除的普通链接起点，区间内的双链和其他行内语法仍照常解析。
+        if bytes[i] == b'[' && i >= next_link_start && (i == 0 || bytes[i - 1] != b'!') {
+            match parse_link_at(text, i) {
+                Ok((label_range, url, end_idx)) => {
+                    flush_plain(&mut spans, plain_start, i);
+                    spans.push(InlineSpan {
+                        text: text[label_range.clone()].to_owned(),
+                        style: InlineStyle {
+                            link: true,
+                            ..InlineStyle::default()
+                        },
+                        full_range: i..end_idx,
+                        inner_range: label_range,
+                        target: Some(url),
+                    });
+                    i = end_idx;
+                    plain_start = i;
+                    continue;
+                }
+                Err(next) => next_link_start = next,
             }
         }
 
@@ -880,47 +868,30 @@ fn make_table_cell(line: &str, slot_start: usize, slot_end: usize) -> TableCell 
 /// Returns the byte length of a leading YAML Frontmatter block (`---` ... `---`/`...`)
 /// including its trailing newline, or `0` if none is present.
 pub(crate) fn frontmatter_byte_len(markdown: &str) -> usize {
-    let mut offset = 0usize;
-    let mut first_line = true;
-    let mut body_lines: Vec<&str> = Vec::new();
-
-    for segment in markdown.split_inclusive('\n') {
-        let stripped = segment.trim_end_matches(['\r', '\n']);
-        let trimmed = stripped.trim();
-        if first_line {
-            if trimmed != "---" {
-                return 0;
-            }
-            first_line = false;
-            offset += segment.len();
-            continue;
-        }
-        if trimmed == "---" || trimmed == "..." {
-            if !body_lines.is_empty() && looks_like_yaml_frontmatter(&body_lines) {
-                return offset + segment.len();
-            }
-            return 0;
-        }
-        body_lines.push(stripped);
-        offset += segment.len();
+    let mut offset = 0;
+    let lines = markdown.split_inclusive('\n').inspect(|line| offset += line.len());
+    if frontmatter_end(lines).is_some() {
+        offset
+    } else {
+        0
     }
-    0
 }
 
-/// Lightweight YAML frontmatter heuristic shared across preview, outline, and HTML export:
-/// rejects leading Markdown horizontal rules (`---\n\n# Chapter 1\n...---`) while accepting
-/// standard YAML key/value & list metadata.
-fn looks_like_yaml_frontmatter(lines: &[&str]) -> bool {
-    let Some(first) = lines.first() else {
-        return false;
-    };
-    if first.trim().is_empty() {
-        return false;
+/// 返回文首 YAML 的结束行号。预览、大纲和导出共用判定，遇到普通正文立即停止。
+pub(crate) fn frontmatter_end<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<usize> {
+    if lines.next()?.trim() != "---" {
+        return None;
     }
     let mut has_key_value = false;
-    for &line in lines {
+    for (i, line) in lines.enumerate() {
         let trimmed = line.trim();
+        if matches!(trimmed, "---" | "...") {
+            return has_key_value.then_some(i + 1);
+        }
         if trimmed.is_empty() {
+            if i == 0 {
+                return None;
+            }
             continue;
         }
         // Indented continuation or YAML sequence item (`- item`)
@@ -929,7 +900,7 @@ fn looks_like_yaml_frontmatter(lines: &[&str]) -> bool {
         }
         // Markdown ATX heading (`# Title`) is not YAML frontmatter
         if trimmed.starts_with("# ") || trimmed.starts_with("##") {
-            return false;
+            return None;
         }
         if trimmed.starts_with('#') {
             continue;
@@ -944,9 +915,9 @@ fn looks_like_yaml_frontmatter(lines: &[&str]) -> bool {
                 continue;
             }
         }
-        return false;
+        return None;
     }
-    has_key_value
+    None
 }
 
 pub(crate) fn pad_table_cells(cells: &mut Vec<TableCell>, col_count: usize, line_end: usize) {
@@ -1018,22 +989,17 @@ fn parse_wikilink_at(text: &str, start: usize) -> Option<(Range<usize>, String, 
     }
 }
 
-fn parse_link_at(text: &str, start: usize) -> Option<(Range<usize>, String, usize)> {
-    let rest = &text[start + 1..];
-    let close_bracket = rest.find(']')?;
-    if close_bracket == 0 {
-        return None;
-    }
-    let after_bracket = &rest[close_bracket + 1..];
-    if !after_bracket.starts_with('(') {
-        return None;
-    }
-    let close_paren = after_bracket[1..].find(')')?;
+/// 解析普通链接，匹配失败时返回下一次可能匹配的起点，避免重复搜索同一段文本。
+fn parse_link_at(text: &str, start: usize) -> Result<(Range<usize>, String, usize), usize> {
     let label_start = start + 1;
-    let label_end = label_start + close_bracket;
-    let url = after_bracket[1..1 + close_paren].trim().to_owned();
-    let end_idx = label_end + 1 + 1 + close_paren + 1;
-    Some((label_start..label_end, url, end_idx))
+    let label_end = label_start + text[label_start..].find(']').ok_or(text.len())?;
+    if label_start == label_end || text.as_bytes().get(label_end + 1) != Some(&b'(') {
+        return Err(label_end + 1);
+    }
+    let url_start = label_end + 2;
+    let url_end = url_start + text[url_start..].find(')').ok_or(text.len())?;
+    let url = text[url_start..url_end].trim().to_owned();
+    Ok((label_start..label_end, url, url_end + 1))
 }
 
 /// Parses a standalone image line:
@@ -1474,5 +1440,23 @@ mod tests {
         let spans = parse_inline_spans(&line);
         let reconstructed: String = spans.iter().map(|s| &line[s.full_range.clone()]).collect();
         assert_eq!(reconstructed, line);
+    }
+
+    /// 大量普通方括号后仍能识别双链和普通链接，空标签与未闭合链接保留原文。
+    #[test]
+    fn literal_brackets_preserve_later_links() {
+        let prefix = "[1] ".repeat(10_000);
+        let line = format!("{prefix}[]() [外层 [[笔记|别名]]] [甲[乙]( url )[丙]() [缺尾]( [末尾](");
+        let spans = parse_inline_spans(&line);
+        assert_eq!(spans.len(), 6);
+        assert_eq!(spans[0].text, format!("{prefix}[]() [外层 "));
+        assert!(spans[1].style.wikilink);
+        assert_eq!(&line[spans[1].inner_range.clone()], "别名");
+        assert_eq!(spans[2].text, "] ");
+        assert!(spans[3].style.link);
+        assert_eq!(&line[spans[3].full_range.clone()], "[甲[乙]( url )");
+        assert_eq!(spans[3].target.as_deref(), Some("url"));
+        assert_eq!(spans[4].target.as_deref(), Some(""));
+        assert_eq!(spans[5].text, " [缺尾]( [末尾](");
     }
 }

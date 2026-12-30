@@ -415,12 +415,11 @@ impl DocumentBuffer {
         self.mark_edited_range(start_char..end_char, true);
     }
 
-    pub fn delete_selection(&mut self) -> String {
+    pub fn delete_selection(&mut self) {
         let range = self.selection_range();
         if range.is_empty() {
-            return String::new();
+            return;
         }
-        let removed = self.selected_text();
         self.push_undo();
         let start_char = self.rope.byte_to_char(range.start);
         let end_char = self.rope.byte_to_char(range.end);
@@ -428,7 +427,6 @@ impl DocumentBuffer {
         self.caret = range.start;
         self.anchor = range.start;
         self.mark_edited_range(start_char..end_char, true);
-        removed
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -712,39 +710,7 @@ impl DocumentBuffer {
         if query.is_empty() {
             return Vec::new();
         }
-        let mut matches = Vec::new();
-        if case_sensitive {
-            if query.len() > self.len_bytes() {
-                return matches;
-            }
-            let needle = query.as_bytes();
-            let finder = memchr::memmem::Finder::new(needle);
-            // 合并短块后再查找，保留可能跨越任意多个块的尾部，已命中部分不再参与匹配。
-            let mut window = Vec::new();
-            let mut offset = 0;
-            let mut chunks = self.rope.chunks().peekable();
-            while let Some(chunk) = chunks.next() {
-                window.extend_from_slice(chunk.as_bytes());
-                if window.len() < needle.len() * 2 && chunks.peek().is_some() {
-                    continue;
-                }
-                let mut consumed = window.len().saturating_sub(needle.len() - 1);
-                for pos in finder.find_iter(&window) {
-                    let end = pos + needle.len();
-                    matches.push(offset + pos..offset + end);
-                    consumed = consumed.max(end);
-                }
-                window.drain(..consumed);
-                offset += consumed;
-            }
-            return matches;
-        }
-
-        CaselessPattern::new(query).scan(self.rope.chunks(), |range| {
-            matches.push(range);
-            true
-        });
-        matches
+        Self::find_in(self.rope.slice(..), query, case_sensitive)
     }
 
     /// Replaces `range` with `replacement` as one undo step and positions caret at the end.
@@ -768,30 +734,33 @@ impl DocumentBuffer {
         self.mark_edited_range(s_char..e_char, false);
     }
 
-    /// Replaces every occurrence of `query` with `replacement` in a single atomic undo step.
-    pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
-        let matches = self.find_matches(query, case_sensitive);
+    /// 按当前文稿已排序且互不重叠的查找结果，顺序重建正文并保留一次撤销。
+    pub fn replace_all(&mut self, matches: &[Range<usize>], replacement: &str) -> usize {
         if matches.is_empty() {
             return 0;
         }
         let norm = normalize_newlines(replacement);
         let mut builder = RopeBuilder::new();
-        let mut last = 0usize;
-        for m in &matches {
-            if m.start > last {
-                for chunk in self.rope.byte_slice(last..m.start).chunks() {
-                    builder.append(chunk);
+        let mut pending = matches.iter().peekable();
+        let mut offset = 0;
+        let mut cursor = 0;
+        for chunk in self.rope.chunks() {
+            let end = offset + chunk.len();
+            // 跨块命中只在起始块写一次替换文本，后续块跳过已替换的字节。
+            while let Some(hit) = pending.next_if(|hit| hit.start < end) {
+                if cursor < hit.start {
+                    builder.append(&chunk[cursor - offset..hit.start - offset]);
                 }
+                if !norm.is_empty() {
+                    builder.append(&norm);
+                }
+                cursor = hit.end;
             }
-            if !norm.is_empty() {
-                builder.append(&norm);
+            if cursor < end {
+                builder.append(&chunk[cursor - offset..]);
+                cursor = end;
             }
-            last = m.end;
-        }
-        if last < self.rope.len_bytes() {
-            for chunk in self.rope.byte_slice(last..).chunks() {
-                builder.append(chunk);
-            }
+            offset = end;
         }
         let rebuilt = builder.finish();
 
@@ -1405,6 +1374,68 @@ impl DocumentBuffer {
             }
         }
     }
+
+    /// 同一文稿的单行查询只重搜改动涉及的完整行，合并输入或拆行后按字节差平移后续命中。
+    pub fn refresh_matches(&self, query: &str, case_sensitive: bool, version: u64, old_len: usize, previous: &[Range<usize>]) -> Vec<Range<usize>> {
+        let (first, count) = if let Some(line) = self.single_line_edit_since(version) {
+            (line, 1)
+        } else if let Some((first, _, new)) = self.line_edit_since(version) {
+            (first, new)
+        } else {
+            return self.find_matches(query, case_sensitive);
+        };
+        let start = self.rope.line_to_byte(first);
+        let end = self.rope.line_to_byte(first + count);
+        if start == 0 && end == self.len_bytes() {
+            return self.find_matches(query, case_sensitive);
+        }
+        let old_end = old_len - (self.len_bytes() - end);
+        let prefix = previous.partition_point(|r| r.start < start);
+        let suffix = previous.partition_point(|r| r.start < old_end);
+        let changed = Self::find_in(self.rope.byte_slice(start..end), query, case_sensitive);
+        let mut result = Vec::with_capacity(prefix + changed.len() + (previous.len() - suffix));
+        result.extend_from_slice(&previous[..prefix]);
+        result.extend(changed.into_iter().map(|r| start + r.start..start + r.end));
+        result.extend(previous[suffix..].iter().map(|r| r.start - old_end + end..r.end - old_end + end));
+        result
+    }
+
+    /// 在整篇文稿或改动行的 Rope 切片中查找，返回相对切片起点的字节范围。
+    fn find_in(text: ropey::RopeSlice<'_>, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+        let mut matches = Vec::new();
+        if case_sensitive {
+            if query.len() > text.len_bytes() {
+                return matches;
+            }
+            let needle = query.as_bytes();
+            let finder = memchr::memmem::Finder::new(needle);
+            // 合并短块后再查找，保留可能跨越任意多个块的尾部，已命中部分不再参与匹配。
+            let mut window = Vec::new();
+            let mut offset = 0;
+            let mut chunks = text.chunks().peekable();
+            while let Some(chunk) = chunks.next() {
+                window.extend_from_slice(chunk.as_bytes());
+                if window.len() < needle.len() * 2 && chunks.peek().is_some() {
+                    continue;
+                }
+                let mut consumed = window.len().saturating_sub(needle.len() - 1);
+                for pos in finder.find_iter(&window) {
+                    let end = pos + needle.len();
+                    matches.push(offset + pos..offset + end);
+                    consumed = consumed.max(end);
+                }
+                window.drain(..consumed);
+                offset += consumed;
+            }
+            return matches;
+        }
+
+        CaselessPattern::new(query).scan(text.chunks(), |range| {
+            matches.push(range);
+            true
+        });
+        matches
+    }
 }
 
 enum ListContinuation {
@@ -1710,7 +1741,7 @@ mod tests {
         let cs = buf.find_matches("hello", true);
         assert_eq!(cs.len(), 1);
 
-        let count = buf.replace_all("hello", "Hi", false);
+        let count = buf.replace_all(&ci, "Hi");
         assert_eq!(count, 3);
         assert_eq!(buf.text(), "Hi 世界, Hi RUST, Hi!");
         assert!(buf.undo());
@@ -1919,7 +1950,7 @@ mod tests {
         assert_eq!(buf.cached_word_count.get(), Some(0));
         buf.insert_text("中文");
         assert_eq!(buf.cached_word_count.get(), Some(2));
-        buf.replace_all("中文", "text", true);
+        buf.replace_all(&buf.find_matches("中文", true), "text");
         assert_eq!(buf.word_count(), 1);
     }
 
@@ -1969,7 +2000,7 @@ mod tests {
         assert_eq!(buf.find_matches("İ", false), vec![4..6, 6..9, 9..11, 12..14]);
         assert_eq!(buf.find_matches("i", false), vec![6..7]);
         assert_eq!(buf.find_matches("\u{307}x", false), vec![15..18]);
-        assert_eq!(buf.replace_all("i\u{307}", "A", false), 4);
+        assert_eq!(buf.replace_all(&buf.find_matches("i\u{307}", false), "A"), 4);
         assert_eq!(buf.text(), "🙂AAA Ax\u{307}x");
 
         let long = "Ab".repeat(1200);
@@ -2095,13 +2126,27 @@ mod tests {
         let mut buf = DocumentBuffer::new(&doc);
         assert!(buf.text_snapshot().chunks().count() > 3);
         assert_eq!(buf.find_matches(&word, true), vec![1..2401, 2401..4801]);
-        assert_eq!(buf.replace_all(&word, "乙", true), 2);
+        assert_eq!(buf.replace_all(&buf.find_matches(&word, true), "乙"), 2);
         assert_eq!(buf.text(), "A乙乙甲");
         assert!(buf.undo());
         for size in [1, 2, 30, 331, 700, 1600, 1602] {
             let query = "甲".repeat(size);
             let expected: Vec<_> = doc.match_indices(&query).map(|(i, _)| i..i + query.len()).collect();
             assert_eq!(buf.find_matches(&query, true), expected);
+        }
+    }
+
+    /// 跨块命中、相邻命中和删除替换都应保持未匹配原文，且一次撤销可恢复。
+    #[test]
+    fn replace_all_streams_across_chunks() {
+        let text = format!("前缀{}后缀", "012345中a中a\n".repeat(2000));
+        for (query, replacement) in [("中a", ""), ("中a\n0", "新\n值"), ("0", "0🙂"), ("后缀", "尾")] {
+            let mut buf = DocumentBuffer::new(&text);
+            let matches = buf.find_matches(query, true);
+            assert_eq!(buf.replace_all(&matches, replacement), text.matches(query).count());
+            assert_eq!(buf.text(), text.replace(query, replacement));
+            assert!(buf.undo());
+            assert_eq!(buf.text(), text);
         }
     }
 }

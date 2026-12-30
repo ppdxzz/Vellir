@@ -41,24 +41,13 @@ impl EditorView {
         let font_rev = fonts.revision();
         let (caret_line, _) = self.buffer.byte_to_line_col(self.buffer.caret());
 
-        let desired_special = if self.mode == EditorMode::LivePreview
-            && self.layout.doc_id == self.buffer.doc_id()
-            && self.layout.doc_version == self.buffer.version()
-        {
-            self.layout
-                .special_blocks
-                .iter()
-                .find(|b| caret_line >= b.open_line && caret_line <= b.close_line)
-                .map(|b| b.open_line)
-        } else {
-            None
-        };
+        let same_text = self.layout.doc_id == self.buffer.doc_id() && self.layout.doc_version == self.buffer.version();
+        let desired_special = active_block(&self.layout.special_blocks, caret_line, self.mode);
 
         // Layout NEVER jumps when clicking headings, paragraphs, lists, quotes, tables, callouts,
         // or frontmatter! Only entering/leaving a multi-line Mermaid or `$$` block toggles its
         // live-editable source drawer below the rendered card.
-        let up_to_date = self.layout.doc_id == self.buffer.doc_id()
-            && self.layout.doc_version == self.buffer.version()
+        let up_to_date = same_text
             && self.layout.mode == self.mode
             && (self.layout.viewport_w - viewport_w).abs() < 0.5
             && (self.layout.scale_factor - scale).abs() < 0.01
@@ -73,31 +62,34 @@ impl EditorView {
         }
 
         // 局部编辑只重测受影响的行。
-        if self.try_incremental_layout(
-            fonts,
-            viewport_w,
-            scale,
-            font_rev,
-            caret_line,
-        ) {
+        if !same_text && self.try_incremental_layout(fonts, viewport_w, scale, font_rev, desired_special) {
             return;
         }
 
         let line_count = self.buffer.line_count();
-        let mut line_texts = Vec::with_capacity(line_count);
-        for i in 0..line_count {
-            line_texts.push(self.buffer.line_text(i));
-        }
-        let line_refs: Vec<&str> = line_texts.iter().map(String::as_str).collect();
-        let (line_kinds, tables) = classify_lines(&line_refs);
-        let special_blocks = collect_special_blocks(&line_kinds);
-        let active_special_block = if self.mode == EditorMode::LivePreview {
-            special_blocks
-                .iter()
-                .find(|b| caret_line >= b.open_line && caret_line <= b.close_line)
-                .map(|b| b.open_line)
+        // 窗口、字号、预览模式或折叠状态改变时，只重建受视图影响的几何信息。
+        let (line_texts, line_kinds, tables, special_blocks, active_special_block) = if same_text {
+            (
+                std::mem::take(&mut self.layout.line_texts),
+                std::mem::take(&mut self.layout.line_kinds),
+                std::mem::take(&mut self.layout.tables),
+                std::mem::take(&mut self.layout.special_blocks),
+                desired_special,
+            )
         } else {
-            None
+            let mut texts = Vec::with_capacity(line_count);
+            for line in self.buffer.text_snapshot().lines() {
+                let mut text = line.to_string();
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+                texts.push(text);
+            }
+            let line_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let (kinds, tables) = classify_lines(&line_refs);
+            let blocks = collect_special_blocks(&kinds);
+            let active = active_block(&blocks, caret_line, self.mode);
+            (texts, kinds, tables, blocks, active)
         };
 
         let (content_x, content_w) = match self.mode {
@@ -436,12 +428,17 @@ impl EditorView {
                 )
             {
                 // 结构变化时已重新分类，按原行号或距文末的行数定位内容和样式都未变的行。
-                let old_count = self.layout.line_texts.len();
-                let shifted = old_count.checked_sub(line_count - line_idx).filter(|&i| i != line_idx);
-                let old = [Some(line_idx), shifted].into_iter().flatten().find(|&i| {
-                    self.layout.line_texts.get(i) == Some(line_str) && self.layout.line_kinds[i] == *kind
-                });
-                old.map(|i| {
+                let old = if same_text {
+                    Some(line_idx)
+                } else {
+                    let old_count = self.layout.line_texts.len();
+                    let shifted = old_count.checked_sub(line_count - line_idx).filter(|&i| i != line_idx);
+                    [Some(line_idx), shifted].into_iter().flatten().find(|&i| {
+                        self.layout.line_texts.get(i) == Some(line_str) && self.layout.line_kinds[i] == *kind
+                    })
+                };
+                // 折叠时的占位行覆盖整行原文，展开时需要重新折行。
+                old.filter(|&i| self.layout.rows[self.layout.line_first_row[i]].height > 0.0).map(|i| {
                     let start = self.layout.line_first_row[i];
                     let end = self.layout.line_first_row.get(i + 1).copied().unwrap_or(self.layout.rows.len());
                     reused.clear();
@@ -456,12 +453,16 @@ impl EditorView {
 
         if self.layout.doc_id != self.buffer.doc_id() {
             self.remember_wrap();
-        } else if let Some(line) = self.buffer.single_line_edit_since(self.outline_version)
-            && matches!(self.layout.line_kinds.get(line), Some(LineKind::CodeFence { .. } | LineKind::FrontmatterFence { .. }))
-        {
-            // 先排版再取大纲时，已删除的围栏无法再从新行分类中识别。
-            self.outline_version = 0;
+        } else if !same_text {
+            // 编辑元数据可能改变整个文首的分类，已删除的围栏也无法再从新行分类中识别。
+            let was_yaml = matches!(self.layout.line_kinds.first(), Some(LineKind::FrontmatterFence { .. }));
+            let is_yaml = matches!(line_kinds.first(), Some(LineKind::FrontmatterFence { .. }));
+            let old_kind = self.buffer.single_line_edit_since(self.outline_version).and_then(|line| self.layout.line_kinds.get(line));
+            if was_yaml != is_yaml || matches!(old_kind, Some(LineKind::CodeFence { .. } | LineKind::FrontmatterFence { .. })) {
+                self.outline_version = 0;
+            }
         }
+        self.ime_caret_cache = None;
         self.layout = LayoutCache {
             doc_id: self.buffer.doc_id(),
             doc_version: self.buffer.version(),
@@ -567,7 +568,7 @@ impl EditorView {
         viewport_w: f32,
         scale: f32,
         font_rev: u64,
-        caret_line: usize,
+        desired_special: Option<usize>,
     ) -> bool {
         if self.layout.doc_id != self.buffer.doc_id()
             || self.layout.mode != self.mode
@@ -589,16 +590,6 @@ impl EditorView {
             return false;
         }
 
-        // Never bypass if entering/leaving a collapsed Mermaid/Math block.
-        let desired_special = if self.mode == EditorMode::LivePreview {
-            self.layout
-                .special_blocks
-                .iter()
-                .find(|b| caret_line >= b.open_line && caret_line <= b.close_line)
-                .map(|b| b.open_line)
-        } else {
-            None
-        };
         if self.layout.active_special_block != desired_special {
             return false;
         }
@@ -627,6 +618,9 @@ impl EditorView {
         let new_str = self.buffer.line_text(edit_line);
         let trimmed = new_str.trim();
         let old_kind = &self.layout.line_kinds[edit_line];
+        if self.forms_frontmatter(edit_line..edit_line + 1, std::slice::from_ref(&new_str)) {
+            return false;
+        }
 
         let new_kind = match old_kind {
             LineKind::CodeBlockLine { lang } if !lang.eq_ignore_ascii_case("mermaid") => {
@@ -657,14 +651,14 @@ impl EditorView {
                 }
             }
             LineKind::FrontmatterLine { .. } => {
-                if trimmed == "---" || trimmed == "..." {
+                // 仅修改冒号后的值不改变 YAML 判定，键名、缩进及列表项变化需重新分类。
+                let Some((key, value)) = new_str.split_once(':') else {
+                    return false;
+                };
+                if self.layout.line_texts[edit_line].split_once(':').map(|(k, _)| k) != Some(key) {
                     return false;
                 }
-                let (key, value) = match new_str.split_once(':') {
-                    Some((k, v)) => (k.trim().to_owned(), v.trim().to_owned()),
-                    None => (String::new(), trimmed.to_owned()),
-                };
-                LineKind::FrontmatterLine { key, value }
+                LineKind::FrontmatterLine { key: key.trim().to_owned(), value: value.trim().to_owned() }
             }
             LineKind::Empty
             | LineKind::Paragraph
@@ -693,10 +687,6 @@ impl EditorView {
                                     )
                                 })))
                     || (edit_line == 0 && trimmed == "---")
-                    || (edit_line > 0
-                        && edit_line < 20
-                        && self.layout.line_kinds.first() == Some(&LineKind::Rule)
-                        && new_str.contains(':'))
                     || (!trimmed.is_empty()
                         && trimmed
                             .bytes()
@@ -1240,10 +1230,7 @@ impl EditorView {
     fn rewrap_paragraphs(&mut self, fonts: &FontSystem, first: usize, old: usize, new: usize) -> bool {
         let layout = &self.layout;
         let end = first + old;
-        if layout.active_special_block.is_some()
-            || old.max(new) > 32
-            || (first < 20 && layout.line_kinds.first() == Some(&LineKind::Rule))
-        {
+        if layout.active_special_block.is_some() || old.max(new) > 32 {
             return false;
         }
         let around = first.saturating_sub(1)..(end + 1).min(layout.line_kinds.len());
@@ -1327,6 +1314,9 @@ impl EditorView {
             kinds.push(kind);
         }
 
+        if self.forms_frontmatter(first..end, &texts) {
+            return false;
+        }
         let line_delta = new as isize - old as isize;
         let row_delta = rows.len() as isize - (end_row - start_row) as isize;
         let tail = start_row + rows.len();
@@ -1466,6 +1456,25 @@ impl EditorView {
             active_special_block: layout.active_special_block,
         });
     }
+
+    /// 文首原为分隔线时，检查局部编辑是否让它变成 YAML 起始标记。
+    fn forms_frontmatter(&self, old: Range<usize>, replacement: &[String]) -> bool {
+        if self.layout.line_kinds[0] != LineKind::Rule {
+            return false;
+        }
+        let texts = &self.layout.line_texts;
+        let lines = texts[..old.start].iter().chain(replacement).chain(&texts[old.end..]);
+        crate::markdown::frontmatter_end(lines.map(String::as_str)).is_some()
+    }
+}
+
+/// 特殊块按行号有序且互不重叠，直接定位光标所在的公式或 Mermaid 块。
+fn active_block(blocks: &[super::SpecialBlockRange], line: usize, mode: EditorMode) -> Option<usize> {
+    if mode == EditorMode::Source {
+        return None;
+    }
+    let idx = blocks.partition_point(|block| block.close_line < line);
+    blocks.get(idx).filter(|block| block.open_line <= line).map(|block| block.open_line)
 }
 
 #[cfg(test)]
@@ -2031,5 +2040,63 @@ mod tests {
             "drawn_end={drawn_end}, content_right={}",
             editor.layout.content_x + editor.layout.content_w
         );
+    }
+
+    /// 展开 Mermaid 源码时，不能把折叠占位行当成已经折好的正文。
+    #[test]
+    fn expanded_mermaid_rewraps_hidden_source() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = format!("正文\n\n```mermaid\ngraph LR\nA[{}] --> B\n```", "长标签".repeat(40));
+        let mut editor = EditorView::new(&text, Locale::ZhCn);
+        editor.ensure_layout(&fonts, 2.0);
+        assert_eq!(editor.layout.rows[editor.layout.line_first_row[4]].height, 0.0);
+        editor.buffer.set_caret(editor.buffer.line_content_byte_range(4).start, false);
+        compare_with_fresh(&mut editor, &fonts);
+        assert!(editor.layout.line_first_row[5] > editor.layout.line_first_row[4] + 1);
+    }
+
+    /// 文稿未变时沿用行文本和分类，切换视图后的行、表格及光标位置与重新打开一致。
+    #[test]
+    fn reflow_reuses_parsed_text_until_document_changes() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = "# 标题\n\n|甲|乙|\n|---|---|\n|中文|✍️|\n\n$$\nx + y\n$$\n\n尾行\n";
+        let mut editor = EditorView::new(text, Locale::ZhCn);
+        editor.ensure_layout(&fonts, 2.0);
+        let texts = editor.layout.line_texts.as_ptr();
+        let kinds = editor.layout.line_kinds.as_ptr();
+        for mode in [EditorMode::Source, EditorMode::LivePreview] {
+            editor.set_mode(mode);
+            compare_with_fresh(&mut editor, &fonts);
+            editor.viewport_size.0 -= 100.0;
+            editor.set_font_scale(1.2);
+            compare_with_fresh(&mut editor, &fonts);
+            assert_eq!(editor.layout.line_texts.as_ptr(), texts);
+            assert_eq!(editor.layout.line_kinds.as_ptr(), kinds);
+        }
+        editor.buffer.insert_text("```rs\n");
+        compare_with_fresh(&mut editor, &fonts);
+        editor.load_text("另一份文稿\n");
+        compare_with_fresh(&mut editor, &fonts);
+    }
+
+    /// 修改开头分隔线之间的内容时，YAML 和普通 Markdown 可以相互转换。
+    #[test]
+    fn reflow_tracks_frontmatter_boundaries_after_source_edits() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let mut editor = EditorView::new("---\ntitle: abc\n---\n正文", Locale::ZhCn);
+        for (line, replacement) in [(1, "title: def"), (1, "# 标题"), (1, "title: abc\n错误"), (2, ""), (2, "普通文字")] {
+            editor.set_mode(EditorMode::Source);
+            editor.ensure_layout(&fonts, 2.0);
+            let range = editor.buffer.line_content_byte_range(line);
+            editor.buffer.set_selection(range.start, range.end);
+            if replacement.is_empty() {
+                editor.buffer.delete_selection();
+            } else {
+                editor.buffer.insert_text(replacement);
+            }
+            editor.ensure_layout(&fonts, 2.0);
+            editor.set_mode(EditorMode::LivePreview);
+            compare_with_fresh(&mut editor, &fonts);
+        }
     }
 }

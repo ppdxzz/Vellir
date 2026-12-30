@@ -1122,8 +1122,8 @@ impl EditorView {
                     edited = true;
                 }
             } else if self.buffer.has_selection() {
-                let cut = self.buffer.delete_selection();
-                ui.copy_text(cut);
+                ui.copy_text(self.buffer.selected_text());
+                self.buffer.delete_selection();
                 edited = true;
             }
         }

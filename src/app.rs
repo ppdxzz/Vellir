@@ -1650,9 +1650,9 @@ impl VellirApp {
         self.find.open = true;
         self.find.replace_open = with_replace;
         self.find.focus_input = true;
-        if self.editor.buffer.has_selection() {
+        if (1..=120).contains(&self.editor.buffer.selection_range().len()) {
             let sel = self.editor.buffer.selected_text();
-            if !sel.is_empty() && !sel.contains('\n') && sel.len() <= 120 {
+            if !sel.contains('\n') {
                 self.find.query = sel;
             }
         }
@@ -1680,8 +1680,16 @@ impl VellirApp {
         let doc_id = self.editor.buffer.doc_id();
         let version = self.editor.buffer.version();
         let (previous_id, previous_version, query, sensitive) = &self.find.cache_key;
-        if *previous_id != doc_id || *previous_version != version || *query != self.find.query || *sensitive != self.find.case_sensitive {
-            self.find.matches = self.editor.buffer.find_matches(&self.find.query, self.find.case_sensitive).into();
+        let same_search = *previous_id == doc_id && *query == self.find.query && *sensitive == self.find.case_sensitive;
+        if !same_search || *previous_version != version {
+            let buffer = &self.editor.buffer;
+            let matches = if same_search && !query.contains('\n') {
+                buffer.refresh_matches(query, *sensitive, *previous_version, self.find.matched_doc_bytes, &self.find.matches)
+            } else {
+                buffer.find_matches(&self.find.query, self.find.case_sensitive)
+            };
+            self.find.matches = matches.into();
+            self.find.matched_doc_bytes = buffer.len_bytes();
             self.find.cache_key = (doc_id, version, self.find.query.clone(), self.find.case_sensitive);
 
             if self.find.matches.is_empty() {
@@ -1740,7 +1748,6 @@ impl VellirApp {
         self.editor
             .buffer
             .replace_range(range, &self.find.replace_query);
-        self.find.invalidate_cache();
         self.refresh_find_matches(true);
     }
 
@@ -1748,12 +1755,8 @@ impl VellirApp {
         if self.find.query.is_empty() {
             return;
         }
-        let count = self.editor.buffer.replace_all(
-            &self.find.query,
-            &self.find.replace_query,
-            self.find.case_sensitive,
-        );
-        self.find.invalidate_cache();
+        self.refresh_find_matches(false);
+        let count = self.editor.buffer.replace_all(&self.find.matches, &self.find.replace_query);
         self.refresh_find_matches(false);
         self.set_notice(
             format_replaced_count(self.config.locale, count),
@@ -3946,5 +3949,58 @@ mod tests {
         assert!(!app.update_dialog.trigger);
         let tree = ctx.accessibility();
         assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("官网下载")));
+    }
+
+    /// 逐次对照全量查找，覆盖大小写展开、拆行、合行、空行、末行以及跨行查询。
+    #[test]
+    fn edited_find_matches_agree_with_full_scan() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.find.open = true;
+        for (query, sensitive) in [("ab", true), ("ab", false), ("i\u{307}", false), ("ab\n", false)] {
+            app.editor.load_text("abİ\n\nAb\nİab");
+            app.find.query = query.to_owned();
+            app.find.case_sensitive = sensitive;
+            app.refresh_find_matches(false);
+            for (line, replacement) in [(1, "abİ"), (2, "ab\nAB"), (3, ""), (0, "İ\nab"), (5, "ab"), (5, "")] {
+                let range = app.editor.buffer.line_content_byte_range(line);
+                app.editor.buffer.set_selection(range.start, range.end);
+                if replacement.is_empty() {
+                    app.editor.buffer.delete_selection();
+                } else {
+                    app.editor.buffer.insert_text(replacement);
+                }
+                let caret = app.editor.buffer.caret();
+                app.refresh_find_matches(false);
+                assert_eq!(app.editor.buffer.caret(), caret);
+                assert_eq!(&*app.find.matches, app.editor.buffer.find_matches(query, sensitive));
+            }
+            app.editor.buffer.set_caret(app.editor.buffer.line_content_byte_range(2).start, false);
+            app.editor.buffer.backspace();
+            app.refresh_find_matches(false);
+            assert_eq!(&*app.find.matches, app.editor.buffer.find_matches(query, sensitive));
+            assert!(app.editor.buffer.undo());
+            app.refresh_find_matches(false);
+            assert_eq!(&*app.find.matches, app.editor.buffer.find_matches(query, sensitive));
+        }
+    }
+
+    /// 全部替换必须使用最新文稿的命中，撤销后再次查找也要恢复原偏移。
+    #[test]
+    fn replace_all_refreshes_before_reusing_cached_ranges() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.load_text("ab\nAB\n末尾");
+        app.open_find_bar(true);
+        app.find.query = "ab".to_owned();
+        app.find.replace_query = "文".to_owned();
+        app.refresh_find_matches(false);
+        app.editor.buffer.insert_text("前缀ab");
+        app.replace_all_matches();
+        assert_eq!(app.editor.buffer.text(), "前缀文文\n文\n末尾");
+        assert!(app.find.matches.is_empty());
+        assert!(app.editor.buffer.undo());
+        app.refresh_find_matches(false);
+        assert_eq!(&*app.find.matches, app.editor.buffer.find_matches("ab", false));
     }
 }
