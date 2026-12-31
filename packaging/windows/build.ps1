@@ -1,4 +1,4 @@
-param([string]$Version = "")
+﻿param([string]$Version = "")
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -81,8 +81,19 @@ Copy-Item -LiteralPath "$root\target\$target\release\vellir.exe" -Destination $e
 if ((Get-Item $exe).VersionInfo.ProductVersion -cne $Version) {
     throw "程序内嵌版本校验失败"
 }
+$licenseSrc = Join-Path $root "LICENSE"
+$noticesSrc = Join-Path $root "THIRD-PARTY-NOTICES.txt"
+foreach ($required in @($licenseSrc, $noticesSrc)) {
+    if (!(Test-Path -LiteralPath $required) -or (Get-Item -LiteralPath $required).Length -le 0) {
+        throw "缺少必需的开源协议或第三方声明文件: $required"
+    }
+}
+$licenseDst = Join-Path $stage "LICENSE"
+$noticesDst = Join-Path $stage "THIRD-PARTY-NOTICES.txt"
+Copy-Item -LiteralPath $licenseSrc -Destination $licenseDst -Force
+Copy-Item -LiteralPath $noticesSrc -Destination $noticesDst -Force
 $zip = Join-Path $dist "Vellir-v$Version-windows-x64.zip"
-Compress-Archive -LiteralPath $exe -DestinationPath $zip -CompressionLevel Optimal -Force
+Compress-Archive -LiteralPath @($exe, $licenseDst, $noticesDst) -DestinationPath $zip -CompressionLevel Optimal -Force
 if ($env:VELLIR_UPDATE_PUBLIC_KEY) {
     Copy-Item -LiteralPath $exe -Destination (Join-Path $dist "Vellir-v$Version-windows-x64.exe") -Force
 }

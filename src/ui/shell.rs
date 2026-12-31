@@ -182,6 +182,17 @@ pub fn show_toolbar(
                     .tooltip(s.appearance_tip)
                     .response(),
             );
+
+            if ui
+                .button("")
+                .icon(IconName::Settings)
+                .ghost()
+                .small()
+                .tooltip(s.preferences_tip)
+                .clicked()
+            {
+                out.push(Command::OpenPreferences);
+            }
         });
 
     if let Some(trigger) = palette_resp {

@@ -45,8 +45,209 @@ pub struct AppearanceDialogProps<'a> {
     pub theme_rev: u64,
 }
 
-/// Shared Appearance & Typography panel body used by both the anchored toolbar Popover
-/// and the `Cmd+,` keyboard dialog.
+/// 供调色板和偏好设置共用的主题预览、代码配色及主题管理区域。
+pub(crate) fn render_appearance_themes_body(
+    ui: &mut Ui<'_>,
+    props: &AppearanceDialogProps<'_>,
+    out: &mut Vec<Command>,
+) {
+    let s = props.locale.strings();
+    let entries = props.registry.entries();
+    let code_entries = props.registry.code_entries();
+    let theme = ui.theme();
+
+    // 1. Appearance mode (System / Light / Dark)
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.text(s.appearance_mode_label).text_sm().font_semibold().muted();
+        let mut mode = props.appearance;
+        if ui
+            .segmented(&mut mode)
+            .small()
+            .w_fill()
+            .aria_label(s.appearance_mode_label)
+            .children(|g| {
+                g.item(AppearanceMode::System, s.appearance_auto);
+                g.item(AppearanceMode::Light, s.appearance_light);
+                g.item(AppearanceMode::Dark, s.appearance_dark);
+            })
+        {
+            out.push(Command::SetAppearance(mode));
+        }
+    });
+
+    let light_page = props.registry.resolve_page(props.light_theme, BuiltinTheme::Paper);
+    let dark_page = props.registry.resolve_page(props.dark_theme, BuiltinTheme::Graphite);
+    // 2. Built-in Page Themes: 3 Light + 3 Dark in neat 3-column mini-card grids
+    page_theme_card_grid(
+        ui,
+        s.theme_section_light,
+        entries,
+        |e| !e.is_dark && !e.is_custom,
+        &light_page.key,
+        !props.active_is_dark,
+        props.appearance == AppearanceMode::System,
+        props.locale,
+        props.theme_rev,
+        out,
+    );
+
+    page_theme_card_grid(
+        ui,
+        s.theme_section_dark,
+        entries,
+        |e| e.is_dark && !e.is_custom,
+        &dark_page.key,
+        props.active_is_dark,
+        props.appearance == AppearanceMode::System,
+        props.locale,
+        props.theme_rev,
+        out,
+    );
+
+    // Custom page themes (only shown if installed / imported from Theme Market)
+    if entries.iter().any(|e| e.is_custom) {
+        custom_page_theme_grid(
+            ui,
+            s.theme_section_custom,
+            entries,
+            &light_page.key,
+            &dark_page.key,
+            props.active_is_dark,
+            props.appearance == AppearanceMode::System,
+            props.locale,
+            props.theme_rev,
+            out,
+        );
+    }
+
+    ui.separator();
+
+    // 3. Code Theme (independently remembered for Light & Dark modes)
+    let (code_section_title, active_code_key, active_page) = if props.active_is_dark {
+        (s.code_theme_section_dark, props.dark_code_theme, dark_page)
+    } else {
+        (s.code_theme_section_light, props.light_code_theme, light_page)
+    };
+    let default_code_name = props.registry.effective_code_theme_name(&CodeThemeKey::FollowPage, active_page, props.locale);
+    let is_follow = props.registry.find_code(active_code_key).is_none();
+
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
+            ui.text(code_section_title)
+                .text_sm()
+                .font_semibold()
+                .muted();
+            ui.spacer();
+            let follow_prefix = if props.locale == Locale::ZhCn {
+                "默认"
+            } else {
+                "Default"
+            };
+            let follow_lbl = format!("{follow_prefix} · {default_code_name}");
+            let follow_short = truncate_chars(&follow_lbl, 26);
+            let (_, resp) = ui
+                .row()
+                .px(8)
+                .py(3)
+                .rounded_full()
+                .bg(if is_follow {
+                    theme.accent.alpha(0.14)
+                } else {
+                    theme.muted.alpha(0.7)
+                })
+                .border(
+                    1,
+                    if is_follow {
+                        theme.accent.alpha(0.55)
+                    } else {
+                        theme.border
+                    },
+                )
+                .hover(|st| st.bg(theme.accent.alpha(0.18)))
+                .children_with_response(|ui| {
+                    ui.text(follow_short.as_ref())
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(if is_follow {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground
+                        });
+                });
+            ui.tooltip(
+                &resp,
+                format!("{}: {default_code_name}", s.code_theme_follow_page),
+            );
+            if resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if resp.clicked() {
+                out.push(Command::SelectCodeTheme(CodeThemeKey::FollowPage));
+            }
+        });
+
+        // 2-column grid of compact code theme cards
+        let mut idx = 0usize;
+        while idx < code_entries.len() {
+            ui.row().w_fill().gap(6).children(|ui| {
+                for col in 0..2 {
+                    let ci = idx + col;
+                    if let Some(centry) = code_entries.get(ci) {
+                        let is_selected = &centry.key == active_code_key;
+                        render_code_theme_card(
+                            ui,
+                            ci,
+                            centry,
+                            is_selected,
+                            props.locale,
+                            props.theme_rev,
+                            out,
+                        );
+                    } else {
+                        ui.column().fill();
+                    }
+                }
+            });
+            idx += 2;
+        }
+    });
+
+    ui.separator();
+
+    // 4. Clean Theme Market / Custom Theme utility footer
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        if ui
+            .button(s.import_theme_btn)
+            .icon(IconName::FilePlus)
+            .ghost()
+            .small()
+            .clicked()
+        {
+            out.push(Command::ImportThemeDialog);
+        }
+        ui.spacer();
+        if ui
+            .button(s.custom_themes_folder_btn)
+            .icon(IconName::FolderOpen)
+            .ghost()
+            .small()
+            .clicked()
+        {
+            out.push(Command::OpenThemesFolder);
+        }
+        if ui
+            .button(s.refresh_themes_btn)
+            .icon(IconName::Refresh)
+            .ghost()
+            .small()
+            .clicked()
+        {
+            out.push(Command::RefreshCustomThemes);
+        }
+    });
+}
+
+/// Shared Appearance & Typography panel body used by the anchored toolbar Popover.
 pub fn render_appearance_panel_content(
     ui: &mut Ui<'_>,
     props: &AppearanceDialogProps<'_>,
@@ -54,14 +255,11 @@ pub fn render_appearance_panel_content(
     out: &mut Vec<Command>,
 ) {
     let s = props.locale.strings();
-    let entries = props.registry.entries();
-    let code_entries = props.registry.code_entries();
-    let theme = ui.theme();
     let win_h = ui.window_size().1;
     let body_max_h = if win_h > 0.0 {
-        (win_h - 132.0).clamp(240.0, 560.0)
+        (win_h - 156.0).clamp(220.0, 540.0)
     } else {
-        540.0
+        520.0
     };
 
     ui.column().w_fill().gap(10).children(|ui| {
@@ -81,300 +279,92 @@ pub fn render_appearance_panel_content(
             .scrollbar(cpui::Scrollbar::Auto)
             .gap(10)
             .children(|ui| match *active_tab {
-            AppearanceTab::Themes => {
-                // 1. Appearance mode (System / Light / Dark)
-                ui.column().w_fill().gap(5).children(|ui| {
-                    ui.text(s.appearance_mode_label).text_sm().font_semibold().muted();
-                    let mut mode = props.appearance;
-                    if ui
-                        .segmented(&mut mode)
-                        .small()
-                        .w_fill()
-                        .aria_label(s.appearance_mode_label)
-                        .children(|g| {
-                            g.item(AppearanceMode::System, s.appearance_auto);
-                            g.item(AppearanceMode::Light, s.appearance_light);
-                            g.item(AppearanceMode::Dark, s.appearance_dark);
-                        })
-                    {
-                        out.push(Command::SetAppearance(mode));
-                    }
-                });
-
-                let light_page = props.registry.resolve_page(props.light_theme, BuiltinTheme::Paper);
-                let dark_page = props.registry.resolve_page(props.dark_theme, BuiltinTheme::Graphite);
-                // 2. Built-in Page Themes: 3 Light + 3 Dark in neat 3-column mini-card grids
-                page_theme_card_grid(
-                    ui,
-                    s.theme_section_light,
-                    entries,
-                    |e| !e.is_dark && !e.is_custom,
-                    &light_page.key,
-                    !props.active_is_dark,
-                    props.appearance == AppearanceMode::System,
-                    props.locale,
-                    props.theme_rev,
-                    out,
-                );
-
-                page_theme_card_grid(
-                    ui,
-                    s.theme_section_dark,
-                    entries,
-                    |e| e.is_dark && !e.is_custom,
-                    &dark_page.key,
-                    props.active_is_dark,
-                    props.appearance == AppearanceMode::System,
-                    props.locale,
-                    props.theme_rev,
-                    out,
-                );
-
-                // Custom page themes (only shown if installed / imported from Theme Market)
-                if entries.iter().any(|e| e.is_custom) {
-                    custom_page_theme_grid(
-                        ui,
-                        s.theme_section_custom,
-                        entries,
-                        &light_page.key,
-                        &dark_page.key,
-                        props.active_is_dark,
-                        props.appearance == AppearanceMode::System,
-                        props.locale,
-                        props.theme_rev,
-                        out,
-                    );
-                }
-
-                ui.separator();
-
-                // 3. Code Theme (independently remembered for Light & Dark modes)
-                let (code_section_title, active_code_key, active_page) = if props.active_is_dark {
-                    (s.code_theme_section_dark, props.dark_code_theme, dark_page)
-                } else {
-                    (s.code_theme_section_light, props.light_code_theme, light_page)
-                };
-                let default_code_name = props.registry.effective_code_theme_name(&CodeThemeKey::FollowPage, active_page, props.locale);
-                let is_follow = props.registry.find_code(active_code_key).is_none();
-
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        ui.text(code_section_title)
+                AppearanceTab::Themes => render_appearance_themes_body(ui, props, out),
+                AppearanceTab::Layout => {
+                    // 1. Page width
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text(s.typography_width_label)
                             .text_sm()
                             .font_semibold()
                             .muted();
-                        ui.spacer();
-                        let follow_prefix = if props.locale == Locale::ZhCn {
-                            "默认"
-                        } else {
-                            "Default"
-                        };
-                        let follow_lbl = format!("{follow_prefix} · {default_code_name}");
-                        let follow_short = truncate_chars(&follow_lbl, 26);
-                        let (_, resp) = ui
-                            .row()
-                            .px(8)
-                            .py(3)
-                            .rounded_full()
-                            .bg(if is_follow {
-                                theme.accent.alpha(0.14)
-                            } else {
-                                theme.muted.alpha(0.7)
-                            })
-                            .border(
-                                1,
-                                if is_follow {
-                                    theme.accent.alpha(0.55)
-                                } else {
-                                    theme.border
-                                },
-                            )
-                            .hover(|st| st.bg(theme.accent.alpha(0.18)))
-                            .children_with_response(|ui| {
-                                ui.text(follow_short.as_ref())
-                                    .text_size(11)
-                                    .font_semibold()
-                                    .text_color(if is_follow {
-                                        theme.accent
-                                    } else {
-                                        theme.muted_foreground
-                                    });
-                            });
-                        ui.tooltip(
-                            &resp,
-                            format!("{}: {default_code_name}", s.code_theme_follow_page),
-                        );
-                        if resp.hovered() {
-                            ui.set_cursor(CursorIcon::Pointer);
-                        }
-                        if resp.clicked() {
-                            out.push(Command::SelectCodeTheme(CodeThemeKey::FollowPage));
-                        }
+                        props.choose_width(ui, out);
                     });
 
-                    // 2-column grid of compact code theme cards
-                    let mut idx = 0usize;
-                    while idx < code_entries.len() {
-                        ui.row().w_fill().gap(6).children(|ui| {
-                            for col in 0..2 {
-                                let ci = idx + col;
-                                if let Some(centry) = code_entries.get(ci) {
-                                    let is_selected = &centry.key == active_code_key;
-                                    render_code_theme_card(
-                                        ui,
-                                        ci,
-                                        centry,
-                                        is_selected,
-                                        props.locale,
-                                        props.theme_rev,
-                                        out,
-                                    );
-                                } else {
-                                    ui.column().fill();
-                                }
+                    // 2. Line spacing
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text(s.typography_spacing_label)
+                            .text_sm()
+                            .font_semibold()
+                            .muted();
+                        props.choose_spacing(ui, out);
+                    });
+
+                    // 3. Writing flow toggles
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text(s.flow_section_label)
+                            .text_sm()
+                            .font_semibold()
+                            .muted();
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            let mut focus = props.typography.focus_mode;
+                            if toggle_chip_with_tip(ui, s.focus_badge, Some(s.focus_mode_label), &mut focus) {
+                                out.push(Command::ToggleFocusMode);
+                            }
+                            let mut tw = props.typography.typewriter_mode;
+                            if toggle_chip_with_tip(ui, s.typewriter_badge, Some(s.typewriter_mode_label), &mut tw) {
+                                out.push(Command::ToggleTypewriterMode);
                             }
                         });
-                        idx += 2;
-                    }
-                });
-
-                ui.separator();
-
-                // 4. Clean Theme Market / Custom Theme utility footer
-                ui.row().w_fill().gap(4).items_center().children(|ui| {
-                    if ui
-                        .button(s.import_theme_btn)
-                        .icon(IconName::FilePlus)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        out.push(Command::ImportThemeDialog);
-                    }
-                    ui.spacer();
-                    if ui
-                        .button(s.custom_themes_folder_btn)
-                        .icon(IconName::FolderOpen)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        out.push(Command::OpenThemesFolder);
-                    }
-                    if ui
-                        .button(s.refresh_themes_btn)
-                        .icon(IconName::Refresh)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        out.push(Command::RefreshCustomThemes);
-                    }
-                });
-            }
-            AppearanceTab::Layout => {
-                // 1. Page width
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(s.typography_width_label)
-                        .text_sm()
-                        .font_semibold()
-                        .muted();
-                    let mut width = props.typography.column_width;
-                    if ui
-                        .segmented(&mut width)
-                        .small()
-                        .w_fill()
-                        .aria_label(s.typography_width_label)
-                        .children(|g| {
-                            g.item(ColumnWidth::Narrow, s.width_narrow);
-                            g.item(ColumnWidth::Standard, s.width_standard);
-                            g.item(ColumnWidth::Wide, s.width_wide);
-                        })
-                    {
-                        out.push(Command::SetColumnWidth(width));
-                    }
-                });
-
-                // 2. Line spacing
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(s.typography_spacing_label)
-                        .text_sm()
-                        .font_semibold()
-                        .muted();
-                    let mut spacing = props.typography.line_spacing;
-                    if ui
-                        .segmented(&mut spacing)
-                        .small()
-                        .w_fill()
-                        .aria_label(s.typography_spacing_label)
-                        .children(|g| {
-                            g.item(LineSpacing::Compact, s.spacing_compact);
-                            g.item(LineSpacing::Comfortable, s.spacing_comfortable);
-                            g.item(LineSpacing::Relaxed, s.spacing_relaxed);
-                        })
-                    {
-                        out.push(Command::SetLineSpacing(spacing));
-                    }
-                });
-
-                // 3. Writing flow toggles
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(s.flow_section_label)
-                        .text_sm()
-                        .font_semibold()
-                        .muted();
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        let mut focus = props.typography.focus_mode;
-                        if toggle_chip_with_tip(ui, s.focus_badge, Some(s.focus_mode_label), &mut focus) {
-                            out.push(Command::ToggleFocusMode);
-                        }
-                        let mut tw = props.typography.typewriter_mode;
-                        if toggle_chip_with_tip(ui, s.typewriter_badge, Some(s.typewriter_mode_label), &mut tw) {
-                            out.push(Command::ToggleTypewriterMode);
-                        }
                     });
-                });
 
-                ui.separator();
+                    ui.separator();
 
-                // 4. Code block appearance & behavior
-                ui.column().w_fill().gap(8).children(|ui| {
-                    ui.text(s.code_block_section_label)
-                        .text_sm()
-                        .font_semibold()
-                        .muted();
-                    let mut code_style = props.typography.code_block_style;
-                    if ui
-                        .segmented(&mut code_style)
-                        .small()
-                        .w_fill()
-                        .aria_label(s.code_block_section_label)
-                        .children(|g| {
-                            g.item(CodeBlockStyle::MacWindow, s.code_style_macos);
-                            g.item(CodeBlockStyle::Minimal, s.code_style_minimal);
-                        })
-                    {
-                        out.push(Command::SetCodeBlockStyle(code_style));
-                    }
+                    // 4. Code block appearance & behavior
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text(s.code_block_section_label)
+                            .text_sm()
+                            .font_semibold()
+                            .muted();
+                        props.choose_code_style(ui, out);
 
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        let mut line_nums = props.typography.code_line_numbers;
-                        if toggle_chip(ui, s.code_line_numbers_label, &mut line_nums) {
-                            out.push(Command::ToggleCodeLineNumbers);
-                        }
-                        let mut word_wrap = props.typography.code_word_wrap;
-                        if toggle_chip(ui, s.code_word_wrap_label, &mut word_wrap) {
-                            out.push(Command::ToggleCodeWordWrap);
-                        }
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            let mut line_nums = props.typography.code_line_numbers;
+                            if toggle_chip(ui, s.code_line_numbers_label, &mut line_nums) {
+                                out.push(Command::ToggleCodeLineNumbers);
+                            }
+                            let mut word_wrap = props.typography.code_word_wrap;
+                            if toggle_chip(ui, s.code_word_wrap_label, &mut word_wrap) {
+                                out.push(Command::ToggleCodeWordWrap);
+                            }
+                        });
                     });
-                });
+                }
+            });
+
+        ui.separator();
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.spacer();
+            let more_lbl = if props.locale == Locale::ZhCn {
+                "打开全部偏好设置…"
+            } else {
+                "All Preferences…"
+            };
+            if ui
+                .button(more_lbl)
+                .icon(IconName::Settings)
+                .ghost()
+                .small()
+                .clicked()
+            {
+                ui.close_popover();
+                out.push(Command::OpenPreferences);
             }
         });
     });
 }
 
 const MODAL_DIALOGS: [&str; 8] = [
-    "appearance",
+    super::preferences::PREFERENCES_DIALOG_ID,
     "quick_open",
     "all_tabs",
     "export_dialog",
@@ -396,28 +386,6 @@ pub fn close_other_dialogs(ui: &mut Ui<'_>, keep: Option<&str>) {
 /// Returns true when any non-confirmation modal dialog is currently open.
 pub fn any_modal_dialog_open(ui: &Ui<'_>) -> bool {
     MODAL_DIALOGS.iter().any(|id| ui.is_dialog_open(id))
-}
-
-pub fn show_appearance_dialog(
-    ui: &mut Ui<'_>,
-    trigger: &mut bool,
-    props: &AppearanceDialogProps<'_>,
-    active_tab: &mut AppearanceTab,
-    out: &mut Vec<Command>,
-) {
-    if std::mem::take(trigger) {
-        close_other_dialogs(ui, Some("appearance"));
-        ui.open_dialog("appearance");
-    }
-
-    let s = props.locale.strings();
-    ui.dialog("appearance")
-        .title(s.appearance_title)
-        .children(|ui| {
-            ui.column().w(356).children(|ui| {
-                render_appearance_panel_content(ui, props, active_tab, out);
-            });
-        });
 }
 
 #[derive(Debug, Default)]
@@ -694,7 +662,7 @@ pub fn show_export_dialog(
     ExportDialogDecision::None
 }
 
-fn truncate_chars(s: &str, max_units: usize) -> Cow<'_, str> {
+pub(super) fn truncate_chars(s: &str, max_units: usize) -> Cow<'_, str> {
     let char_units = |ch: char| -> usize {
         if crate::export::fonts::is_wide_cjk(ch) { 2 } else { 1 }
     };
@@ -2526,6 +2494,64 @@ fn update_dialog_min_window_layout_and_failed_manual_actions() {
                 let expected = if locale == Locale::ZhCn { UpdateDialogDecision::DownloadWebsite } else { UpdateDialogDecision::DownloadGitHub };
                 assert_eq!(app.2, expected);
             }
+        }
+    }
+}
+
+impl AppearanceDialogProps<'_> {
+    /// 选择正文栏宽。
+    pub(crate) fn choose_width(&self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
+        let s = self.locale.strings();
+        let mut width = self.typography.column_width;
+        if ui
+            .segmented(&mut width)
+            .small()
+            .w_fill()
+            .aria_label(s.typography_width_label)
+            .children(|g| {
+                g.item(ColumnWidth::Narrow, s.width_narrow);
+                g.item(ColumnWidth::Standard, s.width_standard);
+                g.item(ColumnWidth::Wide, s.width_wide);
+            })
+        {
+            out.push(Command::SetColumnWidth(width));
+        }
+    }
+
+    /// 选择正文行距。
+    pub(crate) fn choose_spacing(&self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
+        let s = self.locale.strings();
+        let mut spacing = self.typography.line_spacing;
+        if ui
+            .segmented(&mut spacing)
+            .small()
+            .w_fill()
+            .aria_label(s.typography_spacing_label)
+            .children(|g| {
+                g.item(LineSpacing::Compact, s.spacing_compact);
+                g.item(LineSpacing::Comfortable, s.spacing_comfortable);
+                g.item(LineSpacing::Relaxed, s.spacing_relaxed);
+            })
+        {
+            out.push(Command::SetLineSpacing(spacing));
+        }
+    }
+
+    /// 选择代码块外观。
+    pub(crate) fn choose_code_style(&self, ui: &mut Ui<'_>, out: &mut Vec<Command>) {
+        let s = self.locale.strings();
+        let mut code_style = self.typography.code_block_style;
+        if ui
+            .segmented(&mut code_style)
+            .small()
+            .w_fill()
+            .aria_label(s.code_block_section_label)
+            .children(|g| {
+                g.item(CodeBlockStyle::MacWindow, s.code_style_macos);
+                g.item(CodeBlockStyle::Minimal, s.code_style_minimal);
+            })
+        {
+            out.push(Command::SetCodeBlockStyle(code_style));
         }
     }
 }

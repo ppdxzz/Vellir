@@ -1,12 +1,18 @@
-param([Parameter(Mandatory)][string]$Package)
+﻿param([Parameter(Mandatory)][string]$Package)
 
 $ErrorActionPreference = "Stop"
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("vellir-check-" + [guid]::NewGuid())
 $previousData = $env:LOCALAPPDATA
 $process = $null
 try {
-    # 解压最终产物，以独立配置打开中文文件名，确认窗口完成初始化并能正常退出。
+    # 解压最终产物，校验证书/开源声明文件，并以独立配置打开中文文件名，确认窗口完成初始化并能正常退出。
     Expand-Archive -LiteralPath $Package -DestinationPath $sandbox
+    foreach ($required in @("LICENSE", "THIRD-PARTY-NOTICES.txt")) {
+        $requiredPath = Join-Path $sandbox $required
+        if (!(Test-Path -LiteralPath $requiredPath) -or (Get-Item -LiteralPath $requiredPath).Length -le 0) {
+            throw "安装包缺少必需的开源声明文件: $required"
+        }
+    }
     $exe = Join-Path $sandbox "Vellir.exe"
     $env:LOCALAPPDATA = Join-Path $sandbox "profile"
     $doc = Join-Path $sandbox "试写 Markdown.md"

@@ -76,12 +76,21 @@ if [[ ! -f "$BIN_PATH" ]]; then
   exit 1
 fi
 
-# 2. Verify static macOS .icns bundle icon
+# 2. Verify static macOS .icns bundle icon and license/notice files
 ICON_ICNS="$PKG_DIR/Vellir.icns"
 if [[ ! -f "$ICON_ICNS" ]]; then
   echo "Bundle icon not found at: $ICON_ICNS" >&2
   exit 1
 fi
+
+LICENSE_FILE="$ROOT_DIR/LICENSE"
+NOTICES_FILE="$ROOT_DIR/THIRD-PARTY-NOTICES.txt"
+for required_file in "$LICENSE_FILE" "$NOTICES_FILE"; do
+  if [[ ! -s "$required_file" ]]; then
+    echo "Required license/notice file missing or empty: $required_file" >&2
+    exit 1
+  fi
+done
 
 # 3. Assemble Vellir.app bundle
 mkdir -p "$DIST_DIR"
@@ -92,6 +101,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/vellir"
 chmod +x "$APP_DIR/Contents/MacOS/vellir"
 cp "$ICON_ICNS" "$APP_DIR/Contents/Resources/Vellir.icns"
+cp "$LICENSE_FILE" "$APP_DIR/Contents/Resources/LICENSE"
+cp "$NOTICES_FILE" "$APP_DIR/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 sed "s/__VERSION__/$VERSION/g" "$PKG_DIR/Info.plist" > "$APP_DIR/Contents/Info.plist"
 
 # Ad-hoc sign so Apple Silicon macOS launches cleanly without signature errors

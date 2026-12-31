@@ -48,6 +48,12 @@ jobs:
         if: matrix.arch_label == 'arm64'
         run: cargo test --locked
 
+      - name: Verify third-party notices
+        if: matrix.arch_label == 'arm64'
+        run: |
+          cargo fetch --locked
+          python3 packaging/licenses/generate.py --check
+
       - name: Determine release version
         id: meta
         env:

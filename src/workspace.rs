@@ -397,8 +397,8 @@ impl FileWatcher {
     }
 }
 
-/// 在同一目录独占创建临时文件后原子替换。Windows 拒绝文件链接，其他平台保留链接并写入其目标。
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// 在目标目录写入并同步临时文件，保留原文件权限与链接处理方式。
+pub(crate) fn prepare_atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<PreparedWrite> {
     #[cfg(windows)]
     if !is_local_path(path) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "仅支持本地文件路径"));
@@ -466,36 +466,7 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
     drop(file);
-    #[cfg(windows)]
-    let rename_res = {
-        let mut last_err = None;
-        for attempt in 0u8..4 {
-            match std::fs::rename(&tmp_path, &target) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
-                {
-                    last_err = Some(err);
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    break;
-                }
-            }
-        }
-        last_err.map_or(Ok(()), Err)
-    };
-    #[cfg(not(windows))]
-    let rename_res = std::fs::rename(&tmp_path, &target);
-    if let Err(err) = rename_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    Ok(PreparedWrite { tmp_path: tempfile::TempPath::try_from_path(tmp_path)?, target })
 }
 
 // 按目录优先顺序递归收集笔记，同时返回目录内是否存在任意可见项（避免对无笔记目录二次 read_dir）。
@@ -2023,4 +1994,50 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 写入完成后再由调用方决定是否替换目标，丢弃过期结果时自动清理临时文件。
+pub(crate) struct PreparedWrite {
+    tmp_path: tempfile::TempPath,
+    target: PathBuf,
+}
+
+impl PreparedWrite {
+    /// 提交同目录临时文件，保留 Windows 文件占用时的短暂重试。
+    pub(crate) fn commit(self) -> std::io::Result<()> {
+        let Self { mut tmp_path, target } = self;
+        #[cfg(windows)]
+        let rename_res = {
+            let mut last_err = None;
+            for attempt in 0u8..4 {
+                match std::fs::rename(&tmp_path, &target) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
+                    {
+                        last_err = Some(err);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            last_err.map_or(Ok(()), Err)
+        };
+        #[cfg(not(windows))]
+        let rename_res = std::fs::rename(&tmp_path, &target);
+        rename_res?;
+        tmp_path.disable_cleanup(true);
+        Ok(())
+    }
+}
+
+/// 在同一目录独占创建临时文件后原子替换。Windows 拒绝文件链接，其他平台保留链接并写入其目标。
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    prepare_atomic_write(path, bytes)?.commit()
 }

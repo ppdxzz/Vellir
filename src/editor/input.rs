@@ -711,16 +711,13 @@ impl EditorView {
                     clip_img.png(),
                     self.current_file.as_deref(),
                     self.workspace_dir.as_deref(),
+                    &self.images.extra_folder,
                 ) {
                     Ok((_, rel_path)) => {
                         self.table_selection = None;
                         let (line_idx, _) = self.buffer.byte_to_line_col(self.buffer.caret());
                         let line_non_empty = !self.buffer.line_text(line_idx).trim().is_empty();
-                        let snippet = if line_non_empty {
-                            format!("\n![]({rel_path})\n")
-                        } else {
-                            format!("![]({rel_path})\n")
-                        };
+                        let snippet = self.format_image_snippet(&rel_path, line_non_empty);
                         self.buffer.insert_text(&snippet);
                         self.images.clear_resolution_cache();
                         self.set_notice(

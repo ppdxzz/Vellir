@@ -17,6 +17,142 @@ use crate::update::{UpdateCheckInterval, normalize_release_version};
 use crate::workspace::atomic_write_file;
 
 const MAX_RECENT_FILES: usize = 10;
+const MAX_SESSION_FILES: usize = 16;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum StartupBehavior {
+    #[default]
+    Welcome,
+    RestoreSession,
+}
+
+impl StartupBehavior {
+    pub fn to_config_str(self) -> &'static str {
+        match self {
+            Self::Welcome => "welcome",
+            Self::RestoreSession => "restore",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "restore" | "restore_session" | "last" => Self::RestoreSession,
+            _ => Self::Welcome,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LocalePreference {
+    #[default]
+    System,
+    ZhCn,
+    En,
+}
+
+impl LocalePreference {
+    pub fn resolve(self) -> Locale {
+        match self {
+            Self::System => Locale::detect_default(),
+            Self::ZhCn => Locale::ZhCn,
+            Self::En => Locale::En,
+        }
+    }
+
+    pub fn from_locale(locale: Locale) -> Self {
+        match locale {
+            Locale::ZhCn => Self::ZhCn,
+            Locale::En => Self::En,
+        }
+    }
+
+    pub fn to_config_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::ZhCn => "zh",
+            Self::En => "en",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(Self::System),
+            "en" => Some(Self::En),
+            "zh" | "zh-cn" | "zh_cn" => Some(Self::ZhCn),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLinkStyle {
+    #[default]
+    Markdown,
+    WikiLink,
+}
+
+impl ImageLinkStyle {
+    pub fn to_config_str(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::WikiLink => "wikilink",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wikilink" | "wiki" | "obsidian" => Self::WikiLink,
+            _ => Self::Markdown,
+        }
+    }
+}
+
+/// Sanitizes a user-configured relative image folder (e.g. `"assets"`, `"images"`, `"."`).
+/// Prevents absolute paths, parent traversal (`..`), or control characters.
+pub fn sanitize_image_folder(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" || trimmed == ".\\" {
+        return ".".to_owned();
+    }
+    // Fast path for already-clean single/nested relative folder names (no extra Vec/String churn).
+    if !trimmed.starts_with('/')
+        && !trimmed.ends_with('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("//")
+        && trimmed.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && !seg.ends_with('.')
+                && seg.trim() == seg
+                && !seg
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        })
+    {
+        return trimmed.to_owned();
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.replace('\\', "/").split('/') {
+        let seg = seg.trim();
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
+        }
+        let cleaned: String = seg
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        let cleaned = cleaned.trim().trim_end_matches('.');
+        if !cleaned.is_empty() {
+            parts.push(cleaned.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        "assets".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentFile {
@@ -26,7 +162,10 @@ pub struct RecentFile {
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    // --- User Preferences (resettable via `reset_preferences`) ---
+    pub locale_pref: LocalePreference,
     pub locale: Locale,
+    pub startup_behavior: StartupBehavior,
     pub appearance: AppearanceMode,
     pub light_theme: ThemeKey,
     pub dark_theme: ThemeKey,
@@ -34,19 +173,32 @@ pub struct AppConfig {
     pub dark_code_theme: CodeThemeKey,
     pub typography: TypographyConfig,
     pub font_scale: f32,
-    pub sidebar_visible: bool,
-    pub sidebar_width: f32,
+    pub auto_save: bool,
+    pub save_on_tab_switch: bool,
+    pub record_recent_files: bool,
+    pub image_folder: String,
+    pub image_link_style: ImageLinkStyle,
     pub export: ExportDialogSettings,
     pub update_check: UpdateCheckInterval,
+
+    // --- Runtime & Session State (preserved across preference resets) ---
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
     pub last_update_check_secs: u64,
     pub skipped_update_version: Option<String>,
     pub recent_files: Vec<RecentFile>,
+    pub last_workspace: Option<PathBuf>,
+    pub last_open_files: Vec<PathBuf>,
+    pub last_active_file: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let locale_pref = LocalePreference::System;
         Self {
-            locale: Locale::detect_default(),
+            locale_pref,
+            locale: locale_pref.resolve(),
+            startup_behavior: StartupBehavior::Welcome,
             appearance: AppearanceMode::System,
             light_theme: ThemeKey::Builtin(BuiltinTheme::Paper),
             dark_theme: ThemeKey::Builtin(BuiltinTheme::Graphite),
@@ -54,13 +206,21 @@ impl Default for AppConfig {
             dark_code_theme: CodeThemeKey::FollowPage,
             typography: TypographyConfig::default(),
             font_scale: 1.0,
-            sidebar_visible: true,
-            sidebar_width: 242.0,
+            auto_save: false,
+            save_on_tab_switch: false,
+            record_recent_files: true,
+            image_folder: "assets".to_owned(),
+            image_link_style: ImageLinkStyle::Markdown,
             export: ExportDialogSettings::default(),
             update_check: UpdateCheckInterval::Off,
+            sidebar_visible: true,
+            sidebar_width: 242.0,
             last_update_check_secs: 0,
             skipped_update_version: None,
             recent_files: Vec::new(),
+            last_workspace: None,
+            last_open_files: Vec::new(),
+            last_active_file: None,
         }
     }
 }
@@ -121,6 +281,9 @@ impl AppConfig {
     }
 
     pub fn record_recent_file(&mut self, path: PathBuf) {
+        if !self.record_recent_files {
+            return;
+        }
         let now = now_unix_secs();
         self.recent_files.retain(|r| r.path != path);
         self.recent_files.insert(
@@ -131,6 +294,87 @@ impl AppConfig {
             },
         );
         self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    pub fn set_locale_preference(&mut self, pref: LocalePreference) {
+        self.locale_pref = pref;
+        self.locale = pref.resolve();
+    }
+
+    /// Resets only user-facing preference fields back to factory defaults while
+    /// preserving runtime & session state (recent files, sidebar layout, update metadata).
+    ///
+    /// Exhaustively destructures `Self` so adding any new field to `AppConfig` forces an
+    /// explicit compile-time decision on whether it belongs to preferences or runtime state.
+    pub fn reset_preferences(&mut self) {
+        let defaults = Self::default();
+        let Self {
+            locale_pref,
+            locale,
+            startup_behavior,
+            appearance,
+            light_theme,
+            dark_theme,
+            light_code_theme,
+            dark_code_theme,
+            typography,
+            font_scale,
+            auto_save,
+            save_on_tab_switch,
+            record_recent_files,
+            image_folder,
+            image_link_style,
+            export,
+            update_check,
+            // Preserved runtime & session state:
+            sidebar_visible: _,
+            sidebar_width: _,
+            last_update_check_secs: _,
+            skipped_update_version: _,
+            recent_files: _,
+            last_workspace: _,
+            last_open_files: _,
+            last_active_file: _,
+        } = self;
+
+        *locale_pref = defaults.locale_pref;
+        *locale = defaults.locale;
+        *startup_behavior = defaults.startup_behavior;
+        *appearance = defaults.appearance;
+        *light_theme = defaults.light_theme;
+        *dark_theme = defaults.dark_theme;
+        *light_code_theme = defaults.light_code_theme;
+        *dark_code_theme = defaults.dark_code_theme;
+        *typography = defaults.typography;
+        *font_scale = defaults.font_scale;
+        *auto_save = defaults.auto_save;
+        *save_on_tab_switch = defaults.save_on_tab_switch;
+        *record_recent_files = defaults.record_recent_files;
+        *image_folder = defaults.image_folder;
+        *image_link_style = defaults.image_link_style;
+        *export = defaults.export;
+        *update_check = defaults.update_check;
+    }
+
+    /// 存储最近会话，达到数量上限时为活动文稿保留一个位置。
+    pub fn update_session_snapshot(
+        &mut self,
+        workspace: Option<PathBuf>,
+        open_files: impl Iterator<Item = PathBuf>,
+        active_file: Option<PathBuf>,
+    ) {
+        self.last_workspace = workspace;
+        self.last_open_files = open_files.take(MAX_SESSION_FILES).collect();
+        if let Some(active) = &active_file && self.last_open_files.len() == MAX_SESSION_FILES && !self.last_open_files.contains(active) {
+            self.last_open_files[MAX_SESSION_FILES - 1] = active.clone();
+        }
+        self.last_active_file = active_file;
+    }
+
+    pub fn clear_session_snapshot(&mut self) {
+        self.last_workspace = None;
+        self.last_open_files.clear();
+        self.last_active_file = None;
     }
 
     pub fn remove_recent_file(&mut self, path: &Path) {
@@ -155,13 +399,13 @@ impl AppConfig {
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(768);
         out.push_str("# Vellir preferences (auto-managed)\n");
-        let loc = match self.locale {
-            Locale::ZhCn => "zh",
-            Locale::En => "en",
-        };
-        out.push_str(&format!("locale = {loc}\n"));
+        out.push_str(&format!("locale = {}\n", self.locale_pref.to_config_str()));
+        out.push_str(&format!(
+            "startup_behavior = {}\n",
+            self.startup_behavior.to_config_str()
+        ));
         out.push_str(&format!("appearance = {}\n", self.appearance.to_config_str()));
         out.push_str(&format!("light_theme = {}\n", self.light_theme.to_config_value()));
         out.push_str(&format!("dark_theme = {}\n", self.dark_theme.to_config_value()));
@@ -199,6 +443,14 @@ impl AppConfig {
             self.typography.code_word_wrap
         ));
         out.push_str(&format!("font_scale = {:.2}\n", self.font_scale.clamp(0.8, 1.5)));
+        out.push_str(&format!("auto_save = {}\n", self.auto_save));
+        out.push_str(&format!("save_on_tab_switch = {}\n", self.save_on_tab_switch));
+        out.push_str(&format!("record_recent_files = {}\n", self.record_recent_files));
+        out.push_str(&format!("image_folder = {}\n", self.image_folder));
+        out.push_str(&format!(
+            "image_link_style = {}\n",
+            self.image_link_style.to_config_str()
+        ));
         out.push_str(&format!("sidebar_visible = {}\n", self.sidebar_visible));
         out.push_str(&format!(
             "sidebar_width = {:.0}\n",
@@ -220,6 +472,30 @@ impl AppConfig {
             && let Some(clean) = normalize_release_version(ver)
         {
             out.push_str(&format!("skipped_update_version = {clean}\n"));
+        }
+        if self.startup_behavior == StartupBehavior::RestoreSession {
+            if let Some(ws) = &self.last_workspace
+                && let Some(ws_str) = ws.to_str()
+                && !ws_str.contains('\n')
+                && !ws_str.contains('\r')
+            {
+                out.push_str(&format!("last_workspace = {ws_str}\n"));
+            }
+            for path in self.last_open_files.iter().take(MAX_SESSION_FILES) {
+                if let Some(path_str) = path.to_str()
+                    && !path_str.contains('\n')
+                    && !path_str.contains('\r')
+                {
+                    out.push_str(&format!("last_open_file = {path_str}\n"));
+                }
+            }
+            if let Some(active) = &self.last_active_file
+                && let Some(active_str) = active.to_str()
+                && !active_str.contains('\n')
+                && !active_str.contains('\r')
+            {
+                out.push_str(&format!("last_active_file = {active_str}\n"));
+            }
         }
         for item in &self.recent_files {
             if let Some(path_str) = item.path.to_str()
@@ -246,11 +522,12 @@ impl AppConfig {
             let val = v.trim();
             match key {
                 "locale" => {
-                    cfg.locale = match val {
-                        "en" | "EN" => Locale::En,
-                        "zh" | "zh-CN" | "zh_cn" => Locale::ZhCn,
-                        _ => cfg.locale,
-                    };
+                    if let Some(pref) = LocalePreference::from_config_str(val) {
+                        cfg.set_locale_preference(pref);
+                    }
+                }
+                "startup_behavior" => {
+                    cfg.startup_behavior = StartupBehavior::from_config_str(val);
                 }
                 "appearance" => cfg.appearance = AppearanceMode::from_config_str(val),
                 "light_theme" => {
@@ -294,6 +571,27 @@ impl AppConfig {
                     if let Ok(s) = val.parse::<f32>() {
                         cfg.font_scale = s.clamp(0.8, 1.5);
                     }
+                }
+                "auto_save" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.auto_save = b;
+                    }
+                }
+                "save_on_tab_switch" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.save_on_tab_switch = b;
+                    }
+                }
+                "record_recent_files" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_recent_files = b;
+                    }
+                }
+                "image_folder" => {
+                    cfg.image_folder = sanitize_image_folder(val);
+                }
+                "image_link_style" => {
+                    cfg.image_link_style = ImageLinkStyle::from_config_str(val);
                 }
                 "sidebar_visible" => {
                     if let Ok(b) = val.parse::<bool>() {
@@ -341,6 +639,38 @@ impl AppConfig {
                 }
                 "skipped_update_version" => {
                     cfg.skipped_update_version = normalize_release_version(val);
+                }
+                "last_workspace" => {
+                    if !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        #[cfg(windows)]
+                        if !crate::workspace::is_local_path(&p) {
+                            continue;
+                        }
+                        cfg.last_workspace = Some(p);
+                    }
+                }
+                "last_open_file" => {
+                    if cfg.last_open_files.len() < MAX_SESSION_FILES && !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        #[cfg(windows)]
+                        if !crate::workspace::is_local_path(&p) {
+                            continue;
+                        }
+                        if !cfg.last_open_files.contains(&p) {
+                            cfg.last_open_files.push(p);
+                        }
+                    }
+                }
+                "last_active_file" => {
+                    if !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        #[cfg(windows)]
+                        if !crate::workspace::is_local_path(&p) {
+                            continue;
+                        }
+                        cfg.last_active_file = Some(p);
+                    }
                 }
                 "recent_file" => {
                     if cfg.recent_files.len() < MAX_RECENT_FILES
@@ -416,7 +746,9 @@ mod tests {
     #[test]
     fn config_roundtrip_and_corrupt_line_tolerance() {
         let mut cfg = AppConfig {
+            locale_pref: LocalePreference::En,
             locale: Locale::En,
+            startup_behavior: StartupBehavior::RestoreSession,
             appearance: AppearanceMode::Dark,
             light_theme: ThemeKey::Builtin(BuiltinTheme::Vue),
             dark_theme: ThemeKey::Builtin(BuiltinTheme::VueDark),
@@ -432,6 +764,11 @@ mod tests {
                 code_word_wrap: true,
             },
             font_scale: 1.2,
+            auto_save: true,
+            save_on_tab_switch: true,
+            record_recent_files: true,
+            image_folder: "images/notes".to_owned(),
+            image_link_style: ImageLinkStyle::WikiLink,
             export: ExportDialogSettings {
                 theme_choice: ExportThemeChoice::FollowCurrent,
                 paper: PaperSize::Letter,
@@ -446,6 +783,9 @@ mod tests {
             update_check: UpdateCheckInterval::Weekly,
             last_update_check_secs: 1_700_000_000,
             skipped_update_version: Some("0.15.0".to_owned()),
+            last_workspace: Some(std::env::temp_dir().join("vault")),
+            last_open_files: vec![std::env::temp_dir().join("alpha.md")],
+            last_active_file: Some(std::env::temp_dir().join("alpha.md")),
             ..AppConfig::default()
         };
         let first = std::env::temp_dir().join("alpha.md");
@@ -457,8 +797,18 @@ mod tests {
         text.push_str("corrupted line without equals\nfont_scale = nope\n");
 
         let parsed = AppConfig::parse(&text);
+        assert_eq!(parsed.locale_pref, LocalePreference::En);
         assert_eq!(parsed.locale, Locale::En);
+        assert_eq!(parsed.startup_behavior, StartupBehavior::RestoreSession);
         assert_eq!(parsed.appearance, AppearanceMode::Dark);
+        assert!(parsed.auto_save);
+        assert!(parsed.save_on_tab_switch);
+        assert!(parsed.record_recent_files);
+        assert_eq!(parsed.image_folder, "images/notes");
+        assert_eq!(parsed.image_link_style, ImageLinkStyle::WikiLink);
+        assert_eq!(parsed.last_workspace, Some(std::env::temp_dir().join("vault")));
+        assert_eq!(parsed.last_open_files, vec![std::env::temp_dir().join("alpha.md")]);
+        assert_eq!(parsed.last_active_file, Some(std::env::temp_dir().join("alpha.md")));
         assert_eq!(parsed.light_theme, ThemeKey::Builtin(BuiltinTheme::Vue));
         assert_eq!(parsed.dark_theme, ThemeKey::Builtin(BuiltinTheme::VueDark));
         assert_eq!(
@@ -487,5 +837,89 @@ mod tests {
         assert_eq!(parsed.skipped_update_version.as_deref(), Some("0.15.0"));
         assert_eq!(parsed.recent_files.len(), 2);
         assert_eq!(parsed.recent_files[0].path, first);
+    }
+
+    #[test]
+    fn sanitize_image_folder_prevents_traversal_and_normalizes() {
+        assert_eq!(sanitize_image_folder("assets"), "assets");
+        assert_eq!(sanitize_image_folder("./images/"), "images");
+        assert_eq!(sanitize_image_folder("."), ".");
+        assert_eq!(sanitize_image_folder(""), ".");
+        assert_eq!(sanitize_image_folder("../escape/pics"), "escape/pics");
+        assert_eq!(sanitize_image_folder(".."), "assets");
+        assert_eq!(sanitize_image_folder(r"docs\media\img"), "docs/media/img");
+        assert_eq!(sanitize_image_folder("bad:name*dir?"), "badnamedir");
+    }
+
+    #[test]
+    fn reset_preferences_preserves_runtime_and_session_state() {
+        let mut cfg = AppConfig {
+            locale_pref: LocalePreference::En,
+            locale: Locale::En,
+            startup_behavior: StartupBehavior::RestoreSession,
+            appearance: AppearanceMode::Dark,
+            font_scale: 1.4,
+            auto_save: true,
+            save_on_tab_switch: true,
+            record_recent_files: false,
+            image_folder: "images".to_owned(),
+            image_link_style: ImageLinkStyle::WikiLink,
+            sidebar_visible: false,
+            sidebar_width: 310.0,
+            last_update_check_secs: 1_700_000_999,
+            skipped_update_version: Some("0.99.0".to_owned()),
+            last_workspace: Some(PathBuf::from("/tmp/vault")),
+            last_open_files: vec![PathBuf::from("/tmp/vault/a.md")],
+            last_active_file: Some(PathBuf::from("/tmp/vault/a.md")),
+            ..AppConfig::default()
+        };
+        // Privacy flag off blocks recording new recent files.
+        cfg.record_recent_file(PathBuf::from("/tmp/ignored.md"));
+        assert!(cfg.recent_files.is_empty());
+
+        cfg.record_recent_files = true;
+        cfg.record_recent_file(PathBuf::from("/tmp/kept.md"));
+        assert_eq!(cfg.recent_files.len(), 1);
+
+        cfg.reset_preferences();
+        assert_eq!(cfg.locale_pref, LocalePreference::System);
+        assert_eq!(cfg.startup_behavior, StartupBehavior::Welcome);
+        assert_eq!(cfg.appearance, AppearanceMode::System);
+        assert_eq!(cfg.font_scale, 1.0);
+        assert!(!cfg.auto_save);
+        assert!(!cfg.save_on_tab_switch);
+        assert!(cfg.record_recent_files);
+        assert_eq!(cfg.image_folder, "assets");
+        assert_eq!(cfg.image_link_style, ImageLinkStyle::Markdown);
+
+        // Runtime & session state must be preserved.
+        assert!(!cfg.sidebar_visible);
+        assert_eq!(cfg.sidebar_width, 310.0);
+        assert_eq!(cfg.last_update_check_secs, 1_700_000_999);
+        assert_eq!(cfg.skipped_update_version.as_deref(), Some("0.99.0"));
+        assert_eq!(cfg.recent_files.len(), 1);
+        assert_eq!(cfg.last_workspace, Some(PathBuf::from("/tmp/vault")));
+        assert_eq!(cfg.last_open_files.len(), 1);
+        assert_eq!(cfg.last_active_file, Some(PathBuf::from("/tmp/vault/a.md")));
+
+        // Welcome startup mode must not serialize session paths to disk.
+        let serialized = cfg.serialize();
+        assert!(!serialized.contains("last_workspace"));
+        assert!(!serialized.contains("last_open_file"));
+        assert!(!serialized.contains("last_active_file"));
+    }
+
+    /// 超出恢复数量上限的活动文稿仍应保留。
+    #[test]
+    fn session_keeps_active_file_beyond_limit() {
+        let mut cfg = AppConfig::default();
+        cfg.startup_behavior = StartupBehavior::RestoreSession;
+        let active = PathBuf::from("active.md");
+        let paths = (0..MAX_SESSION_FILES).map(|i| PathBuf::from(format!("{i}.md"))).chain([active.clone()]);
+        cfg.update_session_snapshot(None, paths, Some(active.clone()));
+        let restored = AppConfig::parse(&cfg.serialize());
+        assert_eq!(restored.last_open_files.len(), MAX_SESSION_FILES);
+        assert_eq!(restored.last_open_files.last(), Some(&active));
+        assert_eq!(restored.last_active_file, Some(active));
     }
 }

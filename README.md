@@ -80,4 +80,6 @@ xattr -cr /Applications/Vellir.app
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目源码基于 [MIT License](LICENSE) 开源。
+
+本项目依赖包括 [CPUI](https://github.com/DEEIX-AI/cpui)（Apache License 2.0）在内的第三方开源组件，完整的第三方开源协议与 `NOTICE` 声明见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)，并随 macOS 与 Windows 发布包一并附带。

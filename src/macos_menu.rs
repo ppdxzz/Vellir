@@ -277,10 +277,10 @@ mod imp {
             attach_submenu(mtm, &app_menu, &auto_update_menu);
             app_menu.addItem(&NSMenuItem::separatorItem(mtm));
             app_menu.addItem(&make_cmd(
-                if zh { "外观与排版…" } else { "Appearance & Typography…" },
+                if zh { "偏好设置…" } else { "Preferences…" },
                 ",",
                 None,
-                Command::OpenAppearancePanel,
+                Command::OpenPreferences,
                 false,
             ));
             app_menu.addItem(&NSMenuItem::separatorItem(mtm));

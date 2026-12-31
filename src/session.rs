@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sha2::{Digest, Sha256};
+
 use crate::buffer::DocumentBuffer;
 use crate::editor::EditorMode;
 use crate::i18n::Locale;
@@ -33,6 +35,8 @@ pub struct DocumentSession {
     canonical_path: Option<PathBuf>,
     pub last_known_stamp: Option<FileStamp>,
     pub external_conflict: bool,
+    /// 最近读入或成功保存的原始字节摘要，识别同时间戳、同长度的外部修改。
+    pub disk_digest: Option<[u8; 32]>,
 }
 
 impl DocumentSession {
@@ -56,6 +60,7 @@ impl DocumentSession {
         self.canonical_path = None;
         self.last_known_stamp = None;
         self.external_conflict = false;
+        self.disk_digest = None;
     }
 
     pub fn bind_file(&mut self, path: PathBuf, stamp: Option<FileStamp>) {
@@ -63,6 +68,7 @@ impl DocumentSession {
         self.file_path = Some(path);
         self.last_known_stamp = stamp;
         self.external_conflict = false;
+        self.disk_digest = None;
     }
 
     pub fn rebind_path_only(&mut self, new_path: PathBuf) {
@@ -81,6 +87,12 @@ impl DocumentSession {
             (Some(a), Some(b)) => a == b,
             _ => false,
         }
+    }
+
+    /// 保存最近一次确认的磁盘原文摘要，作为下次自动保存的比较基准。
+    pub fn accept_disk_text(&mut self, text: &str) {
+        self.disk_digest = Some(Sha256::digest(text.as_bytes()).into());
+        self.external_conflict = false;
     }
 }
 
@@ -122,9 +134,10 @@ impl TabSession {
         }
     }
 
-    pub fn new_active_file(path: PathBuf, stamp: Option<FileStamp>) -> Self {
+    pub fn new_active_file(path: PathBuf, stamp: Option<FileStamp>, content: &str) -> Self {
         let mut session = DocumentSession::default();
         session.bind_file(path, stamp);
+        session.accept_disk_text(content);
         Self {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             session,
@@ -134,6 +147,13 @@ impl TabSession {
             scroll_y: 0.0,
             is_guide: false,
         }
+    }
+
+    /// 恢复非活动文稿，在构建缓冲区前保留原始换行内容的摘要。
+    pub fn new_stashed_file(path: PathBuf, stamp: Option<FileStamp>, content: &str) -> Self {
+        let mut tab = Self::new_active_file(path, stamp, content);
+        tab.stashed_buffer = Some(DocumentBuffer::new(content));
+        tab
     }
 
     pub fn display_name(&self, locale: Locale) -> String {
@@ -307,6 +327,13 @@ impl TabManager {
         self.active = Some(idx);
         self.bump_revision();
         idx
+    }
+
+    pub fn push_stashed(&mut self, tab: TabSession) -> usize {
+        debug_assert!(tab.stashed_buffer.is_some());
+        self.tabs.push(tab);
+        self.bump_revision();
+        self.tabs.len() - 1
     }
 
     pub fn take_active_for_stash(&mut self) -> Option<usize> {

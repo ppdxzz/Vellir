@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 
 use cpui::{App, FileDialog, FileDialogOutcome, Frame, Key, KeyCode, Rect, Shortcut, Ui, Window};
 
+mod autosave;
+use autosave::AutoSave;
+
 use crate::buffer::DocumentBuffer;
 use crate::command::Command;
-use crate::config::{AppConfig, now_unix_secs};
+use crate::config::{AppConfig, LocalePreference, StartupBehavior, now_unix_secs, sanitize_image_folder};
 use crate::desktop::{self, Target};
 use crate::editor::{EDITOR_AREA_TAG, EditorView, LinkTarget};
 use crate::export::{
@@ -31,10 +34,14 @@ use crate::ui::overlays::{
     ExportCompleteDecision, ExportCompleteState, ExportDialogDecision, ExportDialogState,
     PathPromptKind, PathPromptState, QuickOpenProps, QuickOpenState, UnsavedDecision,
     UpdateDialogDecision, UpdateDialogState, UpdatePhase, any_modal_dialog_open,
-    paint_code_theme_swatch, paint_theme_swatch, show_all_tabs_dialog, show_appearance_dialog,
+    paint_code_theme_swatch, paint_theme_swatch, show_all_tabs_dialog,
     show_conflict_dialog, show_delete_confirm_dialog, show_export_complete_dialog,
     show_export_dialog, show_path_prompt_dialog, show_quick_open_dialog, show_unsaved_dialog,
     show_update_dialog,
+};
+use crate::ui::preferences::{
+    PREFERENCES_DIALOG_ID, PreferencesProps, PreferencesState, UpdateStatus,
+    show_preferences_dialog,
 };
 use crate::ui::shell::{
     StatusBarProps, ToolbarProps, show_status_bar, show_tab_bar, show_toolbar,
@@ -65,7 +72,7 @@ tags: [rust, markdown, cpui, obsidian]
 Vellir 是一款基于 **纯 Rust + CPUI** 构建的现代极简本地 Markdown 编辑器——零 WebView、无 Electron 负担、原生 CPU 渲染。
 
 > [!TIP] 轻快、克制、本地优先
-> 支持 4 套现代极简主题（含 **Vue 翠绿** 与 **Vue Dark 深翠**）以及自定义 `.theme` 主题，点击右上角的调色板或按 `Cmd + ,` 随时切换外观、页宽、行距、专注模式与打字机模式。
+> 支持 6 套现代极简主题（含 **Vue 翠绿** 与 **Vue Dark 深翠**）以及自定义 `.theme` 主题，点击右上角的调色板或按 `Cmd + ,` 随时切换外观、页宽、行距、专注模式与打字机模式。
 
 ## 核心亮点
 
@@ -77,7 +84,7 @@ Vellir 是一款基于 **纯 Rust + CPUI** 构建的现代极简本地 Markdown 
    - 外部文件修改自动重载，可与 Obsidian / Git / AI 工具同时打开同一目录。
 4. **常用快捷键**：
    - `Cmd + T` / `Cmd + W`：新建 / 关闭标签页；`Cmd + Shift + [` / `]` 切换标签页；`Cmd + Shift + \` 查看所有标签页
-   - `Cmd + ,`：外观与排版设置（主题 / 页宽 / 行距 / 专注与打字机模式）
+   - `Cmd + ,`：打开偏好设置
    - `Cmd + F` / `Cmd + Option + F`：文内查找 / 查找替换；`Cmd + Shift + G`：工作区全文搜索
    - `Cmd + P`：切换已打开、最近使用或工作区内的文稿，输入 `#` 跳转到当前文稿的标题
    - `Cmd + [` / `Cmd + ]`：在跳转位置间后退 / 前进
@@ -137,7 +144,7 @@ tags: [rust, markdown, cpui, obsidian]
 Vellir is a minimalist, local-first Markdown editor built with **pure Rust + CPUI** — zero WebView, zero Electron overhead, native CPU rendering.
 
 > [!TIP] Fast, focused, local-first
-> Choose from 4 minimalist built-in themes (including **Vue** and **Vue Dark**) or add custom `.theme` files. Click the palette icon or press `Cmd + ,` to adjust appearance, column width, line spacing, Focus mode, and Typewriter mode.
+> Choose from 6 minimalist built-in themes (including **Vue** and **Vue Dark**) or add custom `.theme` files. Click the palette icon or press `Cmd + ,` to adjust appearance, column width, line spacing, Focus mode, and Typewriter mode.
 
 ## Highlights
 
@@ -149,7 +156,7 @@ Vellir is a minimalist, local-first Markdown editor built with **pure Rust + CPU
    - Watches external disk changes automatically so you can work alongside Obsidian, Git, or AI tools.
 4. **Key Shortcuts**:
    - `Cmd + T` / `Cmd + W`: New / close tab; `Cmd + Shift + [` / `]` cycle tabs; `Cmd + Shift + \` all tabs
-   - `Cmd + ,`: Appearance & typography settings
+   - `Cmd + ,`: Open Preferences
    - `Cmd + F` / `Cmd + Option + F`: Find / Find & Replace; `Cmd + Shift + G`: Search workspace
    - `Cmd + P`: Quick Open (type `#` to jump to headings in the current document)
    - `Cmd + [` / `Cmd + ]`: Navigate back / forward
@@ -248,8 +255,9 @@ pub struct VellirApp {
     pending_action: Option<PendingAction>,
     open_unsaved_dialog: bool,
     open_conflict_dialog: bool,
-    open_appearance_dialog: bool,
+    preferences: PreferencesState,
     appearance_tab: AppearanceTab,
+    auto_save: AutoSave,
     save_dialog_tab: Option<u64>,
     all_tabs: AllTabsState,
     path_prompt: PathPromptState,
@@ -303,6 +311,7 @@ impl VellirApp {
         editor.set_theme_spec(initial_spec);
         editor.set_typography(config.typography);
         editor.set_font_scale(config.font_scale);
+        editor.set_image_preferences(&config.image_folder, config.image_link_style);
         let last_edit_version = editor.buffer.version();
 
         let initial_export = config.export.clone();
@@ -327,8 +336,9 @@ impl VellirApp {
             pending_action: None,
             open_unsaved_dialog: false,
             open_conflict_dialog: false,
-            open_appearance_dialog: false,
+            preferences: PreferencesState::default(),
             appearance_tab: AppearanceTab::Themes,
+            auto_save: AutoSave::default(),
             save_dialog_tab: None,
             all_tabs: AllTabsState::default(),
             path_prompt: PathPromptState::default(),
@@ -355,6 +365,7 @@ impl VellirApp {
         };
 
         let update_failed = std::env::var_os("VELLIR_UPDATE_FAILED").is_some();
+        let had_initial_paths = !initial_paths.is_empty();
         for p in initial_paths {
             #[cfg(windows)]
             if !app.allow_local_path(&p) {
@@ -369,6 +380,9 @@ impl VellirApp {
             } else if p.is_file() {
                 app.open_file_path(p);
             }
+        }
+        if !had_initial_paths && app.config.startup_behavior == StartupBehavior::RestoreSession {
+            app.restore_last_session();
         }
         if update_failed {
             let msg = if app.config.locale == crate::i18n::Locale::ZhCn { "更新失败，已保留原版本。请尝试手动下载。" } else { "Update failed. Your previous version is still installed. Please download manually." };
@@ -396,8 +410,15 @@ impl VellirApp {
             .unwrap_or_else(|| self.config.locale.strings().untitled_name.to_owned())
     }
 
-    /// Saves the currently mounted editor state back into the active `TabSession` in O(1).
+    /// 离开文稿时执行切换保存策略，再将缓冲区及编辑状态移回原标签。
     fn stash_active_tab(&mut self) {
+        if self.pending_action.is_none() && self.save_dialog_tab.is_none() {
+            if self.config.save_on_tab_switch {
+                self.auto_save_active_if_eligible();
+            } else if self.config.auto_save && self.editor.buffer.version() != self.last_edit_version {
+                self.schedule_auto_save();
+            }
+        }
         let Some(idx) = self.tabs.take_active_for_stash() else {
             return;
         };
@@ -485,7 +506,7 @@ impl VellirApp {
         };
         if disk_text == self.editor.buffer.text_for_save() {
             if let Some(sess) = self.active_session_mut() {
-                sess.external_conflict = false;
+                sess.accept_disk_text(&disk_text);
             }
             return;
         }
@@ -494,7 +515,7 @@ impl VellirApp {
             self.editor.reload_preserving_view(&disk_text);
             self.last_edit_version = self.editor.buffer.version();
             if let Some(sess) = self.active_session_mut() {
-                sess.external_conflict = false;
+                sess.accept_disk_text(&disk_text);
             }
             self.set_notice(s.notice_reloaded, NoticeKind::Info);
         } else {
@@ -605,7 +626,7 @@ impl VellirApp {
         let s = self.config.locale.strings();
         if disk_text == self.editor.buffer.text_for_save() {
             if let Some(session) = self.active_session_mut() {
-                session.external_conflict = false;
+                session.accept_disk_text(&disk_text);
             }
             if self.status_notice.as_ref().is_some_and(|notice| notice.text.starts_with(s.err_reload_failed) || notice.text == s.notice_changed_on_disk) {
                 self.status_notice = None;
@@ -617,7 +638,7 @@ impl VellirApp {
             self.editor.reload_preserving_view(&disk_text);
             self.last_edit_version = self.editor.buffer.version();
             if let Some(sess) = self.active_session_mut() {
-                sess.external_conflict = false;
+                sess.accept_disk_text(&disk_text);
             }
             self.update_watch_target();
             self.find.invalidate_cache();
@@ -712,16 +733,17 @@ impl VellirApp {
         match read_document(&path) {
             Ok(content) => {
                 let reuse_active = self.tabs.active_is_pristine_untitled(&self.editor.buffer);
+                if !reuse_active {
+                    self.stash_active_tab();
+                }
                 let stamp = self.watcher.watch(Some(&path));
                 if reuse_active && let Some(tab) = self.tabs.active_tab_mut() {
                     let old_id = tab.id;
-                    *tab = TabSession::new_active_file(path.clone(), stamp);
+                    *tab = TabSession::new_active_file(path.clone(), stamp, &content);
                     self.forget_tab_positions(old_id);
                     self.tabs.bump_revision();
                 } else {
-                    self.stash_active_tab();
-                    self.tabs
-                        .push_active(TabSession::new_active_file(path.clone(), stamp));
+                    self.tabs.push_active(TabSession::new_active_file(path.clone(), stamp, &content));
                 }
 
                 self.editor.load_text(&content);
@@ -738,6 +760,7 @@ impl VellirApp {
                 self.find.invalidate_cache();
                 self.refresh_find_matches(false);
                 self.config.record_recent_file(path);
+                self.sync_session_snapshot();
                 self.config.save();
                 self.editor.request_focus();
                 self.set_notice(s.notice_opened, NoticeKind::Info);
@@ -771,6 +794,7 @@ impl VellirApp {
                 self.status_notice = None;
             }
         }
+        self.sync_session_snapshot();
     }
 
     /// Closes a batch of tabs, prompting for any dirty tab one by one while keeping
@@ -782,8 +806,8 @@ impl VellirApp {
                 continue;
             };
             if self.tabs.is_dirty(idx, &self.editor.buffer) {
-                self.mount_tab(idx);
                 self.pending_action = Some(PendingAction::CloseTabs(tab_ids));
+                self.mount_tab(idx);
                 self.open_unsaved_dialog = true;
                 return;
             }
@@ -804,6 +828,70 @@ impl VellirApp {
         }
     }
 
+    /// 按启动偏好记录会话，默认启动方式无需收集路径。
+    fn sync_session_snapshot(&mut self) {
+        if self.config.startup_behavior != StartupBehavior::RestoreSession {
+            self.config.clear_session_snapshot();
+            return;
+        }
+        let open_files = self.tabs.iter().filter_map(|tab| tab.session.file_path.clone());
+        let active_file = self.active_file_path().cloned();
+        self.config
+            .update_session_snapshot(self.workspace.root.clone(), open_files, active_file);
+    }
+
+    /// 恢复工作区和文稿，仅挂载活动标签，不改动最近文件记录。
+    fn restore_last_session(&mut self) {
+        let workspace = self.config.last_workspace.clone();
+        let open_files = self.config.last_open_files.clone();
+        let active_file = self.config.last_active_file.clone();
+
+        if let Some(dir) = workspace
+            && dir.is_dir()
+        {
+            self.set_workspace_dir(dir);
+            self.sidebar.tab = SidebarTab::Files;
+        }
+
+        let mut first_restored_parent: Option<PathBuf> = None;
+        for path in open_files {
+            #[cfg(windows)]
+            if !crate::workspace::is_local_path(&path) {
+                continue;
+            }
+            if !path.is_file() || self.tabs.index_by_path(&path).is_some() {
+                continue;
+            }
+            let Ok(content) = read_document(&path) else {
+                continue;
+            };
+            let stamp = crate::workspace::read_file_stamp(&path);
+            if first_restored_parent.is_none() {
+                first_restored_parent = path.parent().map(Path::to_path_buf);
+            }
+            self.tabs.push_stashed(TabSession::new_stashed_file(path, stamp, &content));
+        }
+
+        if self.workspace.root.is_none()
+            && let Some(parent) = first_restored_parent
+        {
+            self.set_workspace_dir(parent);
+        }
+
+        if !self.tabs.is_empty() {
+            let target_idx = active_file
+                .as_deref()
+                .and_then(|p| self.tabs.index_by_path(p))
+                .unwrap_or(self.tabs.len() - 1);
+            self.mount_tab(target_idx);
+            if let Some(active) = self.active_file_path().cloned() {
+                self.workspace.reveal_path(&active);
+            }
+        }
+        self.sync_session_snapshot();
+        self.status_notice = None;
+    }
+
     fn reload_current_from_disk_now(&mut self) {
         let Some(path) = self.active_file_path().cloned() else {
             return;
@@ -815,7 +903,7 @@ impl VellirApp {
                 self.editor.reload_preserving_view(&disk_text);
                 self.last_edit_version = self.editor.buffer.version();
                 if let Some(sess) = self.active_session_mut() {
-                    sess.external_conflict = false;
+                    sess.accept_disk_text(&disk_text);
                 }
                 self.update_watch_target();
                 self.find.invalidate_cache();
@@ -844,17 +932,25 @@ impl VellirApp {
     fn save_to_path(&mut self, path: PathBuf) -> bool {
         let s = self.config.locale.strings();
         let content = self.editor.buffer.text_for_save();
+        let same_bound_path = self.tabs.active_file_path() == Some(&path);
         match atomic_write_file(&path, content.as_bytes()) {
             Ok(()) => {
-                if let Some(old_path) = self.tabs.active_file_path() && old_path != &path {
+                if !same_bound_path
+                    && let Some(old_path) = self.tabs.active_file_path()
+                {
                     self.sidebar.note_search_change(&self.workspace, old_path);
                 }
                 self.sidebar.note_disk_change(&self.workspace, &path);
                 self.editor.buffer.mark_saved();
-                let is_new_in_ws = self.workspace.contains_and_missing(&path);
                 let stamp = self.watcher.watch(Some(&path));
+                let is_new_in_ws = self.workspace.contains_and_missing(&path);
                 if let Some(tab) = self.tabs.active_tab_mut() {
-                    tab.session.bind_file(path.clone(), stamp);
+                    if same_bound_path {
+                        tab.session.last_known_stamp = stamp;
+                    } else {
+                        tab.session.bind_file(path.clone(), stamp);
+                    }
+                    tab.session.accept_disk_text(&content);
                     tab.title_override = None;
                     tab.is_guide = false;
                     self.tabs.bump_revision();
@@ -879,6 +975,7 @@ impl VellirApp {
                     self.workspace.rescan();
                 }
                 self.config.record_recent_file(path);
+                self.sync_session_snapshot();
                 self.config.save();
                 self.set_notice(s.notice_saved, NoticeKind::Success);
                 true
@@ -1008,10 +1105,12 @@ impl VellirApp {
             self.workspace.expanded_dirs = next_expanded;
             self.workspace.expansion_revision = self.workspace.expansion_revision.wrapping_add(1);
             self.config.rename_recent_prefix(old_path, new_path);
+            self.sync_session_snapshot();
             self.config.save();
         } else {
             self.config.remove_recent_file(old_path);
             self.config.record_recent_file(new_path.to_path_buf());
+            self.sync_session_snapshot();
             self.config.save();
         }
         self.sync_editor_paths();
@@ -1048,6 +1147,7 @@ impl VellirApp {
             }
         }
         self.config.remove_recent_under(target);
+        self.sync_session_snapshot();
         self.config.save();
         self.sync_editor_paths();
         self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
@@ -1062,8 +1162,8 @@ impl VellirApp {
                     discarded.push((tab.id, self.editor.buffer.version()));
                 }
                 if let Some(next_dirty) = self.tabs.first_dirty_index(&self.editor.buffer, &discarded) {
-                    self.mount_tab(next_dirty);
                     self.pending_action = Some(PendingAction::Quit { discarded, install });
+                    self.mount_tab(next_dirty);
                     self.open_unsaved_dialog = true;
                 } else {
                     if install {
@@ -1077,6 +1177,7 @@ impl VellirApp {
                         }
                         self.restart.set(Some(Restart { staged, paths }));
                     }
+                    self.sync_session_snapshot();
                     self.config.save();
                     ui.quit();
                 }
@@ -1142,6 +1243,7 @@ impl VellirApp {
                 self.set_workspace_dir(dir);
                 self.config.sidebar_visible = true;
                 self.sidebar.tab = SidebarTab::Files;
+                self.sync_session_snapshot();
                 self.config.save();
             }
             Command::Save => {
@@ -1406,7 +1508,10 @@ impl VellirApp {
                 self.set_notice(msg, NoticeKind::Info);
             }
 
-            // Theme & Appearance
+            // Preferences & Theme
+            Command::OpenPreferences => {
+                self.preferences.open(&self.config.image_folder);
+            }
             Command::SetAppearance(mode) => {
                 self.config.appearance = mode;
                 ui.set_appearance(mode.to_cpui());
@@ -1458,9 +1563,6 @@ impl VellirApp {
                 self.editor.set_typography(self.config.typography);
                 self.config.save();
             }
-            Command::OpenAppearancePanel => {
-                self.open_appearance_dialog = true;
-            }
             Command::ImportThemeDialog => {
                 let dialog = FileDialog::open_file()
                     .title(self.config.locale.strings().dlg_import_theme)
@@ -1494,26 +1596,91 @@ impl VellirApp {
                 );
             }
 
-            // Locale & Workspace
-            Command::ToggleLocale => {
-                self.config.locale = self.config.locale.toggle();
+            // General, Editor, Image & Export Preferences
+            Command::SetLocalePreference(pref) => {
+                self.apply_locale(pref, ui);
+            }
+            Command::SetStartupBehavior(behavior) => {
+                self.config.startup_behavior = behavior;
+                self.sync_session_snapshot();
+                self.config.save();
+            }
+            Command::SetAutoSave(enabled) => {
+                self.config.auto_save = enabled;
+                if enabled {
+                    self.schedule_auto_save();
+                } else {
+                    self.auto_save = AutoSave::default();
+                }
+                self.config.save();
+            }
+            Command::SetSaveOnTabSwitch(enabled) => {
+                self.config.save_on_tab_switch = enabled;
+                self.config.save();
+            }
+            Command::SetRecordRecentFiles(enabled) => {
+                self.config.record_recent_files = enabled;
+                self.config.save();
+            }
+            Command::SetImageFolder(raw) => {
+                self.config.image_folder = sanitize_image_folder(&raw);
+                self.preferences.sync_image_folder(&self.config.image_folder);
+                self.editor.set_image_preferences(&self.config.image_folder, self.config.image_link_style);
+                self.config.save();
+            }
+            Command::SetImageLinkStyle(style) => {
+                self.config.image_link_style = style;
+                self.editor
+                    .set_image_preferences(&self.config.image_folder, style);
+                self.config.save();
+            }
+            Command::SetExportSettings(settings) => {
+                self.config.export = settings.clone();
+                self.export_dialog.settings = settings;
+                self.config.save();
+            }
+            Command::OpenConfigFolder => {
+                if let Some(dir) = AppConfig::app_data_dir() {
+                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                        self.set_notice(
+                            format!("{}{err}", self.config.locale.strings().err_fs_op_failed),
+                            NoticeKind::Error,
+                        );
+                        return;
+                    }
+                    self.open_external(Target::Folder(&dir));
+                }
+            }
+            Command::ResetPreferences => {
+                self.config.reset_preferences();
+                self.auto_save = AutoSave::default();
                 ui.set_locale(self.config.locale.to_cpui());
+                ui.set_appearance(self.config.appearance.to_cpui());
+                self.sync_cpui_themes(ui);
+                self.sync_theme(ui);
                 self.editor.set_locale(self.config.locale);
+                self.editor.set_typography(self.config.typography);
+                self.editor.set_font_scale(self.config.font_scale);
+                self.editor.set_image_preferences(
+                    &self.config.image_folder,
+                    self.config.image_link_style,
+                );
                 let guide_title = self.config.locale.strings().guide_tab_title;
                 self.tabs.sync_guide_titles(guide_title);
+                self.export_dialog.settings = self.config.export.clone();
+                self.preferences.sync_image_folder(&self.config.image_folder);
                 self.theme_rev = self.theme_rev.wrapping_add(1);
                 self.config.save();
-                if self.active_session().is_some_and(|s| s.external_conflict) {
-                    self.set_notice(
-                        self.config.locale.strings().notice_changed_on_disk,
-                        NoticeKind::Warning,
-                    );
-                } else {
-                    self.status_notice = None;
-                }
-                if self.view == AppView::Editor {
-                    self.editor.request_focus();
-                }
+                self.set_notice(
+                    self.config.locale.strings().notice_preferences_reset,
+                    NoticeKind::Success,
+                );
+            }
+
+            // Locale & Workspace
+            Command::ToggleLocale => {
+                let next = LocalePreference::from_locale(self.config.locale.toggle());
+                self.apply_locale(next, ui);
             }
             Command::RefreshWorkspace => {
                 if self.workspace.rescan() {
@@ -1608,7 +1775,7 @@ impl VellirApp {
         #[cfg(not(target_os = "macos"))]
         {
             if ui.shortcut_pressed(Shortcut::command(',')) {
-                out.push(Command::OpenAppearancePanel);
+                out.push(Command::OpenPreferences);
             }
             if ui.shortcut_pressed(Shortcut::command('='))
                 || ui.shortcut_pressed(Shortcut::command('+'))
@@ -2192,6 +2359,13 @@ impl VellirApp {
             self.status_notice = None;
         }
 
+        if result.manual && self.preferences.update_status == UpdateStatus::Checking {
+            match &result.outcome {
+                Ok(UpdateCheckOutcome::UpToDate) => self.preferences.update_status = UpdateStatus::Current,
+                Err(_) => self.preferences.update_status = UpdateStatus::Failed,
+                Ok(UpdateCheckOutcome::UpdateAvailable { .. }) => {}
+            }
+        }
         match result.outcome {
             Ok(UpdateCheckOutcome::UpdateAvailable { latest, release }) => {
                 self.config.last_update_check_secs = now_unix_secs();
@@ -2290,6 +2464,28 @@ impl VellirApp {
         }
     }
 
+    /// 语言切换时同步菜单、编辑器和指南标题，保持设置页焦点。
+    fn apply_locale(&mut self, pref: LocalePreference, ui: &mut Ui<'_>) {
+        self.config.set_locale_preference(pref);
+        ui.set_locale(self.config.locale.to_cpui());
+        self.editor.set_locale(self.config.locale);
+        let guide_title = self.config.locale.strings().guide_tab_title;
+        self.tabs.sync_guide_titles(guide_title);
+        self.theme_rev = self.theme_rev.wrapping_add(1);
+        self.config.save();
+        if self.active_session().is_some_and(|s| s.external_conflict) {
+            self.set_notice(
+                self.config.locale.strings().notice_changed_on_disk,
+                NoticeKind::Warning,
+            );
+        } else {
+            self.status_notice = None;
+        }
+        if self.view == AppView::Editor && !ui.is_dialog_open(PREFERENCES_DIALOG_ID) {
+            self.editor.request_focus();
+        }
+    }
+
     /// 在绘制前和命令处理后同步文稿版本，避免漏掉这一帧的正文编辑和撤销。
     fn sync_document_edits(&mut self) {
         let current_ver = self.editor.buffer.version();
@@ -2300,6 +2496,9 @@ impl VellirApp {
             }
             if self.editor.buffer.is_dirty() {
                 self.status_notice = None;
+            }
+            if self.config.auto_save {
+                self.schedule_auto_save();
             }
             if self.find.open {
                 self.refresh_find_matches(false);
@@ -2464,6 +2663,8 @@ impl App for VellirApp {
             }
         }
 
+        self.sync_document_edits();
+
         let doc_label = self.active_doc_label();
         let active_dirty = self.view == AppView::Editor && self.editor.buffer.is_dirty();
 
@@ -2473,8 +2674,6 @@ impl App for VellirApp {
         } else {
             ui.set_title("Vellir");
         }
-
-        self.sync_document_edits();
 
         let active_spec = self.active_spec;
         let locale = self.config.locale;
@@ -2519,18 +2718,22 @@ impl App for VellirApp {
         let mut path_prompt_submit = None;
         let mut delete_confirmed = None;
         let active_is_dark = active_spec.ui.is_dark();
-        let (active_theme_label, active_code_label) =
-            if self.export_dialog.trigger || ui.is_dialog_open("export_dialog") {
-                let (page, code_key) = if active_is_dark {
-                    (self.themes.resolve_page(&self.config.dark_theme, BuiltinTheme::Graphite), &self.config.dark_code_theme)
-                } else {
-                    (self.themes.resolve_page(&self.config.light_theme, BuiltinTheme::Paper), &self.config.light_code_theme)
-                };
-                (page.display_name(locale), self.themes.effective_code_theme_name(code_key, page, locale))
+        let need_theme_labels = self.export_dialog.trigger
+            || ui.is_dialog_open("export_dialog")
+            || self.preferences.trigger
+            || ui.is_dialog_open(PREFERENCES_DIALOG_ID);
+        let (active_theme_label, active_code_label) = if need_theme_labels {
+            let (page, code_key) = if active_is_dark {
+                (self.themes.resolve_page(&self.config.dark_theme, BuiltinTheme::Graphite), &self.config.dark_code_theme)
             } else {
-                ("", "")
+                (self.themes.resolve_page(&self.config.light_theme, BuiltinTheme::Paper), &self.config.light_code_theme)
             };
+            (page.display_name(locale), self.themes.effective_code_theme_name(code_key, page, locale))
+        } else {
+            ("", "")
+        };
 
+        let mut next_sidebar_width = self.config.sidebar_width;
         let appearance_props = AppearanceDialogProps {
             locale,
             registry: &self.themes,
@@ -2571,7 +2774,7 @@ impl App for VellirApp {
 
                 ui.row().fill().children(|ui| {
                     if show_sidebar_now {
-                        let mut width = self.config.sidebar_width;
+                        let mut width = next_sidebar_width;
                         let sidebar_props = SidebarProps {
                             locale,
                             spec: active_spec,
@@ -2612,7 +2815,7 @@ impl App for VellirApp {
                                     &mut commands,
                                 );
                             });
-                        self.config.sidebar_width = width;
+                        next_sidebar_width = width;
                     } else {
                         find_actions = render_main_pane(
                             ui,
@@ -2653,11 +2856,14 @@ impl App for VellirApp {
             });
 
             // Overlays & Modals
-            show_appearance_dialog(
+            show_preferences_dialog(
                 ui,
-                &mut self.open_appearance_dialog,
-                &appearance_props,
-                &mut self.appearance_tab,
+                &mut self.preferences,
+                &PreferencesProps {
+                    config: &self.config,
+                    appearance: &appearance_props,
+                    active_theme_label,
+                },
                 &mut commands,
             );
 
@@ -2671,6 +2877,10 @@ impl App for VellirApp {
             );
             export_complete_decision =
                 show_export_complete_dialog(ui, &mut self.export_complete, locale);
+            if !confirming && self.update_dialog.trigger && self.preferences.update_status == UpdateStatus::Checking && ui.is_dialog_open(PREFERENCES_DIALOG_ID) {
+                self.preferences.update_status = UpdateStatus::Idle;
+                ui.close_dialog(PREFERENCES_DIALOG_ID);
+            }
             if !confirming && (!self.update_dialog.trigger || !any_modal_dialog_open(ui)) {
                 update_decision = show_update_dialog(
                     ui,
@@ -2705,6 +2915,7 @@ impl App for VellirApp {
             conflict_decision =
                 show_conflict_dialog(ui, &mut self.open_conflict_dialog, &doc_label, locale);
         });
+        self.config.sidebar_width = next_sidebar_width;
 
         // Process Export Dialog Confirmation
         if export_decision == ExportDialogDecision::Confirm && self.view == AppView::Editor {
@@ -2907,6 +3118,7 @@ impl App for VellirApp {
 
         // 输入、标签和文件操作都完成后，用最终查询条件与同一时刻的未保存内容发起搜索。
         self.sync_document_edits();
+        self.poll_auto_save(ui);
         if self.config.sidebar_visible && self.sidebar.tab == SidebarTab::Search && self.workspace.root.is_some() {
             self.sidebar.sync_async_search(ui, &self.workspace, |paths| self.tabs.collect_dirty_tab_texts(&self.editor.buffer, paths));
         }
@@ -2918,7 +3130,7 @@ impl App for VellirApp {
             || ui.is_dialog_open("external_conflict");
         if self.open_unsaved_dialog
             || self.open_conflict_dialog
-            || self.open_appearance_dialog
+            || self.preferences.trigger
             || self.export_dialog.trigger
             || self.export_complete.trigger
             || self.quick_open.trigger
@@ -2997,12 +3209,16 @@ impl App for VellirApp {
         if self.pending_action.is_some() || self.save_dialog_tab.is_some() {
             return false;
         }
+        if self.config.auto_save {
+            self.auto_save_active_if_eligible();
+        }
         if let Some(dirty_idx) = self.tabs.first_dirty_index(&self.editor.buffer, &[]) {
-            self.mount_tab(dirty_idx);
             self.pending_action = Some(PendingAction::Quit { discarded: Vec::new(), install: false });
+            self.mount_tab(dirty_idx);
             self.open_unsaved_dialog = true;
             false
         } else {
+            self.sync_session_snapshot();
             self.config.save();
             true
         }
@@ -4132,8 +4348,9 @@ mod tests {
         assert_eq!(&*app.find.matches, app.editor.buffer.find_matches("ab", false));
     }
 
+    /// 窗口最小时所有偏好页都居中显示，且保留各模式下的代码主题。
     #[test]
-    fn appearance_dialog_fits_min_window_and_remembers_per_mode_code_themes() {
+    fn preferences_centered_at_min_window_and_remember_per_mode_code_themes() {
         use cpui::accesskit::Role;
 
         let mut app = test_app();
@@ -4149,22 +4366,31 @@ mod tests {
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
 
-        for tab in [AppearanceTab::Themes, AppearanceTab::Layout] {
-            app.appearance_tab = tab;
-            app.open_appearance_dialog = true;
-            ctx.frame(&mut screen, &mut app);
-            ctx.frame(&mut screen, &mut app);
-            let tree = ctx.accessibility();
-            let dlg = tree
-                .nodes
-                .iter()
-                .find(|(_, n)| n.role() == Role::Dialog)
-                .and_then(|(_, n)| n.bounds())
-                .expect("appearance dialog open");
-            assert!(
-                dlg.y0 >= 0.0 && dlg.y1 <= 460.0 && dlg.x0 >= 0.0 && dlg.x1 <= 680.0,
-                "appearance dialog overflowed min window on {tab:?}: {dlg:?}"
-            );
+        for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
+            app.config.locale = locale;
+            for section in [
+                crate::ui::preferences::PreferencesSection::General,
+                crate::ui::preferences::PreferencesSection::Appearance,
+                crate::ui::preferences::PreferencesSection::Editor,
+                crate::ui::preferences::PreferencesSection::Export,
+                crate::ui::preferences::PreferencesSection::Shortcuts,
+            ] {
+                app.preferences.section = section;
+                app.preferences.open(&app.config.image_folder);
+                ctx.frame(&mut screen, &mut app);
+                ctx.frame(&mut screen, &mut app);
+                let tree = ctx.accessibility();
+                let dlg = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == Role::Dialog)
+                    .and_then(|(_, n)| n.bounds())
+                    .expect("preferences dialog open");
+                assert!(dlg.x0 > 0.0 && dlg.x1 < 680.0 && dlg.y0 > 0.0 && dlg.y1 < 460.0);
+                assert!((dlg.x0 + dlg.x1 - 680.0).abs() < 2.0);
+                // CPUI 打开动画会从中心下方 8 像素处淡入。
+                assert!(((dlg.y0 + dlg.y1) * 0.5 - 230.0).abs() <= 8.5, "{locale:?}/{section:?}: {dlg:?}");
+            }
         }
 
         // Light mode resolves Paper + Atom One Dark; switching to Dark mode resolves Graphite + Dracula.
@@ -4215,5 +4441,288 @@ mod tests {
                 assert_eq!(app.theme_rev, before);
             }
         }
+    }
+
+    #[test]
+    fn debounced_auto_save_and_external_conflict_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto.md");
+        std::fs::write(&path, "initial").unwrap();
+
+        let mut app = test_app();
+        app.config.auto_save = true;
+        assert!(app.open_file_path(path.clone()));
+
+        // Edit document: schedules a debounced deadline without writing immediately.
+        app.editor.buffer.insert_text(" edited");
+        app.sync_document_edits();
+        assert_eq!(app.auto_save.deadlines.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "initial");
+
+        // Trigger auto-save once debounce expires: saves quietly and clears dirty state.
+        assert!(app.auto_save_active_if_eligible());
+        assert!(!app.editor.buffer.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), " editedinitial");
+
+        // Simulate external disk modification with different size/mtime while local buffer is dirty.
+        app.editor.buffer.insert_text(" local");
+        app.sync_document_edits();
+        std::fs::write(&path, "external overwrite with much longer content").unwrap();
+        assert!(!app.auto_save_active_if_eligible());
+        assert!(app.active_session().unwrap().external_conflict);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "external overwrite with much longer content"
+        );
+    }
+
+    #[test]
+    fn save_on_tab_switch_saves_dirty_file_backed_tab_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("one.md");
+        let f2 = dir.path().join("two.md");
+        std::fs::write(&f1, "one").unwrap();
+        std::fs::write(&f2, "two").unwrap();
+
+        let mut app = test_app();
+        app.config.save_on_tab_switch = true;
+        assert!(app.open_file_path(f1.clone()));
+        assert!(app.open_file_path(f2.clone()));
+
+        // Edit f2 and switch back to f1 -> f2 should be saved automatically.
+        app.editor.buffer.insert_text(" updated");
+        assert!(app.editor.buffer.is_dirty());
+        let tab1_id = app.tabs.get(0).unwrap().id;
+        app.switch_tab_by_id(tab1_id);
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), " updatedtwo");
+        assert!(!app.tabs.is_dirty(1, &app.editor.buffer));
+
+        // Untitled dirty tab must remain untouched on switch (no bogus disk path).
+        app.new_document_now();
+        app.editor.buffer.insert_text("draft");
+        assert!(app.editor.buffer.is_dirty());
+        app.switch_tab_by_id(tab1_id);
+        assert!(app.tabs.is_dirty(2, &app.editor.buffer));
+    }
+
+    #[test]
+    fn startup_restore_session_reopens_workspace_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("first.md");
+        let f2 = dir.path().join("second.md");
+        let missing = dir.path().join("deleted.md");
+        std::fs::write(&f1, "# First").unwrap();
+        std::fs::write(&f2, "# Second").unwrap();
+
+        let cfg = AppConfig {
+            startup_behavior: StartupBehavior::RestoreSession,
+            last_workspace: Some(dir.path().to_path_buf()),
+            last_open_files: vec![f1.clone(), missing, f2.clone()],
+            last_active_file: Some(f1.clone()),
+            ..AppConfig::default()
+        };
+        let app = VellirApp::with_config_and_paths(cfg.clone(), ThemeRegistry::new(), vec![]);
+        assert_eq!(app.workspace.root.as_deref(), Some(dir.path()));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_file_path(), Some(&f1));
+        assert!(app.config.recent_files.is_empty(), "session restore must not mutate recent_files");
+        assert!(!app.editor.buffer.is_dirty());
+        assert_eq!(app.editor.buffer.text_for_save(), "# First");
+
+        // Explicit CLI path takes precedence over RestoreSession.
+        let cli_app = VellirApp::with_config_and_paths(cfg, ThemeRegistry::new(), vec![f2.clone()]);
+        assert_eq!(cli_app.tabs.len(), 1);
+        assert_eq!(cli_app.active_file_path(), Some(&f2));
+
+        // Welcome startup mode does not populate or persist session paths.
+        let mut welcome_app = test_app();
+        assert!(welcome_app.open_file_path(f1));
+        assert!(welcome_app.config.last_workspace.is_none());
+        assert!(welcome_app.config.last_open_files.is_empty());
+        assert!(welcome_app.config.last_active_file.is_none());
+    }
+
+    #[test]
+    fn close_requested_flushes_eligible_auto_save_without_nag_but_protects_untitled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flush.md");
+        std::fs::write(&path, "old").unwrap();
+
+        let mut app = test_app();
+        app.config.auto_save = true;
+        assert!(app.open_file_path(path.clone()));
+        app.editor.buffer.insert_text("new ");
+        assert!(app.editor.buffer.is_dirty());
+
+        // File-backed conflict-free dirty doc auto-saves cleanly on quit.
+        assert!(app.close_requested(Window::MAIN));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new old");
+
+        // Untitled dirty draft still prompts before quitting.
+        app.new_document_now();
+        app.editor.buffer.insert_text("unsaved draft");
+        assert!(!app.close_requested(Window::MAIN));
+        assert!(app.open_unsaved_dialog);
+    }
+
+    #[test]
+    fn image_link_style_formatting_markdown_and_wikilink() {
+        let mut editor = EditorView::new("", crate::i18n::Locale::ZhCn);
+        editor.set_image_preferences("assets", crate::config::ImageLinkStyle::Markdown);
+        assert_eq!(
+            editor.format_image_snippet("assets/vellir-1.png", false),
+            "![](assets/vellir-1.png)\n"
+        );
+        assert_eq!(
+            editor.format_image_snippet("assets/my pic (1).png", true),
+            "\n![](<assets/my pic (1).png>)\n"
+        );
+
+        editor.set_image_preferences("assets", crate::config::ImageLinkStyle::WikiLink);
+        assert_eq!(
+            editor.format_image_snippet("assets/vellir-1.png", false),
+            "![[vellir-1.png]]\n"
+        );
+
+        editor.set_image_preferences("custom/pics", crate::config::ImageLinkStyle::WikiLink);
+        assert_eq!(
+            editor.format_image_snippet("custom/pics/vellir-2.png", false),
+            "![[custom/pics/vellir-2.png]]\n"
+        );
+    }
+
+    /// 同一时间戳和长度不足以证明文件内容未被外部程序改写。
+    #[test]
+    fn auto_save_protects_same_stamp_same_length_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "old").unwrap();
+        let mut app = test_app();
+        app.open_file_path(path.clone());
+        let stamp = app.active_session().unwrap().last_known_stamp.unwrap();
+        app.editor.buffer.insert_text("local ");
+        std::fs::write(&path, "new").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.0).unwrap();
+        assert_eq!(crate::workspace::read_file_stamp(&path), Some(stamp));
+        assert!(!app.auto_save_active_if_eligible());
+        assert!(app.active_session().unwrap().external_conflict);
+        assert!(app.editor.buffer.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// 切换标签不提前触发定时保存，到期后只保存原标签的内容。
+    #[test]
+    fn delayed_save_follows_stashed_tab_and_preserves_crlf() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "first\r\nsecond").unwrap();
+        let mut app = test_app();
+        app.config.auto_save = true;
+        app.open_file_path(path.clone());
+        app.editor.buffer.insert_text("edited ");
+        app.sync_document_edits();
+        app.new_document_now();
+        app.editor.buffer.insert_text("draft");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\r\nsecond");
+        app.auto_save.deadlines.front_mut().unwrap().1 = Instant::now();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.tabs.is_dirty(0, &app.editor.buffer) {
+            ctx.frame(&mut screen, &mut app);
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited first\r\nsecond");
+        assert_eq!(app.editor.buffer.text(), "draft");
+        assert!(app.editor.buffer.is_dirty());
+    }
+
+    /// 跨标签的历史导航和普通切换遵循同一项离开时保存设置。
+    #[test]
+    fn history_navigation_honors_save_on_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "note").unwrap();
+        let mut app = test_app();
+        app.config.save_on_tab_switch = true;
+        app.open_guide_now();
+        let origin = app.jump_location();
+        app.open_file_path(path.clone());
+        app.record_jump(origin);
+        app.editor.buffer.insert_text("edited ");
+        app.navigate(false);
+        assert_eq!(app.tabs.active_index(), Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited note");
+    }
+
+    /// 分类独立滚动，切换后保留目录草稿，点击完成时应用目录。
+    #[test]
+    fn preferences_keep_draft_and_apply_on_done() {
+        use crate::ui::preferences::PreferencesSection;
+        use cpui::accesskit::Role;
+
+        let mut app = test_app();
+        app.config.locale = crate::i18n::Locale::ZhCn;
+        app.preferences.section = PreferencesSection::Editor;
+        app.preferences.open(&app.config.image_folder);
+        app.preferences.image_folder_draft = "media/photos".into();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.pointer = Some((340.0, 260.0));
+        ctx.input.scroll = 1200.0;
+        for label in ["通用", "完成"] {
+            ctx.frame(&mut screen, &mut app);
+            ctx.frame(&mut screen, &mut app);
+            let tree = ctx.accessibility();
+            if label == "完成" {
+                let startup = tree.nodes.iter().find(|(_, node)| node.label() == Some("打开欢迎页")).and_then(|(_, node)| node.bounds()).unwrap();
+                assert!(startup.y0 > 120.0 && startup.y1 < 460.0, "切换到通用页后首行应在导航下可见");
+            }
+            let bounds = tree.nodes.iter()
+                .find(|(_, node)| node.label() == Some(label) && matches!(node.role(), Role::RadioButton | Role::Button))
+                .and_then(|(_, node)| node.bounds()).unwrap();
+            ctx.input.pointer = Some((((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.preferences.section, PreferencesSection::General);
+        assert_eq!(app.config.image_folder, "media/photos");
+    }
+
+    /// 从偏好设置手动检查更新时，直接展示结果或切换到新版本弹窗。
+    #[test]
+    fn preferences_show_manual_update_result() {
+        use crate::update::{UpdateCheckError, UpdateCheckResult};
+        let mut app = test_app();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        app.preferences.open(&app.config.image_folder);
+        ctx.frame(&mut screen, &mut app);
+        app.preferences.update_status = UpdateStatus::Checking;
+        app.apply_update_result(UpdateCheckResult { manual: true, outcome: Ok(UpdateCheckOutcome::UpToDate) });
+        assert_eq!(app.preferences.update_status, UpdateStatus::Current);
+        app.preferences.update_status = UpdateStatus::Checking;
+        app.apply_update_result(UpdateCheckResult { manual: true, outcome: Err(UpdateCheckError::Network) });
+        assert_eq!(app.preferences.update_status, UpdateStatus::Failed);
+        app.preferences.update_status = UpdateStatus::Checking;
+        app.apply_update_result(UpdateCheckResult {
+            manual: true,
+            outcome: Ok(UpdateCheckOutcome::UpdateAvailable { latest: "9.9.9".into(), release: None }),
+        });
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.update_dialog.trigger);
+        assert_eq!(app.preferences.update_status, UpdateStatus::Idle);
+        assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.value().or(node.label()) == Some(app.config.locale.strings().update_available)));
     }
 }

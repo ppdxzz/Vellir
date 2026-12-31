@@ -4,6 +4,7 @@
 
 pub mod find_bar;
 pub mod overlays;
+pub mod preferences;
 pub mod shell;
 pub mod sidebar;
 pub mod welcome;

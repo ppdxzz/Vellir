@@ -81,3 +81,5 @@ xattr -cr /Applications/Vellir.app
 ## License
 
 Vellir is licensed under the [MIT License](LICENSE).
+
+Vellir incorporates third-party open-source components, including [CPUI](https://github.com/DEEIX-AI/cpui) (Apache License 2.0). Full third-party license texts and `NOTICE` attributions are provided in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and bundled with macOS and Windows release packages.

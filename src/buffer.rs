@@ -108,12 +108,7 @@ impl DocumentBuffer {
 
     /// Returns document text preserving original CRLF line endings if the file used CRLF.
     pub fn text_for_save(&self) -> String {
-        let text = self.rope.to_string();
-        if self.use_crlf {
-            text.replace('\n', "\r\n")
-        } else {
-            text
-        }
+        format_save_text(&self.rope, self.use_crlf)
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -1436,6 +1431,11 @@ impl DocumentBuffer {
         });
         matches
     }
+
+    /// 共享当前正文和换行格式，供自动保存线程生成文件内容。
+    pub(crate) fn save_snapshot(&self) -> (Rope, bool) {
+        (self.rope.clone(), self.use_crlf)
+    }
 }
 
 enum ListContinuation {
@@ -2148,5 +2148,15 @@ mod tests {
             assert!(buf.undo());
             assert_eq!(buf.text(), text);
         }
+    }
+}
+
+/// 手动和后台保存共用同一套换行还原规则。
+pub(crate) fn format_save_text(rope: &Rope, use_crlf: bool) -> String {
+    let text = rope.to_string();
+    if use_crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
     }
 }

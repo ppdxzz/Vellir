@@ -79,10 +79,10 @@ pub(super) fn show(ui: &mut Ui<'_>, props: &ToolbarProps<'_>, out: &mut Vec<Comm
                 item(ui, out, if zh { "放大" } else { "Zoom In" }, IconName::ZoomIn, Some(Shortcut::command('=')), Command::ZoomIn);
                 item(ui, out, if zh { "缩小" } else { "Zoom Out" }, IconName::ZoomOut, Some(Shortcut::command('-')), Command::ZoomOut);
                 item(ui, out, if zh { "恢复字号" } else { "Reset Zoom" }, IconName::Type, Some(Shortcut::command('0').alt()), Command::ZoomReset);
-                item(ui, out, s.appearance_title, IconName::Palette, Some(Shortcut::command(',')), Command::OpenAppearancePanel);
             });
         }
         ui.menu_separator();
+        item(ui, out, s.preferences_title, IconName::Settings, Some(Shortcut::command(',')), Command::OpenPreferences);
         ui.submenu(if zh { "帮助" } else { "Help" }).icon(IconName::Help).children(|ui| {
             if editing {
                 item(ui, out, if zh { "返回欢迎页" } else { "Welcome Screen" }, IconName::Home, None, Command::OpenWelcome);

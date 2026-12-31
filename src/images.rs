@@ -120,6 +120,8 @@ pub struct ImageStore {
     tick: u64,
     pending: Vec<String>,
     lookup: Option<ImageLookup>,
+    /// 粘贴图片与解析无目录双链共用的文稿相对目录。
+    pub(crate) extra_folder: String,
 }
 
 impl Default for ImageStore {
@@ -136,6 +138,7 @@ impl Default for ImageStore {
             tick: 0,
             pending: Vec::new(),
             lookup: None,
+            extra_folder: "assets".to_owned(),
         }
     }
 }
@@ -381,7 +384,7 @@ impl ImageStore {
             return cached.clone();
         }
 
-        let found = find_image_path(&decoded_target, current_file, workspace_dir);
+        let found = find_image_path_with_extra(&decoded_target, current_file, workspace_dir, Some(&self.extra_folder));
         if found.is_none() && workspace_dir.is_some() {
             self.pending.push(decoded_target.clone());
         }
@@ -467,23 +470,25 @@ fn decode_and_resample(
     )
 }
 
-/// Saves a pasted PNG screenshot into `<base_dir>/assets/vellir-<ts>.png` and returns the
+/// Saves a pasted PNG screenshot into `<base_dir>/<image_folder>/vellir-<ts>.png` and returns the
 /// Markdown link path to insert into the document.
 pub fn save_pasted_png(
     png_bytes: &[u8],
     current_file: Option<&Path>,
     workspace_dir: Option<&Path>,
+    image_folder: &str,
 ) -> Result<(PathBuf, String), String> {
-    save_pasted_image_bytes(png_bytes, "png", current_file, workspace_dir)
+    save_pasted_image_bytes(png_bytes, "png", current_file, workspace_dir, image_folder)
 }
 
-/// Saves image bytes into `<base_dir>/assets/vellir-<ts>.<ext>` using collision-safe creation
+/// Saves image bytes into `<base_dir>/<image_folder>/vellir-<ts>.<ext>` using collision-safe creation
 /// so rapid consecutive pastes/drops never overwrite earlier images.
 pub fn save_pasted_image_bytes(
     bytes: &[u8],
     ext: &str,
     current_file: Option<&Path>,
     workspace_dir: Option<&Path>,
+    image_folder: &str,
 ) -> Result<(PathBuf, String), String> {
     let base_dir = current_file
         .and_then(|p| p.parent())
@@ -495,9 +500,14 @@ pub fn save_pasted_image_bytes(
                 .unwrap_or_else(std::env::temp_dir)
         });
 
-    let assets_dir = base_dir.join("assets");
-    std::fs::create_dir_all(&assets_dir)
-        .map_err(|e| format!("Failed to create assets dir: {e}"))?;
+    let folder = crate::config::sanitize_image_folder(image_folder);
+    let target_dir = if folder == "." {
+        base_dir.clone()
+    } else {
+        base_dir.join(&folder)
+    };
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Failed to create image dir: {e}"))?;
 
     let clean_ext: String = ext
         .chars()
@@ -517,7 +527,7 @@ pub fn save_pasted_image_bytes(
         } else {
             format!("vellir-{millis}-{suffix}.{ext}")
         };
-        let full_path = assets_dir.join(&file_name);
+        let full_path = target_dir.join(&file_name);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -541,7 +551,11 @@ pub fn save_pasted_image_bytes(
     };
 
     let link_target = if current_file.is_some() || workspace_dir.is_some() {
-        format!("assets/{file_name}")
+        if folder == "." {
+            file_name
+        } else {
+            format!("{folder}/{file_name}")
+        }
     } else {
         #[cfg(windows)]
         {
@@ -571,7 +585,7 @@ pub fn resolve_image_path(
     if !crate::workspace::is_local_path(Path::new(&decoded)) {
         return None;
     }
-    if let Some(path) = find_image_path(&decoded, current_file, workspace_dir) {
+    if let Some(path) = find_image_path_with_extra(&decoded, current_file, workspace_dir, None) {
         return Some(path);
     }
     let name = Path::new(&decoded).file_name()?;
@@ -585,10 +599,12 @@ pub fn resolve_image_path(
     found
 }
 
-fn find_image_path(
+/// 依次查找文稿目录、工作区内置图片目录和自定义目录。
+fn find_image_path_with_extra(
     target: &str,
     current_file: Option<&Path>,
     workspace_dir: Option<&Path>,
+    extra_folder: Option<&str>,
 ) -> Option<PathBuf> {
     let direct = PathBuf::from(target);
     if direct.is_absolute() && direct.is_file() {
@@ -597,9 +613,10 @@ fn find_image_path(
 
     let doc_dir = current_file.and_then(|p| p.parent());
     let attachment_dirs = ["", "assets", "attachments", "images", "media", "Pasted"];
+    let custom_dir = extra_folder.filter(|d| !d.is_empty() && *d != "." && !attachment_dirs.contains(d));
 
     if let Some(dir) = doc_dir {
-        for sub in attachment_dirs {
+        for sub in attachment_dirs.into_iter().chain(custom_dir) {
             let cand = if sub.is_empty() {
                 dir.join(target)
             } else {
@@ -612,7 +629,7 @@ fn find_image_path(
     }
 
     if let Some(ws) = workspace_dir && Some(ws) != doc_dir {
-        for sub in attachment_dirs {
+        for sub in attachment_dirs.into_iter().chain(custom_dir) {
             let cand = if sub.is_empty() {
                 ws.join(target)
             } else {
@@ -763,6 +780,36 @@ mod tests {
         assert_eq!(store.total_bytes, 48);
         store.request_for_path(&path, 4, 3, &waker);
         assert!(store.in_flight.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_pasted_image_respects_custom_and_same_dir_folder() {
+        let dir = std::env::temp_dir().join(format!("vellir-img-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "# Note\n").unwrap();
+
+        let (saved_custom, link_custom) =
+            save_pasted_image_bytes(b"pngdata", "png", Some(&note), Some(&dir), "custom_pics/sub")
+                .unwrap();
+        assert!(saved_custom.is_file());
+        assert!(link_custom.starts_with("custom_pics/sub/vellir-"));
+
+        // Custom folder is also discoverable by bare filename when configured on ImageStore.
+        let mut store = ImageStore { extra_folder: "custom_pics/sub".to_owned(), ..ImageStore::default() };
+        let bare_name = saved_custom.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            store.resolve_path(bare_name, Some(&note), Some(&dir)),
+            Some(saved_custom)
+        );
+
+        let (saved_same, link_same) =
+            save_pasted_image_bytes(b"pngdata", "png", Some(&note), Some(&dir), ".").unwrap();
+        assert_eq!(saved_same.parent(), Some(dir.as_path()));
+        assert!(!link_same.contains('/'));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

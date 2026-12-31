@@ -6,7 +6,8 @@
 
 use std::path::PathBuf;
 
-use crate::export::ExportFormat;
+use crate::config::{ImageLinkStyle, LocalePreference, StartupBehavior};
+use crate::export::{ExportDialogSettings, ExportFormat};
 use crate::theme::{
     AppearanceMode, CodeBlockStyle, CodeThemeKey, ColumnWidth, LineSpacing, ThemeKey,
 };
@@ -87,17 +88,29 @@ pub enum Command {
     ToggleFocusMode,
     ToggleTypewriterMode,
 
-    // Theme & Appearance
+    // Preferences & Theme
+    OpenPreferences,
     SetAppearance(AppearanceMode),
     SelectTheme(ThemeKey),
     SelectCodeTheme(CodeThemeKey),
     SetCodeBlockStyle(CodeBlockStyle),
     ToggleCodeLineNumbers,
     ToggleCodeWordWrap,
-    OpenAppearancePanel,
     ImportThemeDialog,
     OpenThemesFolder,
     RefreshCustomThemes,
+
+    // General, Editor, Image & Export Preferences
+    SetLocalePreference(LocalePreference),
+    SetStartupBehavior(StartupBehavior),
+    SetAutoSave(bool),
+    SetSaveOnTabSwitch(bool),
+    SetRecordRecentFiles(bool),
+    SetImageFolder(String),
+    SetImageLinkStyle(ImageLinkStyle),
+    SetExportSettings(ExportDialogSettings),
+    OpenConfigFolder,
+    ResetPreferences,
 
     // Locale, Workspace & Updates
     ToggleLocale,

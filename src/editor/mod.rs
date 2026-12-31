@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use cpui::{CursorIcon, Font, Key, Rect, Response, Sizing, Ui};
 
 use crate::buffer::DocumentBuffer;
+use crate::config::ImageLinkStyle;
 use crate::i18n::Locale;
 use crate::images::ImageStore;
 use crate::markdown::{
@@ -334,6 +335,7 @@ pub struct EditorView {
     ime_caret_cache: Option<(ImeCaretCacheKey, Option<Rect>)>,
     /// Per-code-block horizontal scroll offsets (keyed by opening fence line index).
     code_scroll_x: HashMap<usize, f32>,
+    image_link_style: ImageLinkStyle,
 }
 
 impl EditorView {
@@ -382,6 +384,48 @@ impl EditorView {
             pending_jump_line: None,
             ime_caret_cache: None,
             code_scroll_x: HashMap::new(),
+            image_link_style: ImageLinkStyle::Markdown,
+        }
+    }
+
+    /// 目录由配置入口规范化，变更时同时刷新路径缓存和已排版的图片。
+    pub fn set_image_preferences(&mut self, folder: &str, style: ImageLinkStyle) {
+        if self.images.extra_folder != folder {
+            folder.clone_into(&mut self.images.extra_folder);
+            self.refresh_image_paths();
+        }
+        self.image_link_style = style;
+    }
+
+    /// 按偏好生成 Markdown 或双链图片引用。
+    pub(super) fn format_image_snippet(&self, rel_path: &str, line_non_empty: bool) -> String {
+        let is_relative = !Path::new(rel_path).is_absolute();
+        let body = if self.image_link_style == ImageLinkStyle::WikiLink && is_relative {
+            let standard_parent = matches!(
+                Path::new(rel_path).parent().and_then(|p| p.to_str()),
+                None | Some("" | "." | "assets" | "attachments" | "images" | "media" | "Pasted")
+            );
+            let target = if standard_parent {
+                Path::new(rel_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(rel_path)
+            } else {
+                rel_path
+            };
+            format!("![[{target}]]")
+        } else {
+            let target = if rel_path.contains([' ', '(', ')']) {
+                format!("<{rel_path}>")
+            } else {
+                rel_path.to_owned()
+            };
+            format!("![]({target})")
+        };
+        if line_non_empty {
+            format!("\n{body}\n")
+        } else {
+            format!("{body}\n")
         }
     }
 
@@ -434,6 +478,7 @@ impl EditorView {
     pub fn set_font_scale(&mut self, scale: f32) {
         let clamped = scale.clamp(0.8, 1.5);
         if (clamped - self.font_scale).abs() > 0.005 {
+            self.pending_scroll_anchor = self.scroll_anchor();
             self.font_scale = clamped;
             self.bump_paint();
         }
@@ -539,6 +584,7 @@ impl EditorView {
                         ext,
                         self.current_file.as_deref(),
                         self.workspace_dir.as_deref(),
+                        &self.images.extra_folder,
                     ) {
                         Ok((_, rel)) => rel,
                         Err(err) => {
@@ -560,16 +606,7 @@ impl EditorView {
         self.table_selection = None;
         let (line_idx, _) = self.buffer.byte_to_line_col(self.buffer.caret());
         let line_non_empty = !self.buffer.line_text(line_idx).trim().is_empty();
-        let target = if rel_path.contains([' ', '(', ')']) {
-            format!("<{rel_path}>")
-        } else {
-            rel_path.clone()
-        };
-        let snippet = if line_non_empty {
-            format!("\n![]({target})\n")
-        } else {
-            format!("![]({target})\n")
-        };
+        let snippet = self.format_image_snippet(&rel_path, line_non_empty);
         self.buffer.insert_text(&snippet);
         self.images.clear_resolution_cache();
         self.set_notice(
@@ -1152,4 +1189,34 @@ fn large_outline_batches_edits_without_crossing_documents() {
     panel.0.load_text("# 新文稿");
     ctx.frame(&mut screen, &mut panel);
     assert_eq!(panel.0.outline[0].title, "新文稿");
+}
+
+/// 修改图片目录后，已打开文稿应重新解析同名图片，无需手动刷新。
+#[test]
+fn image_folder_change_updates_visible_image() {
+    struct Preview(EditorView);
+
+    impl cpui::App for Preview {
+        /// 在离屏窗口中排版文稿。
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.show(ui);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join("note.md");
+    let mut preview = Preview(EditorView::new("![[picture.png]]\n", Locale::ZhCn));
+    preview.0.set_paths(Some(&note), None);
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut screen = cpui::Offscreen::new(640.0, 480.0, 1.0).unwrap();
+    for folder in ["first", "second"] {
+        let path = dir.path().join(folder).join("picture.png");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        image::RgbaImage::new(16, 16).save(&path).unwrap();
+        preview.0.set_image_preferences(folder, ImageLinkStyle::WikiLink);
+        ctx.frame(&mut screen, &mut preview);
+        ctx.frame(&mut screen, &mut preview);
+        let image = preview.0.layout.rows.iter().find_map(VisualRow::image).unwrap();
+        assert_eq!(image.resolved_path.as_ref(), Some(&path));
+    }
 }
