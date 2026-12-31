@@ -8,7 +8,7 @@ use crate::config::{RecentFile, format_relative_time, now_unix_secs};
 use crate::i18n::Locale;
 use crate::theme::ThemeSpec;
 use crate::ui::{NoticeKind, StatusNotice, WELCOME_LOGO_TAG};
-use crate::workspace::{format_display_dir, truncate_middle};
+use crate::workspace::format_display_dir;
 
 pub struct WelcomeProps<'a> {
     pub locale: Locale,
@@ -22,12 +22,14 @@ pub fn show_welcome(ui: &mut Ui<'_>, props: &WelcomeProps<'_>, out: &mut Vec<Com
     let s = props.locale.strings();
     let theme = props.spec.ui;
     let now = now_unix_secs();
+    let compact = ui.window_size().1 < 520.0;
+    let secondary = theme.muted_foreground.mix(theme.foreground, 0.18);
 
     ui.column().fill().bg(theme.background).children(|ui| {
         ui.scroll().fill().children(|ui| {
-            ui.row().w_fill().pt(44).pb(36).children(|ui| {
+            ui.row().w_fill().pt(if compact { 12 } else { 44 }).pb(if compact { 12 } else { 36 }).children(|ui| {
                 ui.spacer();
-                ui.column().w(450).gap(20).children(|ui| {
+                ui.column().w(450).gap(if compact { 12 } else { 20 }).children(|ui| {
                     // Geometric vector brand emblem + crisp title & subtitle
                     ui.column().w_fill().h(132).children(|ui| {
                         ui.custom_area(WELCOME_LOGO_TAG, Sizing::FILL, Sizing::FILL)
@@ -109,10 +111,7 @@ pub fn show_welcome(ui: &mut Ui<'_>, props: &WelcomeProps<'_>, out: &mut Vec<Com
                     // Recent files section
                     ui.column().w_fill().gap(6).children(|ui| {
                         ui.row().w_fill().px(6).items_center().children(|ui| {
-                            ui.text(s.welcome_recent_title)
-                                .text_sm()
-                                .font_bold()
-                                .muted();
+                            ui.text(s.welcome_recent_title).text_size(12.5).font_semibold().text_color(secondary);
                             ui.spacer();
                             if !props.recent_files.is_empty()
                                 && ui
@@ -135,18 +134,13 @@ pub fn show_welcome(ui: &mut Ui<'_>, props: &WelcomeProps<'_>, out: &mut Vec<Com
                                 .items_center()
                                 .children(|ui| {
                                     ui.spacer();
-                                    ui.text(s.welcome_empty_recent).text_sm().muted();
+                                    ui.text(s.welcome_empty_recent).text_size(12).text_color(secondary);
                                     ui.spacer();
                                 });
                         } else {
                             ui.column().w_fill().gap(2).children(|ui| {
                                 for item in props.recent_files.iter().take(7) {
-                                    let raw_name = item
-                                        .path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| item.path.display().to_string());
-                                    let name = truncate_middle(&raw_name, 26);
+                                    let name = item.path.file_name().unwrap_or(item.path.as_os_str()).to_string_lossy();
                                     let dir_label = format_display_dir(&item.path, 24);
                                     let rel_time = format_relative_time(
                                         item.opened_at_secs,
@@ -169,24 +163,16 @@ pub fn show_welcome(ui: &mut Ui<'_>, props: &WelcomeProps<'_>, out: &mut Vec<Com
                                                 ui.icon(IconName::FileMarkdown)
                                                     .size(15)
                                                     .text_color(theme.muted_foreground);
-                                                ui.text(&name)
-                                                    .text_sm()
-                                                    .text_color(theme.foreground);
-                                                ui.text(&dir_label)
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground.alpha(0.75))
-                                                    .truncate();
-                                                ui.spacer();
+                                                ui.text(&name).text_size(12.5).w(174).truncate().tooltip(item.path.display());
+                                                ui.text(&dir_label).text_size(12).text_color(secondary).w_fill().truncate();
                                                 if !rel_time.is_empty() {
-                                                    ui.text(&rel_time)
-                                                        .text_sm()
-                                                        .text_color(
-                                                            theme.muted_foreground.alpha(0.65),
-                                                        );
+                                                    ui.text(&rel_time).text_size(12).text_color(secondary).truncate();
                                                 }
                                                 if ui
                                                     .button("")
                                                     .icon(IconName::Close)
+                                                    .icon_only()
+                                                    .tooltip(if props.locale == Locale::ZhCn { "从最近使用中移除" } else { "Remove from Recent" })
                                                     .ghost()
                                                     .small()
                                                     .clicked()

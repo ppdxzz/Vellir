@@ -52,13 +52,12 @@ pub(crate) fn render_appearance_themes_body(
     out: &mut Vec<Command>,
 ) {
     let s = props.locale.strings();
-    let entries = props.registry.entries();
     let code_entries = props.registry.code_entries();
     let theme = ui.theme();
 
     // 1. Appearance mode (System / Light / Dark)
     ui.column().w_fill().gap(5).children(|ui| {
-        ui.text(s.appearance_mode_label).text_sm().font_semibold().muted();
+        ui.text(s.appearance_mode_label).font_semibold();
         let mut mode = props.appearance;
         if ui
             .segmented(&mut mode)
@@ -75,50 +74,12 @@ pub(crate) fn render_appearance_themes_body(
         }
     });
 
+    // 内置主题按明暗分组，自定义主题共用同一个网格。
     let light_page = props.registry.resolve_page(props.light_theme, BuiltinTheme::Paper);
     let dark_page = props.registry.resolve_page(props.dark_theme, BuiltinTheme::Graphite);
-    // 2. Built-in Page Themes: 3 Light + 3 Dark in neat 3-column mini-card grids
-    page_theme_card_grid(
-        ui,
-        s.theme_section_light,
-        entries,
-        |e| !e.is_dark && !e.is_custom,
-        &light_page.key,
-        !props.active_is_dark,
-        props.appearance == AppearanceMode::System,
-        props.locale,
-        props.theme_rev,
-        out,
-    );
-
-    page_theme_card_grid(
-        ui,
-        s.theme_section_dark,
-        entries,
-        |e| e.is_dark && !e.is_custom,
-        &dark_page.key,
-        props.active_is_dark,
-        props.appearance == AppearanceMode::System,
-        props.locale,
-        props.theme_rev,
-        out,
-    );
-
-    // Custom page themes (only shown if installed / imported from Theme Market)
-    if entries.iter().any(|e| e.is_custom) {
-        custom_page_theme_grid(
-            ui,
-            s.theme_section_custom,
-            entries,
-            &light_page.key,
-            &dark_page.key,
-            props.active_is_dark,
-            props.appearance == AppearanceMode::System,
-            props.locale,
-            props.theme_rev,
-            out,
-        );
-    }
+    page_theme_card_grid(ui, s.theme_section_light, |e| !e.is_dark && !e.is_custom, &light_page.key, &dark_page.key, props, out);
+    page_theme_card_grid(ui, s.theme_section_dark, |e| e.is_dark && !e.is_custom, &light_page.key, &dark_page.key, props, out);
+    page_theme_card_grid(ui, s.theme_section_custom, |e| e.is_custom, &light_page.key, &dark_page.key, props, out);
 
     ui.separator();
 
@@ -133,18 +94,14 @@ pub(crate) fn render_appearance_themes_body(
 
     ui.column().w_fill().gap(6).children(|ui| {
         ui.row().w_fill().items_center().gap(6).children(|ui| {
-            ui.text(code_section_title)
-                .text_sm()
-                .font_semibold()
-                .muted();
+            ui.text(code_section_title).font_semibold();
             ui.spacer();
             let follow_prefix = if props.locale == Locale::ZhCn {
                 "默认"
             } else {
                 "Default"
             };
-            let follow_lbl = format!("{follow_prefix} · {default_code_name}");
-            let follow_short = truncate_chars(&follow_lbl, 26);
+            let follow_short = truncate_chars(default_code_name, 16);
             let (_, resp) = ui
                 .row()
                 .px(8)
@@ -165,18 +122,12 @@ pub(crate) fn render_appearance_themes_body(
                 )
                 .hover(|st| st.bg(theme.accent.alpha(0.18)))
                 .children_with_response(|ui| {
-                    ui.text(follow_short.as_ref())
-                        .text_size(11)
-                        .font_semibold()
-                        .text_color(if is_follow {
-                            theme.accent
-                        } else {
-                            theme.muted_foreground
-                        });
+                    let ink = if is_follow { theme.foreground.mix(theme.accent, 0.3) } else { theme.foreground };
+                    ui.text(format_args!("{follow_prefix} · {follow_short}")).text_sm().font_medium().text_color(ink).truncate();
                 });
             ui.tooltip(
                 &resp,
-                format!("{}: {default_code_name}", s.code_theme_follow_page),
+                format_args!("{}: {default_code_name}", s.code_theme_follow_page),
             );
             if resp.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
@@ -276,6 +227,7 @@ pub fn render_appearance_panel_content(
         ui.scroll()
             .w_fill()
             .max_h(body_max_h)
+            .pr(10)
             .scrollbar(cpui::Scrollbar::Auto)
             .gap(10)
             .children(|ui| match *active_tab {
@@ -426,13 +378,21 @@ pub fn show_export_dialog(
         let is_pdf = cfg.format == ExportFormat::Pdf;
         let mut interacted = false;
 
-        ui.column().w(432).gap(10).children(|ui| {
+        let theme = ui.theme();
+        let form = cpui::Theme {
+            secondary: theme.background.mix(theme.accent, if theme.is_dark() { 0.22 } else { 0.14 }),
+            secondary_foreground: theme.foreground,
+            muted_foreground: theme.muted_foreground.mix(theme.foreground, 0.26),
+            font_size_sm: theme.text_size(12),
+            ..theme
+        };
+        ui.with_theme(form, |ui| ui.column().w_fill().gap(10).children(|ui| {
             let render_fields = |ui: &mut Ui<'_>, cfg: &mut ExportDialogSettings, interacted: &mut bool| {
                 // 1. Export format (PDF / HTML)
                 ui.column().w_fill().gap(5).children(|ui| {
                     ui.text(if zh { "导出格式" } else { "Format" })
                         .text_sm()
-                        .font_bold()
+                        .font_semibold()
                         .muted();
                     if ui
                         .segmented(&mut cfg.format)
@@ -450,9 +410,9 @@ pub fn show_export_dialog(
 
                 // 2. Theme preset for exported document
                 ui.column().w_fill().gap(5).children(|ui| {
-                    ui.text(if zh { "主题风格" } else { "Theme Style" })
+                    ui.text(if zh { "导出主题" } else { "Export Theme" })
                         .text_sm()
-                        .font_bold()
+                        .font_semibold()
                         .muted();
                     let mut theme_mode = match cfg.theme_choice {
                         ExportThemeChoice::PaperLight => 0u8,
@@ -473,7 +433,7 @@ pub fn show_export_dialog(
                             g.item(
                                 0u8,
                                 if zh {
-                                    "正式纸白（原生）"
+                                    "纸白"
                                 } else {
                                     "Formal Paper"
                                 },
@@ -490,11 +450,11 @@ pub fn show_export_dialog(
                     }
                     if matches!(cfg.theme_choice, ExportThemeChoice::PaperLight) {
                         ui.text(if zh {
-                            "纯净白底正式排版，代码块采用素雅线框，适合正式文档与打印。"
+                            "白色背景，代码块使用细边框，适合打印。"
                         } else {
-                            "Clean white paper with understated code frames for formal documents & print."
+                            "White background and thin code borders for printing."
                         })
-                        .text_size(11.5)
+                        .text_sm()
                         .muted();
                     } else {
                         let summary = if zh {
@@ -508,7 +468,7 @@ pub fn show_export_dialog(
                         } else {
                             format!("Page: {active_theme_label} · Code: {active_code_label}")
                         };
-                        ui.text(summary).text_size(11.5).muted();
+                        ui.text(summary).text_sm().muted();
                     }
                 });
 
@@ -518,7 +478,7 @@ pub fn show_export_dialog(
                         ui.column().w_fill().gap(5).children(|ui| {
                             ui.text(if zh { "纸张大小" } else { "Paper Size" })
                                 .text_sm()
-                                .font_bold()
+                                .font_semibold()
                                 .muted();
                             if ui
                                 .segmented(&mut cfg.paper)
@@ -537,7 +497,7 @@ pub fn show_export_dialog(
                         ui.column().w_fill().gap(5).children(|ui| {
                             ui.text(if zh { "页边距" } else { "Margins" })
                                 .text_sm()
-                                .font_bold()
+                                .font_semibold()
                                 .muted();
                             if ui
                                 .segmented(&mut cfg.margins)
@@ -547,7 +507,7 @@ pub fn show_export_dialog(
                                 .children(|g| {
                                     g.item(PageMargins::Compact, if zh { "紧凑" } else { "Compact" });
                                     g.item(PageMargins::Standard, if zh { "标准" } else { "Standard" });
-                                    g.item(PageMargins::Wide, if zh { "宽阔" } else { "Wide" });
+                                    g.item(PageMargins::Wide, if zh { "宽松" } else { "Wide" });
                                 })
                             {
                                 *interacted = true;
@@ -558,9 +518,9 @@ pub fn show_export_dialog(
 
                 // 4. Content & structure toggles (aligned 2-column grid, zero jitter on toggle)
                 ui.column().w_fill().gap(5).children(|ui| {
-                    ui.text(if zh { "内容与排版选项" } else { "Content & Layout" })
+                    ui.text(if zh { "内容与结构" } else { "Content & Structure" })
                         .text_sm()
-                        .font_bold()
+                        .font_semibold()
                         .muted();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         *interacted |= toggle_chip(
@@ -578,12 +538,12 @@ pub fn show_export_dialog(
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             *interacted |= toggle_chip(
                                 ui,
-                                if zh { "页眉与页码" } else { "Header & Page #" },
+                                if zh { "页眉与页码" } else { "Header & Page Numbers" },
                                 &mut cfg.include_header_footer,
                             );
                             *interacted |= toggle_chip(
                                 ui,
-                                if zh { "PDF 书签大纲" } else { "PDF Bookmarks" },
+                                if zh { "PDF 书签" } else { "PDF Bookmarks" },
                                 &mut cfg.include_bookmarks,
                             );
                         });
@@ -594,7 +554,7 @@ pub fn show_export_dialog(
                 ui.column().w_fill().gap(5).children(|ui| {
                     ui.text(if zh { "导出完成后" } else { "After Export" })
                         .text_sm()
-                        .font_bold()
+                        .font_semibold()
                         .muted();
                     if ui
                         .segmented(&mut cfg.post_action)
@@ -602,7 +562,7 @@ pub fn show_export_dialog(
                         .w_fill()
                         .aria_label("After Export")
                         .children(|g| {
-                            g.item(PostExportAction::Ask, if zh { "完成后提示" } else { "Ask" });
+                            g.item(PostExportAction::Ask, if zh { "提示我" } else { "Ask" });
                             g.item(PostExportAction::OpenFile, if zh { "直接打开" } else { "Auto Open" });
                             g.item(PostExportAction::None, if zh { "仅保存" } else { "Save Only" });
                         })
@@ -614,11 +574,11 @@ pub fn show_export_dialog(
 
             if compact_scroll {
                 let body_h = (win_h - 168.0).max(160.0);
-                ui.scroll().w_fill().h(body_h).gap(10).children(|ui| {
+                ui.scroll().w_fill().h(body_h).gap(6).children(|ui| {
                     render_fields(ui, cfg, &mut interacted);
                 });
             } else {
-                ui.column().w_fill().gap(10).children(|ui| {
+                ui.column().w_fill().gap(14).children(|ui| {
                     render_fields(ui, cfg, &mut interacted);
                 });
             }
@@ -649,7 +609,7 @@ pub fn show_export_dialog(
             {
                 decision = ExportDialogDecision::Confirm;
             }
-        });
+        }));
     });
 
     if decision != ExportDialogDecision::None {
@@ -695,15 +655,10 @@ fn toggle_chip_with_tip(
     tip: Option<&str>,
     value: &mut bool,
 ) -> bool {
-    let text = if *value {
-        format!("✓ {label}")
-    } else {
-        label.to_owned()
-    };
     let mut btn = if *value {
-        ui.button(text).primary().small().w_fill()
+        ui.button(format_args!("✓ {label}")).small().w_fill()
     } else {
-        ui.button(text).outline().small().w_fill()
+        ui.button(label).outline().small().w_fill()
     };
     if let Some(tip) = tip {
         btn = btn.tooltip(tip);
@@ -844,95 +799,36 @@ pub fn show_export_complete_dialog(
     ExportCompleteDecision::None
 }
 
-#[allow(clippy::too_many_arguments)]
+/// 按注册表原始索引逐行绘制主题卡片，保留亮暗模式各自的选中标记。
 fn page_theme_card_grid(
     ui: &mut Ui<'_>,
     title: &str,
-    entries: &[ThemeEntry],
     predicate: impl Fn(&ThemeEntry) -> bool,
-    selected_key: &ThemeKey,
-    group_is_active: bool,
-    show_paired_mark: bool,
-    locale: Locale,
-    theme_rev: u64,
-    out: &mut Vec<Command>,
-) {
-    let matched: Vec<(usize, &ThemeEntry)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| predicate(e))
-        .collect();
-    if matched.is_empty() {
-        return;
-    }
-    ui.column().w_fill().gap(6).children(|ui| {
-        ui.text(title).text_sm().font_semibold().muted();
-        let mut i = 0usize;
-        while i < matched.len() {
-            ui.row().w_fill().gap(8).children(|ui| {
-                for col in 0..3 {
-                    if let Some(&(idx, entry)) = matched.get(i + col) {
-                        let is_selected = &entry.key == selected_key;
-                        let is_active = group_is_active && is_selected;
-                        let is_paired = !group_is_active && show_paired_mark && is_selected;
-                        render_page_theme_card(
-                            ui, idx, entry, is_active, is_paired, locale, theme_rev, out,
-                        );
-                    } else {
-                        ui.column().fill();
-                    }
-                }
-            });
-            i += 3;
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn custom_page_theme_grid(
-    ui: &mut Ui<'_>,
-    title: &str,
-    entries: &[ThemeEntry],
     light_key: &ThemeKey,
     dark_key: &ThemeKey,
-    active_is_dark: bool,
-    show_paired_mark: bool,
-    locale: Locale,
-    theme_rev: u64,
+    props: &AppearanceDialogProps<'_>,
     out: &mut Vec<Command>,
 ) {
-    let matched: Vec<(usize, &ThemeEntry)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.is_custom)
-        .collect();
-    if matched.is_empty() {
+    let mut cards = props.registry.entries().iter().enumerate().filter(|(_, entry)| predicate(entry)).peekable();
+    if cards.peek().is_none() {
         return;
     }
-    ui.column().w_fill().gap(6).children(|ui| {
-        ui.text(title).text_sm().font_semibold().muted();
-        let mut i = 0usize;
-        while i < matched.len() {
+    ui.column().w_fill().gap(7).children(|ui| {
+        ui.text(title).font_semibold();
+        while cards.peek().is_some() {
             ui.row().w_fill().gap(8).children(|ui| {
-                for col in 0..3 {
-                    if let Some(&(idx, entry)) = matched.get(i + col) {
-                        let matches_slot = if entry.is_dark {
-                            &entry.key == dark_key
-                        } else {
-                            &entry.key == light_key
-                        };
-                        let is_active = matches_slot && (entry.is_dark == active_is_dark);
-                        let is_paired =
-                            matches_slot && show_paired_mark && (entry.is_dark != active_is_dark);
-                        render_page_theme_card(
-                            ui, idx, entry, is_active, is_paired, locale, theme_rev, out,
-                        );
+                for _ in 0..3 {
+                    if let Some((idx, entry)) = cards.next() {
+                        let selected_key = if entry.is_dark { dark_key } else { light_key };
+                        let selected = &entry.key == selected_key;
+                        let active = selected && entry.is_dark == props.active_is_dark;
+                        let paired = selected && !active && props.appearance == AppearanceMode::System;
+                        render_page_theme_card(ui, idx, entry, active, paired, props.locale, props.theme_rev, out);
                     } else {
                         ui.column().fill();
                     }
                 }
             });
-            i += 3;
         }
     });
 }
@@ -989,14 +885,12 @@ fn render_page_theme_card(
                     .response();
                 });
                 ui.row().w_fill().items_center().gap(4).px(2).children(|ui| {
-                    let label = truncate_chars(entry.card_name(locale), 10);
-                    let txt = ui.text(label.as_ref()).text_size(11.5).truncate();
+                    let txt = ui.text(entry.card_name(locale)).text_sm().truncate().w_fill();
                     if is_active {
                         txt.font_semibold().text_color(ui_theme.foreground);
                     } else {
-                        txt.text_color(ui_theme.muted_foreground);
+                        txt.text_color(ui_theme.muted_foreground.mix(ui_theme.foreground, 0.25));
                     }
-                    ui.spacer();
                     if is_active {
                         ui.row().size(6, 6).rounded_full().bg(ui_theme.accent);
                     } else if is_paired {
@@ -1008,7 +902,9 @@ fn render_page_theme_card(
                 });
             });
         if let Some(author) = &entry.author {
-            ui.tooltip(&resp, format!("{} · {author}", entry.display_name(locale)));
+            ui.tooltip(&resp, format_args!("{} · {author}", entry.display_name(locale)));
+        } else if entry.is_custom {
+            ui.tooltip(&resp, entry.display_name(locale));
         }
         if resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
@@ -1070,16 +966,17 @@ fn render_code_theme_card(
                     .pointer_events_none()
                     .response();
                 });
-                let label = truncate_chars(entry.display_name(locale), 15);
-                let txt = ui.text(label.as_ref()).text_size(11.5).truncate();
+                let txt = ui.text(entry.display_name(locale)).text_sm().truncate().w_fill();
                 if is_selected {
                     txt.font_semibold().text_color(ui_theme.foreground);
                 } else {
-                    txt.text_color(ui_theme.muted_foreground);
+                    txt.text_color(ui_theme.muted_foreground.mix(ui_theme.foreground, 0.25));
                 }
             });
         if let Some(author) = &entry.author {
-            ui.tooltip(&resp, format!("{} · {author}", entry.display_name(locale)));
+            ui.tooltip(&resp, format_args!("{} · {author}", entry.display_name(locale)));
+        } else if entry.is_custom {
+            ui.tooltip(&resp, entry.display_name(locale));
         }
         if resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
@@ -1316,7 +1213,7 @@ pub fn show_quick_open_dialog(
 
             let compact = ui.theme().compact();
             ui.with_theme(compact, |ui| {
-                ui.scroll().w(440).h(280).gap(2).children(|ui| {
+                ui.scroll().w_fill().h(280).gap(2).children(|ui| {
                     if visible_count == 0 {
                         let message = if state.query.trim_start().starts_with('#') {
                             s.quick_open_heading_empty

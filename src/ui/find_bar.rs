@@ -74,6 +74,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                     .icon(toggle_icon)
                     .ghost()
                     .small()
+                    .icon_only()
                     .tooltip(s.toggle_replace_tip)
                     .clicked()
                 {
@@ -102,16 +103,10 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                     actions.close_now = true;
                 }
 
-                let count_text = if state.query.is_empty() {
-                    String::new()
-                } else if state.matches.is_empty() {
-                    "0 / 0".to_owned()
-                } else {
-                    let cur = state.active.map_or(1, |i| i + 1);
-                    format!("{cur} / {}", state.matches.len())
-                };
-                if !count_text.is_empty() {
-                    ui.text(count_text).text_sm().muted();
+                if !state.query.is_empty() {
+                    let total = state.matches.len();
+                    let current = state.active.map_or(1, |i| i + 1).min(total);
+                    ui.text(format_args!("{current} / {total}")).text_sm().muted();
                 }
 
                 let case_btn = if state.case_sensitive {
@@ -129,6 +124,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                     .icon(IconName::ChevronUp)
                     .ghost()
                     .small()
+                    .icon_only()
                     .tooltip(s.prev_match_tip)
                     .clicked()
                 {
@@ -139,6 +135,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                     .icon(IconName::ChevronDown)
                     .ghost()
                     .small()
+                    .icon_only()
                     .tooltip(s.next_match_tip)
                     .clicked()
                 {
@@ -149,6 +146,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
                     .icon(IconName::Close)
                     .ghost()
                     .small()
+                    .icon_only()
                     .tooltip(s.close_tip)
                     .clicked()
                 {
@@ -157,7 +155,7 @@ pub fn show_find_bar(ui: &mut Ui<'_>, state: &mut FindState, locale: Locale) -> 
             });
 
             if state.replace_open {
-                ui.row().w_fill().pl(32).gap(6).items_center().children(|ui| {
+                ui.row().w_fill().pl(theme.control_height_sm + 6.0).gap(6).items_center().children(|ui| {
                     let rep = ui
                         .text_input(&mut state.replace_query)
                         .placeholder(s.replace_placeholder)

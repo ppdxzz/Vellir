@@ -317,43 +317,44 @@ pub fn show_status_bar(ui: &mut Ui<'_>, props: &StatusBarProps<'_>) {
     let theme = props.spec.ui;
     let s = props.locale.strings();
     let show_word_stats = props.approx_win_w >= 680.0;
-    let quiet = theme.muted_foreground;
+    let quiet = theme.muted_foreground.mix(theme.foreground, 0.22);
+    let active = theme.foreground.mix(theme.accent, 0.38);
 
     ui.separator();
     ui.row()
         .w_fill()
-        .h(26)
+        .h(28)
         .px(14)
         .gap(12)
         .items_center()
         .bg(theme.background)
         .children(|ui| {
-            ui.text(format_ln_col(props.locale, props.line, props.col)).text_sm().text_color(quiet).truncate();
+            ui.text(format_ln_col(props.locale, props.line, props.col)).text_size(12).text_color(quiet).truncate();
 
             if let Some(notice) = props.notice {
                 let color = match notice.kind {
-                    NoticeKind::Info => theme.muted_foreground,
+                    NoticeKind::Info => quiet,
                     NoticeKind::Success => theme.success,
                     NoticeKind::Warning => theme.warning,
                     NoticeKind::Error => theme.danger,
                 };
-                ui.text(&notice.text).text_sm().text_color(color).truncate().layout_priority(-1.0).tooltip(&notice.text);
+                ui.text(&notice.text).text_size(12).text_color(color).truncate().layout_priority(-1.0).tooltip(&notice.text);
             }
 
             ui.spacer();
 
             if props.typography.focus_mode {
-                ui.text(s.focus_badge).text_sm().text_color(theme.accent).truncate();
+                ui.text(s.focus_badge).text_size(12).text_color(active).truncate();
             }
             if props.typography.typewriter_mode {
-                ui.text(s.typewriter_badge).text_sm().text_color(theme.accent).truncate();
+                ui.text(s.typewriter_badge).text_size(12).text_color(active).truncate();
             }
 
             if show_word_stats {
-                ui.text(format_word_stats(props.locale, props.words, props.chars)).text_sm().text_color(quiet).truncate();
+                ui.text(format_word_stats(props.locale, props.words, props.chars)).text_size(12).text_color(quiet).truncate();
             }
 
-            ui.text(props.mode.label(props.locale)).text_sm().text_color(quiet).truncate();
+            ui.text(props.mode.label(props.locale)).text_size(12).text_color(quiet).truncate();
         });
 }
 

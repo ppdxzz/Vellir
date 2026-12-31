@@ -4374,9 +4374,11 @@ mod tests {
                 crate::ui::preferences::PreferencesSection::Editor,
                 crate::ui::preferences::PreferencesSection::Export,
                 crate::ui::preferences::PreferencesSection::Shortcuts,
+                crate::ui::preferences::PreferencesSection::Images,
             ] {
                 app.preferences.section = section;
                 app.preferences.open(&app.config.image_folder);
+                app.preferences.update_status = UpdateStatus::Failed;
                 ctx.frame(&mut screen, &mut app);
                 ctx.frame(&mut screen, &mut app);
                 let tree = ctx.accessibility();
@@ -4388,6 +4390,23 @@ mod tests {
                     .expect("preferences dialog open");
                 assert!(dlg.x0 > 0.0 && dlg.x1 < 680.0 && dlg.y0 > 0.0 && dlg.y1 < 460.0);
                 assert!((dlg.x0 + dlg.x1 - 680.0).abs() < 2.0);
+                // 弹窗负责模态交互，实际的宽面板用两侧控件检查居中和可见范围。
+                let done = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(locale.strings().preferences_done)).and_then(|(_, node)| node.bounds()).unwrap();
+                assert!(done.y0 > 360.0 && done.y1 < 460.0, "{locale:?}/{section:?}: {done:?}");
+                let mut bottom = 0.0;
+                for label in locale.strings().preferences_sections {
+                    let item = tree.nodes.iter().find(|(_, node)| node.role() == Role::Link && node.label() == Some(label)).and_then(|(_, node)| node.bounds()).expect("分类可见");
+                    assert!(item.x0 > 0.0 && item.x1 < 340.0 && item.y0 >= bottom && item.y1 < done.y0, "{locale:?}/{label}: {item:?}");
+                    assert!(done.x1 < 680.0 && done.x1 - item.x0 > 560.0 && (done.x1 + item.x0 - 680.0).abs() < 16.0);
+                    bottom = item.y1;
+                }
+                let failure = tree.nodes.iter().find(|(_, node)| node.value().or(node.label()) == Some(locale.strings().notice_update_check_failed)).and_then(|(_, node)| node.bounds());
+                if section == crate::ui::preferences::PreferencesSection::General {
+                    let failure = failure.expect("通用页显示更新结果");
+                    assert!(failure.x0 > 176.0 && failure.y1 < done.y0, "{locale:?}: {failure:?}");
+                } else {
+                    assert!(failure.is_none());
+                }
                 // CPUI 打开动画会从中心下方 8 像素处淡入。
                 assert!(((dlg.y0 + dlg.y1) * 0.5 - 230.0).abs() <= 8.5, "{locale:?}/{section:?}: {dlg:?}");
             }
@@ -4667,25 +4686,29 @@ mod tests {
 
         let mut app = test_app();
         app.config.locale = crate::i18n::Locale::ZhCn;
-        app.preferences.section = PreferencesSection::Editor;
+        app.preferences.section = PreferencesSection::Images;
         app.preferences.open(&app.config.image_folder);
         app.preferences.image_folder_draft = "media/photos".into();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
         ctx.frame(&mut screen, &mut app);
         ctx.frame(&mut screen, &mut app);
-        ctx.input.pointer = Some((340.0, 260.0));
-        ctx.input.scroll = 1200.0;
-        for label in ["通用", "完成"] {
+        for label in ["快捷键", "通用", "完成"] {
+            if label == "通用" {
+                assert_eq!(app.preferences.section, PreferencesSection::Shortcuts);
+                ctx.input.pointer = Some((340.0, 260.0));
+                ctx.input.scroll = 1200.0;
+            }
             ctx.frame(&mut screen, &mut app);
             ctx.frame(&mut screen, &mut app);
             let tree = ctx.accessibility();
             if label == "完成" {
                 let startup = tree.nodes.iter().find(|(_, node)| node.label() == Some("打开欢迎页")).and_then(|(_, node)| node.bounds()).unwrap();
-                assert!(startup.y0 > 120.0 && startup.y1 < 460.0, "切换到通用页后首行应在导航下可见");
+                let nav = tree.nodes.iter().find(|(_, node)| node.role() == Role::Link && node.label() == Some("通用") && node.aria_current().is_some()).and_then(|(_, node)| node.bounds()).unwrap();
+                assert!(startup.x0 > nav.x1 && startup.y1 > nav.y0 && startup.y0 < nav.y1, "切换后首行应在通用分类右侧可见，首行 {startup:?}，分类 {nav:?}");
             }
             let bounds = tree.nodes.iter()
-                .find(|(_, node)| node.label() == Some(label) && matches!(node.role(), Role::RadioButton | Role::Button))
+                .find(|(_, node)| node.label() == Some(label) && matches!(node.role(), Role::Link | Role::Button))
                 .and_then(|(_, node)| node.bounds()).unwrap();
             ctx.input.pointer = Some((((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32));
             ctx.input.pressed = true;
@@ -4724,5 +4747,39 @@ mod tests {
         assert!(!app.update_dialog.trigger);
         assert_eq!(app.preferences.update_status, UpdateStatus::Idle);
         assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.value().or(node.label()) == Some(app.config.locale.strings().update_available)));
+    }
+
+    /// 混合明暗主题时，按名称点击卡片应切换到对应主题，动画结束后停止重绘。
+    #[test]
+    fn preferences_custom_theme_selection_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("day.theme"), "name = Day\nbase = paper").unwrap();
+        std::fs::write(dir.path().join("night.theme"), "name = Night\nbase = graphite").unwrap();
+        let mut app = test_app();
+        assert_eq!(app.themes.reload_custom_themes(dir.path()), 2);
+        app.config.appearance = AppearanceMode::Light;
+        app.preferences.section = crate::ui::preferences::PreferencesSection::Appearance;
+        app.preferences.open(&app.config.image_folder);
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(900.0, 640.0, 1.0).unwrap();
+        let start = std::time::Instant::now();
+        for step in 0..20 {
+            ctx.input.time = Some(start + std::time::Duration::from_millis(step * 100));
+            if step == 8 {
+                let label = ctx.accessibility().nodes.iter().find(|(_, node)| node.value().or(node.label()) == Some("Night")).and_then(|(_, node)| node.bounds()).expect("自定义主题名称可见");
+                ctx.input.pointer = Some((((label.x0 + label.x1) * 0.5) as f32, ((label.y0 + label.y1) * 0.5) as f32));
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+            } else if step == 9 {
+                ctx.input.down = false;
+                ctx.input.released = true;
+            }
+            ctx.frame(&mut screen, &mut app);
+        }
+        assert_eq!(app.config.dark_theme, ThemeKey::Custom("night".into()));
+        assert!(app.active_spec.ui.is_dark());
+        ctx.input.time = Some(start + std::time::Duration::from_secs(2));
+        let frame = ctx.frame(&mut screen, &mut app);
+        assert!(!frame.repaint && frame.damaged == 0.0);
     }
 }
