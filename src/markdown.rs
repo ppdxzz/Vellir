@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use pulldown_cmark::{Event, HeadingLevel, Options as MdOptions, Parser, Tag, TagEnd};
 
@@ -58,7 +59,7 @@ pub struct TableBlock {
     pub separator_line: usize,
     pub last_line: usize,
     pub col_count: usize,
-    pub alignments: Vec<TableAlign>,
+    pub alignments: Arc<[TableAlign]>,
 }
 
 /// Callout category for Obsidian / GitHub Alerts (`> [!NOTE]`, `> [!WARNING]`, etc.).
@@ -170,7 +171,7 @@ pub enum LineKind {
         role: TableRowKind,
         is_last_row: bool,
         cells: Vec<TableCell>,
-        alignments: Vec<TableAlign>,
+        alignments: Arc<[TableAlign]>,
     },
     Image {
         alt: String,
@@ -220,14 +221,15 @@ impl InlineStyle {
     }
 }
 
-/// Extracts document headings with line indices using `pulldown-cmark`,
-/// skipping any leading YAML Frontmatter so `---` is never misread as a Setext heading.
-pub fn extract_outline(markdown: &str) -> Vec<OutlineItem> {
-    let mut options = MdOptions::empty();
-    options.insert(MdOptions::ENABLE_STRIKETHROUGH);
-    options.insert(MdOptions::ENABLE_TASKLISTS);
-    options.insert(MdOptions::ENABLE_TABLES);
+/// Use the same CommonMark extensions for outline ranges, preview headings and exports.
+pub(crate) fn parser_options() -> MdOptions {
+    MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TASKLISTS | MdOptions::ENABLE_TABLES
+        | MdOptions::ENABLE_FOOTNOTES | MdOptions::ENABLE_MATH
+}
 
+/// Extracts document headings with line indices, skipping leading YAML frontmatter.
+pub fn extract_outline(markdown: &str) -> Vec<OutlineItem> {
+    let options = parser_options();
     let line_starts = compute_line_starts(markdown);
     let fm_end_byte = frontmatter_byte_len(markdown);
     let body = &markdown[fm_end_byte..];
@@ -242,7 +244,7 @@ pub fn extract_outline(markdown: &str) -> Vec<OutlineItem> {
             Event::Start(Tag::Heading { level, .. }) => {
                 current = Some((heading_level_num(level), abs_start, String::new()));
             }
-            Event::Text(text) | Event::Code(text) => {
+            Event::Text(text) | Event::Code(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
                 if let Some((_, _, ref mut title)) = current {
                     title.push_str(&text);
                 }
@@ -289,7 +291,11 @@ pub fn classify_document(markdown: &str) -> (Vec<LineKind>, Vec<TableBlock>) {
     classify_lines(&raw_lines)
 }
 
-/// Classifies an already-split slice of lines without allocating a duplicate full-document String.
+// At 56 bytes each, two cell arrays at this limit use ~14 MiB before
+// strings and inline spans. Keep an oversized table editable as source.
+const PREVIEW_TABLE_CELLS: usize = 128 * 1024;
+
+/// Classify source lines, sharing table metadata and retaining source byte ranges.
 pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
     if raw_lines.is_empty() {
         return (vec![LineKind::Empty], Vec::new());
@@ -297,6 +303,7 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
 
     let mut result = vec![LineKind::Paragraph; raw_lines.len()];
     let mut tables = Vec::new();
+    let mut remaining_cells = PREVIEW_TABLE_CELLS;
     let mut in_fence: Option<(char, usize, &str)> = None;
     let mut in_math_block: Option<usize> = None;
     let mut next_math_block_id = 0usize;
@@ -420,70 +427,97 @@ pub fn classify_lines(raw_lines: &[&str]) -> (Vec<LineKind>, Vec<TableBlock>) {
         // Detect GFM table block: header row + separator row (+ 0 or more body rows).
         if i + 1 < raw_lines.len()
             && looks_like_table_row(line)
-            && let Some(alignments) = parse_table_separator(raw_lines[i + 1])
+            && looks_like_table_row(raw_lines[i + 1])
+            && let Some(mut alignments) = parse_table_separator(raw_lines[i + 1])
         {
-            let header_cells = split_table_cells_with_ranges(line);
-            if !header_cells.is_empty() && !alignments.is_empty() {
-                let col_count = header_cells.len().max(alignments.len());
-                let mut norm_align = alignments;
-                norm_align.resize(col_count, TableAlign::Left);
-
-                let table_id = tables.len();
-                let mut end = i + 2;
-                while end < raw_lines.len() && looks_like_table_row(raw_lines[end]) {
-                    end += 1;
-                }
-
-                let mut hdr = header_cells;
-                pad_table_cells(&mut hdr, col_count, line.len());
-                result[i] = LineKind::TableRow {
-                    table_id,
-                    role: TableRowKind::Header,
-                    is_last_row: end == i + 2,
-                    cells: hdr,
-                    alignments: norm_align.clone(),
-                };
-
-                let sep_cells = split_table_cells_with_ranges(raw_lines[i + 1]);
-                result[i + 1] = LineKind::TableRow {
-                    table_id,
-                    role: TableRowKind::Separator,
-                    is_last_row: false,
-                    cells: sep_cells,
-                    alignments: norm_align.clone(),
-                };
-
-                for row_i in (i + 2)..end {
-                    let mut cells = split_table_cells_with_ranges(raw_lines[row_i]);
-                    pad_table_cells(&mut cells, col_count, raw_lines[row_i].len());
-                    result[row_i] = LineKind::TableRow {
-                        table_id,
-                        role: TableRowKind::Body,
-                        is_last_row: row_i + 1 == end,
-                        cells,
-                        alignments: norm_align.clone(),
-                    };
-                }
-
-                tables.push(TableBlock {
-                    table_id,
-                    header_line: i,
-                    separator_line: i + 1,
-                    last_line: end - 1,
-                    col_count,
-                    alignments: norm_align,
-                });
-
+            let mut end = i + 2;
+            while end < raw_lines.len() && looks_like_table_row(raw_lines[end]) {
+                end += 1;
+            }
+            let cost = raw_lines[i..end].iter().try_fold(remaining_cells, |left, line| {
+                left.checked_sub(table_slots(line).take(left + 1).count())
+            });
+            let Some(left) = cost else {
                 i = end;
                 continue;
+            };
+            let sep_cells = split_table_cells_with_ranges(raw_lines[i + 1]);
+            remaining_cells = left;
+            let header_cells = split_table_cells_with_ranges(line);
+            let col_count = header_cells.len().max(alignments.len());
+            alignments.resize(col_count, TableAlign::Left);
+            let norm_align: Arc<[TableAlign]> = alignments.into();
+            let table_id = tables.len();
+            result[i] = LineKind::TableRow {
+                table_id,
+                role: TableRowKind::Header,
+                is_last_row: end == i + 2,
+                cells: header_cells,
+                alignments: norm_align.clone(),
+            };
+
+            result[i + 1] = LineKind::TableRow {
+                table_id,
+                role: TableRowKind::Separator,
+                is_last_row: false,
+                cells: sep_cells,
+                alignments: norm_align.clone(),
+            };
+
+            for row_i in (i + 2)..end {
+                let cells = split_table_cells_with_ranges(raw_lines[row_i]);
+                result[row_i] = LineKind::TableRow {
+                    table_id,
+                    role: TableRowKind::Body,
+                    is_last_row: row_i + 1 == end,
+                    cells,
+                    alignments: norm_align.clone(),
+                };
             }
+
+            tables.push(TableBlock {
+                table_id,
+                header_line: i,
+                separator_line: i + 1,
+                last_line: end - 1,
+                col_count,
+                alignments: norm_align,
+            });
+
+            i = end;
+            continue;
         }
 
         result[i] = classify_non_code_line(line);
         i += 1;
     }
 
+    // Resolve ambiguous underlines through the same block parser as the outline.
+    // Avoid building a second full string for documents without candidates.
+    if raw_lines.windows(2).any(|lines| is_setext_marker(lines[1]) && !lines[0].trim().is_empty()) {
+        for item in extract_outline(&raw_lines.join("\n")) {
+            if item.end_line <= item.line || !is_setext_marker(raw_lines[item.end_line]) {
+                continue;
+            }
+            let body = &mut result[item.line..item.end_line];
+            if body.iter().all(|kind| matches!(kind, LineKind::Paragraph)) {
+                body.fill(LineKind::Heading { level: item.level, prefix_bytes: 0 });
+                result[item.end_line] = LineKind::Rule;
+            }
+        }
+    }
     (result, tables)
+}
+
+pub(crate) fn is_setext_marker(line: &str) -> bool {
+    let marker = line.trim();
+    marker.starts_with(['-', '=']) && marker.bytes().all(|c| c == marker.as_bytes()[0])
+}
+
+impl LineKind {
+    pub(crate) fn is_setext_title(&self) -> bool {
+        matches!(self, Self::Heading { prefix_bytes: 0, .. })
+    }
 }
 
 /// Parses lightweight inline Markdown formatting (`**bold**`, `*italic*`, `` `code` ``,
@@ -803,6 +837,10 @@ pub(crate) fn looks_like_table_row(line: &str) -> bool {
 
 /// Splits a GFM table row into cells while preserving each cell's exact byte ranges in `line`.
 pub fn split_table_cells_with_ranges(line: &str) -> Vec<TableCell> {
+    table_slots(line).map(|r| make_table_cell(line, r.start, r.end)).collect()
+}
+
+fn table_slots(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let bytes = line.as_bytes();
     let mut start = 0usize;
     let mut end = bytes.len();
@@ -823,22 +861,16 @@ pub fn split_table_cells_with_ranges(line: &str) -> Vec<TableCell> {
         }
     }
 
-    let mut cells = Vec::new();
     let mut cell_start = start;
-    let mut idx = start;
-    while idx < end {
-        if bytes[idx] == b'\\' && idx + 1 < end && bytes[idx + 1] == b'|' {
-            idx += 2;
-            continue;
-        }
-        if bytes[idx] == b'|' {
-            cells.push(make_table_cell(line, cell_start, idx));
-            cell_start = idx + 1;
-        }
-        idx += 1;
-    }
-    cells.push(make_table_cell(line, cell_start, end));
-    cells
+    memchr::memchr_iter(b'|', &bytes[start..end])
+        .map(move |i| start + i)
+        .filter(move |&i| i == start || bytes[i - 1] != b'\\')
+        .chain(std::iter::once(end))
+        .map(move |pos| {
+            let slot = cell_start..pos;
+            cell_start = pos + 1;
+            slot
+        })
 }
 
 fn make_table_cell(line: &str, slot_start: usize, slot_end: usize) -> TableCell {
@@ -920,45 +952,21 @@ pub(crate) fn frontmatter_end<'a>(mut lines: impl Iterator<Item = &'a str>) -> O
     None
 }
 
-pub(crate) fn pad_table_cells(cells: &mut Vec<TableCell>, col_count: usize, line_end: usize) {
-    while cells.len() < col_count {
-        cells.push(TableCell {
-            text: String::new(),
-            content_range: line_end..line_end,
-            slot_range: line_end..line_end,
-        });
-    }
-}
-
 fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
-    if !looks_like_table_row(line) {
-        return None;
-    }
-    let cells = split_table_cells_with_ranges(line);
-    if cells.is_empty() {
-        return None;
-    }
-    let mut alignments = Vec::with_capacity(cells.len());
-    for cell in &cells {
-        let c = cell.text.trim();
-        if c.is_empty() {
-            return None;
-        }
-        let left_colon = c.starts_with(':');
-        let right_colon = c.ends_with(':');
-        let inner = c.strip_prefix(':').unwrap_or(c);
+    // Validate before scanning body rows. Ordinary lines with pipes must stay O(n).
+    table_slots(line).take(PREVIEW_TABLE_CELLS + 1).map(|range| {
+        let token = line[range].trim();
+        let inner = token.strip_prefix(':').unwrap_or(token);
         let inner = inner.strip_suffix(':').unwrap_or(inner);
-        if inner.is_empty() || !inner.chars().all(|ch| ch == '-') {
+        if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
             return None;
         }
-        let align = match (left_colon, right_colon) {
+        Some(match (token.starts_with(':'), token.ends_with(':')) {
             (true, true) => TableAlign::Center,
             (false, true) => TableAlign::Right,
             _ => TableAlign::Left,
-        };
-        alignments.push(align);
-    }
-    Some(alignments)
+        })
+    }).collect()
 }
 
 fn parse_wikilink_at(text: &str, start: usize) -> Option<(Range<usize>, String, usize)> {
@@ -1285,6 +1293,34 @@ mod tests {
     }
 
     #[test]
+    fn dense_table_falls_back_as_a_whole_without_hiding_following_content() {
+        let text = format!("{}|\n{}|\n{}\n# next\n\n|x|y|\n|-|-|", "|H".repeat(200),
+            "|---".repeat(200), format!("{}|\n", "|d".repeat(200)).repeat(2000));
+        let (kinds, tables) = classify_document(&text);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].col_count, 2);
+        assert!(kinds[..2002].iter().all(|kind| *kind == LineKind::Paragraph));
+        assert!(matches!(kinds[2003], LineKind::Heading { level: 1, .. }));
+    }
+
+    #[test]
+    fn setext_headings_agree_across_preview_outline_and_export() {
+        let doc = "---\ntitle: YAML\n---\n\n一级\n===\n\n两行\n标题\n---\n\n~~~\n伪标题\n===\n~~~\n\n---";
+        let (kinds, _) = classify_document(doc);
+        let outline = extract_outline(doc);
+        let exported = crate::export::doc::parse_export_doc("title", doc);
+        assert_eq!(outline.len(), 2);
+        assert_eq!(exported.headings.len(), outline.len());
+        for (item, heading) in outline.iter().zip(exported.headings) {
+            assert_eq!((item.level, &item.title), (heading.level, &heading.text));
+            assert!(kinds[item.line..item.end_line].iter().all(|k| *k == LineKind::Heading { level: item.level, prefix_bytes: 0 }));
+            assert_eq!(kinds[item.end_line], LineKind::Rule);
+        }
+        assert!(matches!(kinds[12], LineKind::CodeBlockLine { .. }));
+        assert_eq!(kinds.last(), Some(&LineKind::Rule));
+    }
+
+    #[test]
     fn classifies_gfm_table_with_exact_cell_ranges() {
         let line0 = "| 项目 | 默认编码 | 备注 |";
         let line1 = "| :--- | :---: | ---: |";
@@ -1294,7 +1330,7 @@ mod tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].col_count, 3);
         assert_eq!(
-            tables[0].alignments,
+            tables[0].alignments.as_ref(),
             vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
         );
         match &kinds[0] {

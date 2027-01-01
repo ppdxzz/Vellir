@@ -260,12 +260,49 @@ impl Workspace {
     }
 }
 
-pub(crate) type FileStamp = (SystemTime, u64);
+// Keep the same observation for watching, reactivating tabs and committing a
+// prepared write. Restoring the mtime does not restore native change metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) basic: (SystemTime, u64),
+    #[cfg(unix)]
+    change: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    change: (i64, i64),
+}
 
 pub(crate) fn read_file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?;
-    Some((mtime, meta.len()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            basic: (m.modified().ok()?, m.len()),
+            change: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
+        };
+        let file = std::fs::File::options().access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+        let m = file.metadata().ok()?;
+        let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        // SAFETY: the live file handle and output buffer match the requested information class.
+        let info = unsafe {
+            if GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo,
+                info.as_mut_ptr().cast(), size_of::<FILE_BASIC_INFO>() as u32) == 0 {
+                return None;
+            }
+            info.assume_init()
+        };
+        Some(FileStamp {
+            basic: (m.modified().ok()?, m.len()),
+            change: (info.CreationTime, info.ChangeTime),
+        })
+    }
 }
 
 struct WatchState {
@@ -1513,9 +1550,76 @@ fn invalid_windows_name(name: &str) -> bool {
     })
 }
 
+// Windows scanners can temporarily deny replacement. Frame-driven saves use
+// the same budget but schedule a wakeup instead of sleeping on the UI thread.
+pub(crate) const REPLACE_RETRIES: u8 = if cfg!(windows) { 3 } else { 0 };
+pub(crate) const REPLACE_DELAY: Duration = Duration::from_millis(20);
+
+pub(crate) fn replace_sync<T>(
+    mut remaining: u8,
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    loop {
+        match attempt() {
+            Err(err) if remaining > 0 && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                remaining -= 1;
+                std::thread::sleep(REPLACE_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// 写入完成后再由调用方决定是否替换目标，丢弃过期结果时自动清理临时文件。
+pub(crate) struct PreparedWrite {
+    tmp_path: tempfile::TempPath,
+    target: PathBuf,
+}
+
+impl PreparedWrite {
+    // The frame loop schedules retries itself. Never sleep inside a rename.
+    pub(crate) fn try_commit(&mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.tmp_path, &self.target)?;
+        self.tmp_path.disable_cleanup(true);
+        Ok(())
+    }
+
+    pub(crate) fn commit(mut self) -> std::io::Result<()> {
+        replace_sync(REPLACE_RETRIES, || self.try_commit())
+    }
+
+    pub(crate) fn targets(&self, path: &Path) -> bool {
+        self.target == path || std::fs::canonicalize(path).is_ok_and(|p| p == self.target)
+    }
+}
+
+/// 在同一目录独占创建临时文件后原子替换。Windows 拒绝文件链接，其他平台保留链接并写入其目标。
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    prepare_atomic_write(path, bytes)?.commit()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronous_replace_retries_only_transient_denials_within_budget() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        for (budget, kind, failures, attempts) in [
+            (3, PermissionDenied, 3, 4),
+            (3, PermissionDenied, 5, 4),
+            (0, PermissionDenied, 1, 1),
+            (3, NotFound, 1, 1),
+        ] {
+            let mut calls = 0;
+            let result = replace_sync(budget, || {
+                calls += 1;
+                if calls <= failures { Err(kind.into()) } else { Ok(()) }
+            });
+            assert_eq!(calls, attempts);
+            assert_eq!(result.is_ok(), attempts > failures);
+        }
+    }
 
     #[test]
     fn fuzzy_score_ranks_exact_and_boundary_matches_higher() {
@@ -1994,50 +2098,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// 写入完成后再由调用方决定是否替换目标，丢弃过期结果时自动清理临时文件。
-pub(crate) struct PreparedWrite {
-    tmp_path: tempfile::TempPath,
-    target: PathBuf,
-}
-
-impl PreparedWrite {
-    /// 提交同目录临时文件，保留 Windows 文件占用时的短暂重试。
-    pub(crate) fn commit(self) -> std::io::Result<()> {
-        let Self { mut tmp_path, target } = self;
-        #[cfg(windows)]
-        let rename_res = {
-            let mut last_err = None;
-            for attempt in 0u8..4 {
-                match std::fs::rename(&tmp_path, &target) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
-                    {
-                        last_err = Some(err);
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            last_err.map_or(Ok(()), Err)
-        };
-        #[cfg(not(windows))]
-        let rename_res = std::fs::rename(&tmp_path, &target);
-        rename_res?;
-        tmp_path.disable_cleanup(true);
-        Ok(())
-    }
-}
-
-/// 在同一目录独占创建临时文件后原子替换。Windows 拒绝文件链接，其他平台保留链接并写入其目标。
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    prepare_atomic_write(path, bytes)?.commit()
 }

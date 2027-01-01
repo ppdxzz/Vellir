@@ -912,8 +912,7 @@ mod tests {
     /// 超出恢复数量上限的活动文稿仍应保留。
     #[test]
     fn session_keeps_active_file_beyond_limit() {
-        let mut cfg = AppConfig::default();
-        cfg.startup_behavior = StartupBehavior::RestoreSession;
+        let mut cfg = AppConfig { startup_behavior: StartupBehavior::RestoreSession, ..Default::default() };
         let active = PathBuf::from("active.md");
         let paths = (0..MAX_SESSION_FILES).map(|i| PathBuf::from(format!("{i}.md"))).chain([active.clone()]);
         cfg.update_session_snapshot(None, paths, Some(active.clone()));

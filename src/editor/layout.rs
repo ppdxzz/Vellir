@@ -21,7 +21,7 @@ use super::{
 use crate::math::{measure_display_math_nodes, parse_display_math};
 use crate::mermaid::{measure_prepared_mermaid_height, prepare_mermaid};
 
-/// 只保留最近切出的文稿的折行边界，不保存正文、图片或完整视觉行。
+/// 缓存最近切出的文稿或模式的折行边界，不保存正文、图片或完整视觉行。
 pub(super) struct WrapCache {
     doc_id: u64,
     doc_version: u64,
@@ -29,11 +29,14 @@ pub(super) struct WrapCache {
     content_w: f32,
     font_scale: f32,
     scale_factor: f32,
+    code_block_style: crate::theme::CodeBlockStyle,
     code_word_wrap: bool,
     code_line_numbers: bool,
     font_rev: u64,
     first: Vec<usize>,
     ranges: Vec<Range<usize>>,
+    // Consecutive edits of ordinary lines leave the other mode reusable outside this span.
+    dirty: Range<usize>,
     active_special_block: Option<usize>,
 }
 
@@ -72,6 +75,8 @@ impl EditorView {
             return;
         }
 
+        #[cfg(test)]
+        { self.full_layout_passes += 1; }
         let line_count = self.buffer.line_count();
         // 窗口、字号、预览模式或折叠状态改变时，只重建受视图影响的几何信息。
         let (line_texts, line_kinds, tables, special_blocks, active_special_block) = if same_text {
@@ -140,6 +145,11 @@ impl EditorView {
                 editable_lines,
                 self.font_scale,
             ));
+            if self.layout.doc_id == self.buffer.doc_id()
+                && let Some(old) = self.layout.table_metrics.get(table.table_id)
+            {
+                table_metrics[table.table_id].scroll_to(old.scroll_x, viewport_w);
+            }
             table_row_cells.push(measured_rows.into());
         }
 
@@ -165,6 +175,7 @@ impl EditorView {
                 && wrap.content_w == content_w
                 && wrap.scale_factor == scale
                 && wrap.font_scale == self.font_scale
+                && wrap.code_block_style == self.typography.code_block_style
                 && wrap.code_word_wrap == self.typography.code_word_wrap
                 && wrap.code_line_numbers == self.typography.code_line_numbers
                 && wrap.font_rev == font_rev
@@ -180,6 +191,7 @@ impl EditorView {
             && self.layout.code_line_numbers == self.typography.code_line_numbers
             && self.layout.font_rev == font_rev;
         let mut reused = Vec::new();
+        let mut paragraph_fit = super::inline::ParagraphFit::new(self.line_typography(&LineKind::Paragraph).0);
         let mut code_blk_cursor = 0usize;
         for line_idx in 0..line_count {
             line_first_row.push(rows.len());
@@ -445,7 +457,7 @@ impl EditorView {
             let active_code_blk = code_blocks.get_mut(code_blk_cursor).filter(|blk| line_idx >= blk.open_line);
             let ranges = if let Some(wrap) = cached {
                 let end = wrap.first.get(line_idx + 1).copied().unwrap_or(wrap.ranges.len());
-                Some(&wrap.ranges[wrap.first[line_idx]..end])
+                (!wrap.dirty.contains(&line_idx)).then(|| &wrap.ranges[wrap.first[line_idx]..end])
             } else if reuse_lines
                 && matches!(
                     kind,
@@ -497,6 +509,11 @@ impl EditorView {
             } else {
                 None
             };
+            let unwrapped = 0..line_str.len();
+            let ranges = ranges.or_else(|| {
+                (matches!(kind, LineKind::Paragraph) && paragraph_fit.fits(fonts, line_str, content_w))
+                    .then(|| std::slice::from_ref(&unwrapped))
+            });
             let row_start_idx = rows.len();
             y = self.append_text_line_rows(
                 fonts,
@@ -521,7 +538,7 @@ impl EditorView {
             }
         }
 
-        if self.layout.doc_id != self.buffer.doc_id() {
+        if self.layout.doc_id != self.buffer.doc_id() || (same_text && self.layout.mode != self.mode) {
             self.remember_wrap();
         } else if !same_text {
             // 编辑元数据可能改变整个文首的分类，已删除的围栏也无法再从新行分类中识别。
@@ -545,6 +562,7 @@ impl EditorView {
         });
         let reveal_code_caret = self.layout.mode != self.mode || self.layout.code_word_wrap != self.typography.code_word_wrap || self.layout.code_line_numbers != self.typography.code_line_numbers;
         self.ime_caret_cache = None;
+        self.last_table_focus = None;
         self.layout = LayoutCache {
             doc_id: self.buffer.doc_id(),
             doc_version: self.buffer.version(),
@@ -752,14 +770,11 @@ impl EditorView {
             return self.try_incremental_table_line_layout(fonts, edit_line);
         }
 
-        // Don't incrementally edit lines immediately adjacent to a table (could merge/split it).
-        if matches!(
-            self.layout.line_kinds.get(edit_line + 1),
-            Some(LineKind::TableRow { .. })
-        ) || edit_line
-            .checked_sub(1)
-            .and_then(|p| self.layout.line_kinds.get(p))
-            .is_some_and(|k| matches!(k, LineKind::TableRow { .. }))
+        // A neighbouring paragraph without a pipe cannot become a table row.
+        // A newly typed pipe is already handled by the structural fallback below.
+        if self.layout.line_texts[edit_line].contains('|')
+            && (edit_line.checked_sub(1).is_some_and(|i| matches!(self.layout.line_kinds[i], LineKind::TableRow { .. }))
+                || matches!(self.layout.line_kinds.get(edit_line + 1), Some(LineKind::TableRow { .. })))
         {
             return false;
         }
@@ -767,11 +782,20 @@ impl EditorView {
         let new_str = self.buffer.line_text(edit_line);
         let trimmed = new_str.trim();
         let old_kind = &self.layout.line_kinds[edit_line];
+        let keep_setext = old_kind.is_setext_title()
+            && new_str.starts_with(|c: char| c.is_alphabetic() || c.is_ascii_digit())
+            && !new_str.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['.', ')'])
+            && !new_str.contains('|')
+            && matches!(classify_non_code_line(&new_str), LineKind::Paragraph);
+        if !keep_setext && self.touches_setext(edit_line, edit_line + 1) {
+            return false;
+        }
         if self.forms_frontmatter(edit_line..edit_line + 1, std::slice::from_ref(&new_str)) {
             return false;
         }
 
         let new_kind = match old_kind {
+            LineKind::Heading { .. } if keep_setext => old_kind.clone(),
             LineKind::CodeBlockLine { lang } if !lang.eq_ignore_ascii_case("mermaid") => {
                 if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                     return false;
@@ -869,6 +893,21 @@ impl EditorView {
         let old_slot_end_y = old_last.y + old_last.height + old_extra_bottom;
 
         let mut new_rows = Vec::with_capacity(old_end - old_start + 1);
+        // Only reuse a row boundary within exactly the same typography and indentation.
+        let changed_wrap = (new_str.len() > 4096 && *old_kind == new_kind
+            && matches!(new_kind, LineKind::Paragraph | LineKind::Heading { .. }
+                | LineKind::Quote { .. } | LineKind::BulletItem { .. }
+                | LineKind::OrderedItem { .. } | LineKind::TaskItem { .. }))
+            .then(|| {
+                let first = &self.layout.rows[old_start];
+                let (_, _, _, indent, _) = self.line_typography(old_kind);
+                super::inline::rewrap_changed_line(
+                    fonts, &new_str, first.hanging_prefix_bytes,
+                    (self.layout.content_w - indent).max(first.font.size),
+                    &self.layout.line_texts[edit_line], &self.layout.rows[old_start..old_end],
+                    self.buffer.replacement_in_line(self.layout.doc_version),
+                )
+            });
         let new_slot_end_y = self.append_text_line_rows(
             fonts,
             edit_line,
@@ -878,7 +917,7 @@ impl EditorView {
             self.layout.content_w,
             slot_start_y,
             &mut new_rows,
-            None,
+            changed_wrap.as_deref(),
             self.code_block_at_line(edit_line),
         );
 
@@ -929,6 +968,18 @@ impl EditorView {
             self.layout.total_height += dy;
         }
 
+        for cache in &mut self.recent_wraps {
+            if cache.doc_id == self.layout.doc_id && cache.doc_version == self.layout.doc_version
+                && cache.mode != self.mode
+            {
+                cache.doc_version = self.buffer.version();
+                cache.dirty = if cache.dirty.is_empty() {
+                    edit_line..edit_line + 1
+                } else {
+                    cache.dirty.start.min(edit_line)..cache.dirty.end.max(edit_line + 1)
+                };
+            }
+        }
         self.layout.line_texts[edit_line] = new_str;
         self.layout.line_kinds[edit_line] = new_kind;
         if let Some(blk_idx) = self.code_block_index_at_line(edit_line) {
@@ -1496,11 +1547,20 @@ impl EditorView {
         }
     }
 
+    /// Changing a paragraph boundary can turn multiple adjacent lines into
+    /// a heading, including when typing immediately above an isolated marker.
+    fn touches_setext(&self, first: usize, end: usize) -> bool {
+        let layout = &self.layout;
+        layout.line_kinds[first.saturating_sub(1)..(end + 1).min(layout.line_kinds.len())]
+            .iter().any(LineKind::is_setext_title)
+            || layout.line_texts.get(end).is_some_and(|s| crate::markdown::is_setext_marker(s))
+    }
+
     /// 普通段落、列表、引用、代码块与 ATX 标题拆行或合并后只测量受影响的行，结构语法及相邻块边界交给完整排版。
     fn rewrap_paragraphs(&mut self, fonts: &FontSystem, first: usize, old: usize, new: usize) -> bool {
         let layout = &self.layout;
         let end = first + old;
-        if layout.active_special_block.is_some() || old.max(new) > 32 {
+        if layout.active_special_block.is_some() || old.max(new) > 32 || self.touches_setext(first, end) {
             return false;
         }
         let around = first.saturating_sub(1)..(end + 1).min(layout.line_kinds.len());
@@ -1726,7 +1786,13 @@ impl EditorView {
     fn remember_wrap(&mut self) {
         const BUDGET: usize = 2 * 1024 * 1024;
         const MAX_DOCS: usize = 4;
-        self.recent_wraps.retain(|wrap| wrap.doc_id != self.buffer.doc_id());
+        self.recent_wraps.retain(|wrap| {
+            let mounted = wrap.doc_id == self.buffer.doc_id()
+                && (wrap.mode == self.mode || wrap.doc_version != self.buffer.version());
+            let replaced = wrap.doc_id == self.layout.doc_id
+                && (wrap.mode == self.layout.mode || wrap.doc_version != self.layout.doc_version);
+            !mounted && !replaced
+        });
         let layout = &mut self.layout;
         let bytes = layout.line_first_row.capacity() * size_of::<usize>() + layout.rows.len() * size_of::<Range<usize>>();
         if layout.doc_version == 0 || bytes > BUDGET {
@@ -1750,10 +1816,12 @@ impl EditorView {
             content_w: layout.content_w,
             font_scale: layout.font_scale,
             scale_factor: layout.scale_factor,
+            code_block_style: layout.code_block_style,
             code_word_wrap: layout.code_word_wrap,
             code_line_numbers: layout.code_line_numbers,
             font_rev: layout.font_rev,
             first: std::mem::take(&mut layout.line_first_row),
+            dirty: 0..0,
             ranges: layout.rows.iter().map(|row| row.byte_range.clone()).collect(),
             active_special_block: layout.active_special_block,
         });
@@ -2052,6 +2120,136 @@ mod tests {
         }
         assert_eq!(editor.outline(), full.outline());
         assert_eq!(editor.compute_ime_caret_rect(fonts), full.compute_ime_caret_rect(fonts));
+    }
+
+    #[test]
+    fn heading_commands_cover_setext_body_and_underline_in_one_edit() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        for mode in [EditorMode::LivePreview, EditorMode::Source] {
+            for (line, level, result) in [
+                (0, 0, "首行\n标题"), (1, 1, "首行\n标题"),
+                (2, 2, "首行\n标题\n---"), (1, 3, "### 首行 标题"),
+            ] {
+                let original = "首行\r\n标题\r\n===\r\n\r\n正文";
+                let mut editor = EditorView::new(original, Locale::En);
+                editor.viewport_size = (540., 440.);
+                editor.mode = mode;
+                editor.buffer.set_caret(editor.buffer.line_content_byte_range(line).end, false);
+                if line != 1 { editor.ensure_layout(&fonts, 2.0); }
+                editor.set_heading_level(level);
+                assert_eq!(editor.buffer.text_for_save(), format!("{}\r\n\r\n正文", result.replace('\n', "\r\n")));
+                compare_with_fresh(&mut editor, &fonts);
+                assert!(editor.buffer.undo());
+                assert_eq!(editor.buffer.text_for_save(), original);
+                compare_with_fresh(&mut editor, &fonts);
+                assert!(!editor.buffer.undo());
+            }
+        }
+        let mut editor = EditorView::new("正文", Locale::En);
+        let version = editor.buffer.version();
+        editor.set_heading_level(0);
+        assert_eq!(editor.buffer.version(), version);
+        assert!(!editor.buffer.undo());
+    }
+
+    #[test]
+    fn simple_setext_and_table_neighbour_edits_preserve_layout() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        for mode in [EditorMode::LivePreview, EditorMode::Source] {
+            let mut editor = EditorView::new("标题\n===\n\n前文\n|a|b|\n|---|---|\n|1|2|\n后文", Locale::En);
+            editor.viewport_size = (540., 440.);
+            editor.mode = mode;
+            editor.ensure_layout(&fonts, 2.);
+            for line in [0, 3, 7] {
+                let end = editor.buffer.line_content_byte_range(line).end;
+                editor.buffer.replace_range(end..end, "追加");
+                compare_with_fresh(&mut editor, &fonts);
+                assert_eq!(editor.full_layout_passes, 1, "{mode:?} line {line}");
+            }
+            for (line, text) in [(7, "|3|4|"), (0, "1) 列表"), (0, "# 标题"), (1, "---")] {
+                editor.buffer.replace_range(editor.buffer.line_content_byte_range(line), text);
+                compare_with_fresh(&mut editor, &fonts);
+            }
+        }
+    }
+
+    #[test]
+    fn mode_cache_invalidates_edited_rows_and_setext_ranges() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let mut editor = EditorView::new("before\n\ntitle\n===\n\nend", Locale::En);
+        editor.viewport_size = (420., 460.);
+        for _ in 0..2 {
+            editor.toggle_mode();
+            compare_with_fresh(&mut editor, &fonts);
+        }
+        for (line, text) in [(0, "正文 ".repeat(36)), (5, "word ".repeat(30)), (3, "abc".into()), (3, "---".into())] {
+            editor.buffer.replace_range(editor.buffer.line_content_byte_range(line), &text);
+            compare_with_fresh(&mut editor, &fonts);
+            editor.toggle_mode();
+            compare_with_fresh(&mut editor, &fonts);
+        }
+    }
+
+    #[test]
+    #[ignore = "Release layout benchmark, run with --ignored --nocapture --test-threads=1"]
+    fn long_line_edit_layout_timing() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        for count in [3000, 15000] {
+            let text: String = (0..count)
+                .map(|i| format!("第{i:05}行 记录 Markdown 编辑器的性能，含数字和英文。 "))
+                .collect();
+            let mut editor = EditorView::new(&text, Locale::En);
+            editor.viewport_size = (1000., 780.);
+            editor.ensure_layout(&fonts, 2.);
+            let mut samples = Vec::new();
+            for i in 0..63 {
+                editor.buffer.insert_text("文");
+                let start = std::time::Instant::now();
+                editor.ensure_layout(&fonts, 2.);
+                if i >= 3 {
+                    samples.push(start.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("{} bytes, layout ms median {:.3}, p95 {:.3}", text.len(), samples[30], samples[56]);
+        }
+    }
+
+    #[test]
+    fn long_line_replacement_spans_are_relative_to_the_line_and_version() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let text = format!("前文\n\n{}尾\n\n结束", "中文 abc def. ".repeat(320));
+        let mut editor = EditorView::new(&text, Locale::En);
+        editor.ensure_layout(&fonts, 2.);
+        let start = editor.buffer.line_content_byte_range(2).start;
+        editor.buffer.replace_range(start..start + 6, "é");
+        assert_eq!(editor.buffer.replacement_in_line(editor.layout.doc_version), Some(0..2));
+        compare_with_fresh(&mut editor, &fonts);
+        editor.buffer.insert_text("🙂");
+        editor.buffer.insert_text("文");
+        assert!(editor.buffer.replacement_in_line(editor.layout.doc_version).is_none());
+        compare_with_fresh(&mut editor, &fonts);
+    }
+
+    #[test]
+    fn long_edits_rejoin_the_same_rows_as_full_layout() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let doc = (0..128).map(|i| format!("第{i:05}行 English 测量文字，words and numbers。 ")).collect::<String>();
+        let mut editor = EditorView::new(&doc, Locale::En);
+        for mode in [EditorMode::LivePreview, EditorMode::Source, EditorMode::LivePreview] {
+            editor.set_mode(mode);
+            editor.ensure_layout(&fonts, 2.0);
+            for offset in [0, doc.len()/2, doc.len()] {
+                let pos = editor.buffer.text().floor_char_boundary(offset);
+                editor.buffer.set_caret(pos, false);
+                editor.buffer.insert_text("文A");
+                compare_with_fresh(&mut editor, &fonts);
+                editor.buffer.backspace();
+                compare_with_fresh(&mut editor, &fonts);
+                editor.buffer.backspace();
+                compare_with_fresh(&mut editor, &fonts);
+            }
+        }
     }
 
     /// 校验中英文折行、空行、表格与公式前后的增量位移及结构回退。

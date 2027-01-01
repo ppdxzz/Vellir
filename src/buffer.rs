@@ -8,6 +8,8 @@ use ropey::{Rope, RopeBuilder};
 
 use crate::markdown::{TableAlign, split_table_cells_with_ranges};
 
+pub(crate) const EMPTY_LINK: &str = "[](https://)";
+
 const MAX_UNDO_HISTORY: usize = 1000;
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(750);
 
@@ -28,6 +30,13 @@ struct Snapshot {
     anchor: usize,
     content_id: u64,
     word_count: Option<usize>,
+}
+
+#[derive(Debug)]
+enum LastEdit {
+    // Character offsets in the new Rope. Convert to bytes only for long-line reflow.
+    SingleLine(Range<usize>),
+    MultipleLines(usize, usize, usize),
 }
 
 /// Lossless UTF-8 document buffer backed by `ropey::Rope`.
@@ -51,7 +60,7 @@ pub struct DocumentBuffer {
     /// `(since_version, line_idx)` so layout & outline can update in O(1) while typing.
     single_line_streak: Option<(u64, usize)>,
     cached_word_count: Cell<Option<usize>>,
-    last_line_edit: Option<(usize, usize, usize)>,
+    last_line_edit: Option<LastEdit>,
 }
 
 impl DocumentBuffer {
@@ -99,6 +108,20 @@ impl DocumentBuffer {
 
     pub fn is_dirty(&self) -> bool {
         self.content_id != self.saved_content_id
+    }
+
+    pub(crate) fn saved_content_id(&self) -> u64 {
+        self.saved_content_id
+    }
+
+    /// End the typing group at an explicit save so undo can return to that exact snapshot.
+    pub(crate) fn save_point(&mut self) -> u64 {
+        self.last_undo_merge = None;
+        self.content_id
+    }
+
+    pub(crate) fn mark_snapshot_saved(&mut self, content_id: u64) {
+        self.saved_content_id = content_id;
     }
 
     pub fn mark_saved(&mut self) {
@@ -823,7 +846,7 @@ impl DocumentBuffer {
             self.rope.remove(s_char..e_char);
         }
         if selected.is_empty() {
-            self.rope.insert(s_char, "[](https://)");
+            self.rope.insert(s_char, EMPTY_LINK);
             self.anchor = range.start + 1;
             self.caret = range.start + 1;
         } else {
@@ -835,6 +858,31 @@ impl DocumentBuffer {
             self.caret = url_end;
         }
         self.mark_edited_range(s_char..e_char, false);
+    }
+
+    /// Transform the whole parsed Setext block in one undo step. Levels 1
+    /// and 2 retain the underline style. ATX headings must occupy one line.
+    pub(crate) fn edit_setext(&mut self, first: usize, underline: usize, current: u8, level: u8) {
+        let head = self.line_content_byte_range(first).start;
+        let body_end = self.line_content_byte_range(underline - 1).end;
+        let marker = self.line_content_byte_range(underline);
+        let caret = self.caret.min(body_end);
+        if level == 0 || level == current {
+            self.replace_range(body_end..marker.end, "");
+            self.set_caret(caret, false);
+        } else if level <= 2 {
+            let token = self.line_text(underline);
+            let from = marker.start + token.len() - token.trim_start().len();
+            let to = from + token.trim().len();
+            let mark = if level == 1 { "=" } else { "-" };
+            self.replace_range(from..to, &mark.repeat(to - from));
+            self.set_caret(caret, false);
+        } else {
+            let prefix = format!("{} ", "#".repeat(usize::from(level.min(6))));
+            let body = self.rope.byte_slice(head..body_end).to_string().replace('\n', " ");
+            self.replace_range(head..marker.end, &format!("{prefix}{body}"));
+            self.set_caret(caret + prefix.len(), false);
+        }
     }
 
     /// Sets the Markdown heading level (`1..=6`) on the caret's current line, or removes any
@@ -866,6 +914,7 @@ impl DocumentBuffer {
 
         let body = &line_text[existing_prefix..];
         let updated = format!("{new_prefix}{body}");
+        if updated == line_text { return; }
         self.push_undo();
         let s_char = self.rope.byte_to_char(line_range.start);
         let e_char = self.rope.byte_to_char(line_range.end);
@@ -1012,8 +1061,12 @@ impl DocumentBuffer {
                 .into_iter()
                 .map(|c| escape_table_cell(&c.text))
                 .collect();
-            // 与预览一致，短行先补足表格列数（分隔行补 `---` 保持表结构有效），保留超出列数的原有数据。
-            if cells.len() < total_cols {
+            // Only header and separator define column count. Never expand short body rows.
+            if line_i > sep_line && cells.len() <= col_start {
+                rebuilt.push(line);
+                continue;
+            }
+            if line_i <= sep_line && cells.len() < total_cols {
                 let filler = if line_i == sep_line {
                     "---".to_owned()
                 } else {
@@ -1021,7 +1074,10 @@ impl DocumentBuffer {
                 };
                 cells.resize(total_cols, filler);
             }
-            cells.drain(col_start..=clamped_end);
+            cells.drain(col_start..(clamped_end + 1).min(cells.len()));
+            if cells.is_empty() {
+                cells.push(String::new());
+            }
             rebuilt.push(format_table_row(&cells));
         }
         let replacement = rebuilt.join("\n");
@@ -1204,18 +1260,19 @@ impl DocumentBuffer {
         // 未扩列时只重建粘贴涉及的行，整表扩列也不能截断不规则行的额外单元格。
         let expand = new_col_count > col_count;
         let first = if expand { header_line } else { start_line };
-        let last = if expand { last_line.max(end_line) } else { end_line };
+        let last = if expand { end_line.max(sep_line) } else { end_line };
         let mut rebuilt = Vec::with_capacity(last - first + 1);
         for line_i in first..=last {
             let line = if line_i <= last_line { self.line_text(line_i) } else { String::new() };
-            if line_i == sep_line && !expand {
+            if (line_i == sep_line && !expand) || (line_i > sep_line && line_i < start_line) {
                 rebuilt.push(line);
                 continue;
             }
             let mut cells: Vec<_> = split_table_cells_with_ranges(&line).into_iter().map(|c| escape_table_cell(&c.text)).collect();
-            if cells.len() < new_col_count {
+            let required = if line_i <= sep_line { new_col_count } else { end_col + 1 };
+            if cells.len() < required {
                 let filler = if line_i == sep_line { "---".to_owned() } else { String::new() };
-                cells.resize(new_col_count, filler);
+                cells.resize(required, filler);
             }
             if line_i != sep_line && (start_line..=end_line).contains(&line_i) {
                 let row = if line_i == header_line { 0 } else { line_i - sep_line };
@@ -1307,11 +1364,24 @@ impl DocumentBuffer {
 
     /// 仅对紧邻上一版的普通跨行编辑返回首行、旧行数和新行数，均包含首尾边界行。
     pub fn line_edit_since(&self, cached_version: u64) -> Option<(usize, usize, usize)> {
-        if cached_version.wrapping_add(1) == self.version {
-            self.last_line_edit
-        } else {
-            None
+        match self.last_line_edit {
+            Some(LastEdit::MultipleLines(first, old, new)) if cached_version.wrapping_add(1) == self.version => {
+                Some((first, old, new))
+            }
+            _ => None,
         }
+    }
+
+    /// Byte range of the replacement in the new line, only for one known edit.
+    pub(crate) fn replacement_in_line(&self, cached_version: u64) -> Option<Range<usize>> {
+        let LastEdit::SingleLine(range) = self.last_line_edit.as_ref()? else { return None };
+        if cached_version.wrapping_add(1) != self.version {
+            return None;
+        }
+        let line_start = self.rope.line_to_byte(self.single_line_streak?.1);
+        let start = self.rope.char_to_byte(range.start) - line_start;
+        let end = self.rope.char_to_byte(range.end) - line_start;
+        Some(start..end)
     }
 
     /// 统计改动区间及其后一个字符的词首，确保插入或删除分隔符时正确拆分或合并单词。
@@ -1348,9 +1418,9 @@ impl DocumentBuffer {
         let first = old.char_to_line(old_range.start);
         let old_lines = old.char_to_line(old_range.end) - first + 1;
         let new_lines = self.rope.len_lines() - (old.len_lines() - old_lines);
+        let replacement = old_range.start..self.rope.len_chars() - (old.len_chars() - old_range.end);
         let word_count = old_word_count.map(|total| {
-            let end = self.rope.len_chars() - (old.len_chars() - old_range.end);
-            let added = Self::count_word_starts(&self.rope, old_range.start..end);
+            let added = Self::count_word_starts(&self.rope, replacement.clone());
             total - Self::count_word_starts(old, old_range) + added
         });
         self.cached_word_count.set(word_count);
@@ -1358,6 +1428,7 @@ impl DocumentBuffer {
         self.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
         self.bump_version();
         if old_lines == 1 && new_lines == 1 {
+            self.last_line_edit = Some(LastEdit::SingleLine(replacement));
             self.single_line_streak = match self.single_line_streak {
                 Some((since, prev_line)) if prev_line == first => Some((since, first)),
                 _ => Some((prev_ver, first)),
@@ -1365,7 +1436,7 @@ impl DocumentBuffer {
         } else {
             self.single_line_streak = None;
             if allow_multiline {
-                self.last_line_edit = Some((first, old_lines, new_lines));
+                self.last_line_edit = Some(LastEdit::MultipleLines(first, old_lines, new_lines));
             }
         }
     }
@@ -1639,6 +1710,16 @@ impl CaselessPattern {
             }
             byte += chunk.len();
         }
+    }
+}
+
+/// 手动和后台保存共用同一套换行还原规则。
+pub(crate) fn format_save_text(rope: &Rope, use_crlf: bool) -> String {
+    let text = rope.to_string();
+    if use_crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
     }
 }
 
@@ -2097,6 +2178,22 @@ mod tests {
 
     /// 删列按表头对齐短行，同时保留多出的单元格、修复短分隔行并支持整步撤销。
     #[test]
+    fn sparse_table_edits_do_not_expand_untouched_columns() {
+        let doc = format!("{}|\n{}|\n|a|b|\n|c|d|", "|h".repeat(200), "|---".repeat(200));
+        let mut buffer = DocumentBuffer::new(&doc);
+        buffer.table_delete_column(0, 3, 110);
+        assert_eq!(buffer.line_text(2), "|a|b|");
+        assert!(buffer.undo());
+        buffer.table_paste_tsv(0, 1, 3, 200, 1, 0, &[vec!["x".into(), "y".into()]]);
+        assert_eq!(buffer.line_text(2), "| x | y |");
+        assert!(buffer.undo());
+        buffer.table_paste_tsv(0, 1, 3, 200, 2, 199, &[vec!["x".into(), "y".into()]]);
+        assert_eq!(buffer.line_text(2), "|a|b|");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), doc);
+    }
+
+    #[test]
     fn deleting_column_keeps_short_and_long_rows_aligned() {
         let doc = "| 姓名 | 金额 |\n| --- | --- |\n| 张三 |\n| 李四 | 500 | 备注 |";
         let mut buf = DocumentBuffer::new(doc);
@@ -2148,15 +2245,5 @@ mod tests {
             assert!(buf.undo());
             assert_eq!(buf.text(), text);
         }
-    }
-}
-
-/// 手动和后台保存共用同一套换行还原规则。
-pub(crate) fn format_save_text(rope: &Rope, use_crlf: bool) -> String {
-    let text = rope.to_string();
-    if use_crlf {
-        text.replace('\n', "\r\n")
-    } else {
-        text
     }
 }

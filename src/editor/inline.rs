@@ -245,61 +245,263 @@ pub(super) fn wrap_line(
     start_byte: usize,
     max_width: f32,
 ) -> Vec<Range<usize>> {
-    let start_byte = start_byte.min(text.len());
-    let content = &text[start_byte..];
-    if content.is_empty() || (content.len() <= 512 && fonts.measure(font, content) <= max_width) {
-        return std::iter::once(start_byte..text.len()).collect();
+    wrap_until(fonts, font, text, start_byte, max_width, Some(CHUNK_CHARS), |_, _| false)
+}
+
+/// Once a break lands at an old row start in the common suffix, all remaining
+/// input and wrap parameters are identical. No font queries are needed there.
+pub(super) fn rewrap_changed_line(
+    fonts: &FontSystem,
+    text: &str,
+    start: usize,
+    width: f32,
+    old: &str,
+    rows: &[super::VisualRow],
+    replacement: Option<Range<usize>>,
+) -> Vec<Range<usize>> {
+    let font = rows[0].font;
+    let (prefix, suffix) = if let Some(range) = replacement {
+        (range.start, text.len() - range.end)
+    } else {
+        // Multiple edits between two frames have no single recorded span.
+        let prefix = old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+        let suffix = old.bytes().rev().zip(text.bytes().rev()).take_while(|(a, b)| a == b).count();
+        (prefix, suffix)
+    };
+    // Retain a lookahead for punctuation and word backtracking. The last row
+    // must always be reconsidered on append.
+    let keep = rows
+        .partition_point(|r| r.byte_range.end.saturating_add(16) <= prefix)
+        .saturating_sub(1);
+    let resume = rows.get(keep).map_or(start, |r| r.byte_range.start);
+    let mut cursor = rows.partition_point(|r| r.byte_range.start < old.len() - suffix);
+    let changed =
+        wrap_until(fonts, font, text, resume, width, Some(256), |offset, ranges| {
+            if offset < text.len() - suffix {
+                return false;
+            }
+            let old_offset = old.len() - (text.len() - offset);
+            while cursor < rows.len() && rows[cursor].byte_range.start < old_offset {
+                cursor += 1;
+            }
+            if rows.get(cursor).is_none_or(|r| r.byte_range.start != old_offset) {
+                return false;
+            }
+            ranges.extend(rows[cursor..].iter().map(|r| {
+                (offset + (r.byte_range.start - old_offset))..(offset + (r.byte_range.end - old_offset))
+            }));
+            true
+        });
+    if keep == 0 {
+        return changed;
+    }
+    let mut result = Vec::with_capacity(keep + changed.len());
+    result.extend(rows[..keep].iter().map(|r| r.byte_range.clone()));
+    result.extend(changed);
+    result
+}
+
+// Only the built-in UI and monospace faces are used here. Reserve 1.4 em
+// even for narrow Latin letters, plus one em for rounding. Never estimate
+// actual break positions, or skip shaping tabs, combining marks or emoji.
+fn simple_prose(c: char) -> bool {
+    matches!(c, ' '..='~' | '\u{4e00}'..='\u{9fff}' | '。' | '，' | '、' | '：' | '；' | '！' | '？')
+}
+
+fn fits_short_line(text: &str, font: Font, width: f32) -> bool {
+    let limit = ((width / font.size - 1.0) / 1.4) as usize;
+    text.len() <= limit * 3 && text.chars().count() <= limit && text.chars().all(simple_prose)
+}
+
+/// A small direct-mapped cache for one paragraph font and one layout pass.
+/// Measure each distinct glyph on demand. Reserve extra space for contextual
+/// positioning and rounding. Only return a single row when it fits comfortably.
+/// Complex scripts and borderline widths still go through CPUI's full shaper.
+pub(super) struct ParagraphFit {
+    font: Font,
+    glyphs: [(char, f32); 512],
+}
+
+impl ParagraphFit {
+    pub(super) fn new(font: Font) -> Self {
+        Self { font, glyphs: [('\0', 0.); 512] }
     }
 
-    // Build character byte-offset table ONCE for the entire line.
-    let mut char_offsets: Vec<usize> = content.char_indices().map(|(i, _)| start_byte + i).collect();
-    char_offsets.push(text.len());
-    let total_chars = char_offsets.len() - 1;
-
-    let mut ranges = Vec::new();
-    let mut ci = 0usize;
-    let est_chars = ((max_width / (font.size * 0.52).max(4.0)) as usize).clamp(8, 128);
-
-    while ci < total_chars {
-        let row_start = char_offsets[ci];
-        let remaining_chars = total_chars - ci;
-
-        // If the remaining tail is short enough to possibly fit on one row, check once.
-        if remaining_chars <= est_chars * 2
-            && fonts.measure(font, &text[row_start..text.len()]) <= max_width
-        {
-            ranges.push(row_start..text.len());
-            break;
+    pub(super) fn fits(&mut self, fonts: &FontSystem, text: &str, width: f32) -> bool {
+        if text.len() > 512 { return false; }
+        if fits_short_line(text, self.font, width) { return true; }
+        let mut remaining = width - self.font.size;
+        for c in text.chars() {
+            if !simple_prose(c) { return false; }
+            // Keep the ASCII slots separate from CJK, even for mixed prose.
+            let index = if c.is_ascii() { c as usize } else { 128 + c as usize % 384 };
+            let slot = &mut self.glyphs[index];
+            if slot.0 == '\0' {
+                let advance = fonts.measure(self.font, c.encode_utf8(&mut [0; 4]));
+                *slot = (c, advance + self.font.size * 0.12);
+            }
+            // Never evict during a pass. Chinese prose with many distinct
+            // characters must not cause a shaping call per character.
+            remaining -= if slot.0 == c { slot.1 } else { self.font.size * 1.4 };
+            if remaining < 0. { return false; }
         }
+        true
+    }
+}
 
-        // Exponential (galloping) search to bracket the line break locally without ever
-        // measuring the entire rest of a 40,000-char line!
+// The built-in faces shape Han and Latin in separate runs. Within simple
+// prose, a space or Han character isolates the adjacent Latin word. Never
+// cut a kerning pair or squeezed punctuation using a cached advance.
+fn isolated_edge(text: &str, pos: usize) -> bool {
+    let independent = |c: char| matches!(c, ' ' | '\u{4e00}'..='\u{9fff}');
+    pos == 0 || pos == text.len()
+        || text[pos..].starts_with(independent) || text[..pos].ends_with(independent)
+}
+
+const CHUNK_CHARS: usize = 1024;
+
+/// Keep only the current window. Its final, possibly incomplete visual row
+/// starts the next window, so chunk edges never become artificial line breaks.
+#[derive(Default)]
+struct WrapWindow {
+    offsets: Vec<usize>,
+    widths: Vec<f32>,
+    simple: bool,
+}
+
+impl WrapWindow {
+    fn load(&mut self, fonts: &FontSystem, font: Font, text: &str, start: usize, count: usize, shape: bool) {
+        self.offsets.clear();
+        self.widths.clear();
+        self.simple = shape;
+        if shape {
+            let capacity = count.min(text.len() - start);
+            self.offsets.reserve(capacity + 1);
+            self.widths.reserve(capacity);
+        }
+        self.offsets.push(start);
+        let mut end = start;
+        for ch in text[start..].chars().take(count) {
+            self.simple &= ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\u{4e00}'..='\u{9fff}' | '，' | '。');
+            end += ch.len_utf8();
+            self.offsets.push(end);
+        }
+        if shape {
+            fonts.clusters(font, &text[start..end], cpui::TextDirection::Ltr, |c| self.widths.push(c.width));
+            if self.widths.len() + 1 != self.offsets.len() {
+                // A cluster spans multiple characters. Measure row slices directly.
+                self.widths.clear();
+            }
+        }
+    }
+
+    fn fit_end(&self, fonts: &FontSystem, font: Font, text: &str, ci: usize, max_width: f32) -> usize {
+        let char_offsets = &self.offsets;
+        let widths = &self.widths;
+        let total_chars = char_offsets.len() - 1;
+        let row_start = char_offsets[ci];
+        if !widths.is_empty() {
+            let mut guess = ci;
+            let mut w = 0.;
+            while guess < total_chars {
+                w += widths[guess];
+                if w > max_width { break; }
+                guess += 1;
+            }
+            let last = (guess + 1).min(total_chars);
+            let independent = self.simple && isolated_edge(text, row_start);
+            let fits = |end: usize| {
+                if independent && (guess..=last).contains(&end) && isolated_edge(text, char_offsets[end]) {
+                    let width = if end == last { w } else { w - widths[guess] };
+                    // Chunk and row accumulation round differently near a break.
+                    if (width - max_width).abs() > 0.5 {
+                        #[cfg(test)]
+                        debug_assert_eq!(width <= max_width, fonts.measure(font, &text[row_start..char_offsets[end]]) <= max_width);
+                        return width <= max_width;
+                    }
+                }
+                fonts.measure(font, &text[row_start..char_offsets[end]]) <= max_width
+            };
+            let mut end = guess.max(ci + 1);
+            if end > ci + 1 && !fits(end) {
+                end -= 1;
+                while end > ci + 1 && !fits(end) {
+                    end -= 1;
+                }
+            } else {
+                while end < total_chars && fits(end + 1) {
+                    end += 1;
+                }
+            }
+            return end;
+        }
+        let est_chars = ((max_width / (font.size * 0.52).max(4.0)) as usize).clamp(8, 128);
+        let fits = |end: usize| fonts.measure(font, &text[row_start..char_offsets[end]]) <= max_width;
+        if total_chars - ci <= est_chars * 2 && fits(total_chars) {
+            return total_chars;
+        }
         let mut lo = ci + 1;
         let mut hi = (ci + est_chars).min(total_chars);
-        while hi < total_chars
-            && fonts.measure(font, &text[row_start..char_offsets[hi]]) <= max_width
-        {
+        while hi < total_chars && fits(hi) {
             lo = hi;
             hi = (ci + (hi - ci) * 2).min(total_chars);
         }
-        if hi == total_chars
-            && fonts.measure(font, &text[row_start..char_offsets[hi]]) <= max_width
-        {
-            ranges.push(row_start..text.len());
-            break;
+        if hi == total_chars && fits(hi) {
+            return hi;
         }
-
-        // Binary search strictly within `[lo, hi]`.
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            if fonts.measure(font, &text[row_start..char_offsets[mid]]) <= max_width {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
+            if fits(mid) { lo = mid; } else { hi = mid - 1; }
         }
+        lo
+    }
+}
 
-        let mut break_ci = adjust_cjk_break(text, &char_offsets, ci, lo.max(ci + 1));
+fn wrap_until(
+    fonts: &FontSystem,
+    font: Font,
+    text: &str,
+    start_byte: usize,
+    max_width: f32,
+    first_chunk: Option<usize>,
+    mut reuse: impl FnMut(usize, &mut Vec<Range<usize>>) -> bool,
+) -> Vec<Range<usize>> {
+    let start_byte = start_byte.min(text.len());
+    let content = &text[start_byte..];
+    if content.is_empty()
+        || (content.len() <= 512
+            && (fits_short_line(content, font, max_width) || fonts.measure(font, content) <= max_width))
+    {
+        return std::iter::once(start_byte..text.len()).collect();
+    }
+
+    let mut window = WrapWindow::default();
+    let mut count = first_chunk.unwrap_or(content.len());
+    let shape = first_chunk.is_some() && text.len() >= 4096;
+    let mut ranges = Vec::new();
+    let mut ci = 0;
+    let mut row_start = start_byte;
+    while row_start < text.len() {
+        if reuse(row_start, &mut ranges) {
+            break;
+        }
+        if ci == 0 {
+            window.load(fonts, font, text, row_start, count, shape);
+        }
+        let char_offsets = &window.offsets;
+        let total_chars = char_offsets.len() - 1;
+        let lo = window.fit_end(fonts, font, text, ci, max_width);
+        if lo == total_chars {
+            if char_offsets[lo] == text.len() {
+                ranges.push(row_start..text.len());
+                break;
+            }
+            // Grow beyond the usual cap only if a single row fills the whole window.
+            count = if ci == 0 { count * 2 } else { (count * 2).min(CHUNK_CHARS) };
+            ci = 0;
+            continue;
+        }
+        let mut break_ci = adjust_cjk_break(text, char_offsets, ci, lo);
         let break_byte = char_offsets[break_ci];
         let segment = &text[row_start..break_byte];
 
@@ -340,6 +542,7 @@ pub(super) fn wrap_line(
         let row_end = char_offsets[break_ci];
         ranges.push(row_start..row_end);
         ci = break_ci;
+        row_start = row_end;
     }
 
     if ranges.is_empty() {
@@ -454,6 +657,73 @@ mod tests {
         let slice = &line[2..];
         assert!(runs.iter().any(|r| &slice[r.slice_range.clone()] == "斜体" && r.style.italic));
         assert!(runs.iter().any(|r| slice[r.slice_range.clone()].contains("普通列表项") && !r.style.italic));
+    }
+
+    #[test]
+    fn long_wrap_matches_measured_breaks() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        for text in [
+            "AVToWjfV".repeat(530),
+            "中文AVToWjfV中文 0123 字距，。测量。".repeat(160),
+            "甲乙 LATIN 数字 23456 文字，英文。 ".repeat(170),
+            "甲乙，。、。中文英 AV To fi abc ".repeat(180),
+            "中文。 hello world 123，".repeat(200),
+            "a\t中👩‍💻e\u{301}。 العربية 123 ffi ".repeat(120),
+        ] {
+            for width in [136., 398., 760.] {
+                for font in [Font::ui(15.), Font::mono(13.5)] {
+                    let actual = wrap_line(&fonts, font, &text, 0, width);
+                    let expected = wrap_until(&fonts, font, &text, 0, width, None, |_, _| false);
+                    let incremental = wrap_until(&fonts, font, &text, 0, width, Some(256), |_, _| false);
+                    assert_eq!(incremental, expected);
+                    let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                    assert!(
+                        actual == expected,
+                        "{font:?} {width} {mismatch:?} {:?}",
+                        &text[..text.floor_char_boundary(9)]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_windows_expand_for_wide_rows_and_stop_at_reused_breaks() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let font = Font::ui(15.);
+        let text = "中英文 abc，。".repeat(800);
+        let expected = wrap_until(&fonts, font, &text, 0, 18000., None, |_, _| false);
+        let actual = wrap_until(&fonts, font, &text, 0, 18000., Some(256), |_, _| false);
+        assert_eq!(actual, expected);
+        let mut window = WrapWindow::default();
+        window.load(&fonts, font, &text, 0, 256, true);
+        assert_eq!(window.offsets.len(), 257);
+        assert_eq!(window.offsets[256], text.char_indices().nth(256).unwrap().0);
+        let one = wrap_until(&fonts, font, &text, 0, 400., Some(256), |offset, _| offset != 0);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0], wrap_line(&fonts, font, &text, 0, 400.)[0]);
+    }
+
+    #[test]
+    fn short_line_fit_is_conservative_for_editor_fonts() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        for size in [10., 13.5, 15., 22., 36., 60.] {
+            for font in [Font::ui(size), Font::mono(size), Font::ui(size).bold()] {
+                let mut fit = ParagraphFit::new(font);
+                for text in ["WWMW@@", "AAWWWAVATo fi 0123456789 中文！？@#12345", "AV ffi To", "汉字測試！？。，", "中文 Markdown 12345。"] {
+                    let bound = (text.chars().count() as f32 * 1.4 + 1.) * size;
+                    assert!(fonts.measure(font, text) <= bound);
+                    let width = fonts.measure(font, text);
+                    assert!(!fits_short_line(text, font, width - 1.));
+                    assert!(!fit.fits(&fonts, text, width - 0.01));
+                    assert!(fit.fits(&fonts, text, bound + size));
+                }
+                for text in ["a\tb", "अक्षर", "👩‍💻", "e\u{301}", "אבג"] {
+                    assert!(!fits_short_line(text, font, 760.));
+                    assert!(!fit.fits(&fonts, text, 760.));
+                }
+            }
+        }
     }
 
     // 连续的闭合标点和隐藏的行内结束标记不应单独落到新行。

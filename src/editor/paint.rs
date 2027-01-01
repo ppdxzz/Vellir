@@ -1931,10 +1931,16 @@ impl EditorView {
                 );
             }
             LineKind::Rule if !is_active => {
+                if row.line_idx > 0 && self.layout.line_kinds[row.line_idx - 1].is_setext_title() {
+                    return;
+                }
                 let mid_y = screen_y + row.height * 0.5;
                 frame.rect(Rect::new(content_x, mid_y, content_w, 1.0), theme.border);
             }
             LineKind::Heading { level, .. } => {
+                if kind.is_setext_title() && self.layout.line_kinds.get(row.line_idx + 1).is_some_and(LineKind::is_setext_title) {
+                    return;
+                }
                 let fa = if self.typography.focus_mode && !is_active { 0.30 } else { 0.80 };
                 match self.theme_spec.heading_style {
                     HeadingStyle::Rule if *level <= 2 && self.is_last_row_of_line(row) => {

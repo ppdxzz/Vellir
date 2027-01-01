@@ -291,6 +291,7 @@ struct ImeCaretCacheKey {
     preedit: String,
     preedit_cursor: Option<Range<usize>>,
     table_sel: Option<TableRangeSelection>,
+    virtual_cell: Option<(u64, usize, usize)>,
 }
 
 pub struct EditorView {
@@ -313,6 +314,11 @@ pub struct EditorView {
     focused: bool,
     pointer_drag: PointerDrag,
     table_selection: Option<TableRangeSelection>,
+    /// Version, line and destination column for an unmaterialized trailing cell.
+    virtual_cell: Option<(u64, usize, usize)>,
+    last_table_focus: Option<(usize, usize, usize)>,
+    #[cfg(test)]
+    full_layout_passes: usize,
     hovered_table_action: Option<TableAction>,
     hovered_table_handle: Option<TableHandle>,
     hovered_table_row: Option<(usize, usize)>,
@@ -363,6 +369,10 @@ impl EditorView {
             focused: false,
             pointer_drag: PointerDrag::None,
             table_selection: None,
+            virtual_cell: None,
+            last_table_focus: None,
+            #[cfg(test)]
+            full_layout_passes: 0,
             hovered_table_action: None,
             hovered_table_handle: None,
             hovered_table_row: None,
@@ -624,6 +634,7 @@ impl EditorView {
         self.buffer.reload_from_disk(text);
         self.scroll_y = prev_scroll;
         self.table_selection = None;
+        self.virtual_cell = None;
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
@@ -640,6 +651,7 @@ impl EditorView {
         self.code_scroll_x.clear();
         self.scroll_y = 0.0;
         self.table_selection = None;
+        self.virtual_cell = None;
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
@@ -662,6 +674,7 @@ impl EditorView {
         let prev_mode = std::mem::replace(&mut self.mode, mode);
         let prev_scroll = std::mem::replace(&mut self.scroll_y, scroll_y);
         self.table_selection = None;
+        self.virtual_cell = None;
         self.preedit.clear();
         self.preedit_cursor = None;
         self.outline_version = 0;
@@ -696,6 +709,7 @@ impl EditorView {
             self.pending_scroll_anchor = self.scroll_anchor();
             self.preferred_x = None;
             self.mode = mode;
+            self.virtual_cell = None;
             self.table_selection = None;
             self.need_scroll_to_caret = false;
             self.bump_paint();
@@ -712,16 +726,43 @@ impl EditorView {
 
     pub fn toggle_inline_wrap(&mut self, marker: &str) {
         self.table_selection = None;
-        self.buffer.toggle_inline_wrap(marker);
+        if self.virtual_cell.is_none() || !self.insert_in_virtual_cell(&marker.repeat(2), marker.len()) {
+            self.buffer.toggle_inline_wrap(marker);
+        }
         self.need_scroll_to_caret = true;
         self.bump_paint();
     }
 
     pub fn insert_link(&mut self) {
         self.table_selection = None;
-        self.buffer.insert_link();
+        use crate::buffer::EMPTY_LINK;
+        if !self.insert_in_virtual_cell(EMPTY_LINK, EMPTY_LINK.len() - 1) {
+            self.buffer.insert_link();
+        }
         self.need_scroll_to_caret = true;
         self.bump_paint();
+    }
+
+    /// The layout already has the parser's boundaries. A command delivered
+    /// before the next frame must resolve against the current text instead.
+    fn setext_at_caret(&mut self) -> Option<(usize, usize, u8)> {
+        let (line, _) = self.buffer.byte_to_line_col(self.buffer.caret());
+        if self.layout.doc_id != self.buffer.doc_id() || self.layout.doc_version != self.buffer.version() {
+            let outline = self.outline_arc();
+            let i = outline.partition_point(|item| item.end_line < line);
+            let item = outline.get(i)?;
+            return (item.line <= line && item.end_line > item.line
+                && crate::markdown::is_setext_marker(&self.buffer.line_text(item.end_line)))
+                .then_some((item.line, item.end_line, item.level));
+        }
+        let kinds = &self.layout.line_kinds;
+        let title = if matches!(kinds[line], LineKind::Rule) { line.checked_sub(1)? } else { line };
+        let LineKind::Heading { level, prefix_bytes: 0 } = kinds[title] else { return None };
+        let mut first = title;
+        while first > 0 && kinds[first - 1].is_setext_title() { first -= 1; }
+        let mut marker = title + 1;
+        while kinds.get(marker).is_some_and(LineKind::is_setext_title) { marker += 1; }
+        (marker < kinds.len()).then_some((first, marker, level))
     }
 
     pub fn set_heading_level(&mut self, level: u8) {
@@ -729,7 +770,11 @@ impl EditorView {
             return;
         }
         self.table_selection = None;
-        self.buffer.set_heading_level(level);
+        if let Some((first, marker, old)) = self.setext_at_caret() {
+            self.buffer.edit_setext(first, marker, old, level);
+        } else {
+            self.buffer.set_heading_level(level);
+        }
         self.need_scroll_to_caret = true;
         self.bump_paint();
     }
@@ -881,10 +926,13 @@ impl EditorView {
         }
 
         let rect = response.rect();
-        if rect.w > 1.0
-            && rect.h > 1.0
-            && ((rect.w - self.viewport_size.0).abs() > 0.5
-                || (rect.h - self.viewport_size.1).abs() > 0.5)
+        // CPUI first measures the control without a rect. Wait for the resolved
+        // viewport instead of shaping the entire document at the fallback width.
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            return response;
+        }
+        if (rect.w - self.viewport_size.0).abs() > 0.5
+            || (rect.h - self.viewport_size.1).abs() > 0.5
         {
             self.viewport_size = (rect.w, rect.h);
             self.bump_paint();
@@ -979,7 +1027,14 @@ impl EditorView {
             let shift = ui.input().shift;
             let mut consumed_y = false;
 
+            let horizontal = if wheel_x.abs() > 0.01 { wheel_x } else if shift { wheel_y } else { 0.0 };
             if self.mode == EditorMode::LivePreview
+                && horizontal.abs() > 0.01
+                && let Some((_, py)) = ui.pointer()
+                && self.scroll_table_at(py - rect.y + self.scroll_y, horizontal)
+            {
+                consumed_y = wheel_x.abs() <= 0.01;
+            } else if self.mode == EditorMode::LivePreview
                 && !self.typography.code_word_wrap
                 && let Some((px, py)) = ui.pointer()
             {
@@ -1040,6 +1095,7 @@ impl EditorView {
 
         self.ensure_layout(ui.font_system(), ui.scale_factor());
 
+        self.reveal_table_column(self.need_scroll_to_caret);
         if std::mem::take(&mut self.need_scroll_to_caret) {
             self.scroll_caret_into_view();
             self.scroll_code_caret_into_view(ui.font_system());
@@ -1068,6 +1124,7 @@ impl EditorView {
                 preedit: self.preedit.clone(),
                 preedit_cursor: self.preedit_cursor.clone(),
                 table_sel: self.table_selection,
+                virtual_cell: self.virtual_cell,
             };
             let cached_rect = match &self.ime_caret_cache {
                 Some((k, rect)) if *k == cache_key => *rect,
@@ -1219,4 +1276,24 @@ fn image_folder_change_updates_visible_image() {
         let image = preview.0.layout.rows.iter().find_map(VisualRow::image).unwrap();
         assert_eq!(image.resolved_path.as_ref(), Some(&path));
     }
+}
+
+#[test]
+fn first_frame_uses_only_the_resolved_viewport() {
+    struct TestApp(EditorView);
+    impl cpui::App for TestApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) { self.0.show(ui); }
+        fn paint(&mut self, _: u32, frame: &mut cpui::Frame<'_>, rect: Rect) { self.0.paint(frame, rect); }
+    }
+    let mut app = TestApp(EditorView::new(&"正文\n".repeat(200), Locale::ZhCn));
+    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut surface = cpui::Offscreen::new(953., 720., 2.).unwrap();
+    app.0.request_focus();
+    for _ in 0..3 { ctx.frame(&mut surface, &mut app); }
+    assert_eq!(app.0.layout.viewport_w, 953.);
+    assert_eq!(app.0.full_layout_passes, 1);
+    ctx.input.text.push('字');
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.0.buffer.text().starts_with('字'));
+    assert_eq!(app.0.full_layout_passes, 1);
 }

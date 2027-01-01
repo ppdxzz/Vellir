@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use cpui::{App, FileDialog, FileDialogOutcome, Frame, Key, KeyCode, Rect, Shortcut, Ui, Window};
 
 mod autosave;
-use autosave::AutoSave;
+mod documents;
+#[cfg(test)]
+mod performance;
+use autosave::SaveQueue;
 
-use crate::buffer::DocumentBuffer;
 use crate::command::Command;
 use crate::config::{AppConfig, LocalePreference, StartupBehavior, now_unix_secs, sanitize_image_folder};
 use crate::desktop::{self, Target};
@@ -23,7 +25,7 @@ use crate::i18n::{format_replaced_count, format_zoom_notice};
 use crate::images::percent_decode;
 #[cfg(target_os = "macos")]
 use crate::macos_menu::{NativeMenu, NativeMenuState};
-use crate::session::{AppView, DocumentSession, TabItemView, TabManager, TabSession};
+use crate::session::{AppView, TabItemView, TabManager};
 use crate::theme::{
     AppearanceMode, BuiltinTheme, CodeBlockStyle, ThemeKey, ThemeRegistry, ThemeSpec,
     formal_paper_spec,
@@ -58,7 +60,7 @@ use crate::update::{
 };
 use crate::workspace::{
     FileWatcher, Workspace, atomic_write_file, create_folder_in_dir, create_note_in_dir,
-    delete_entry, duplicate_file, is_markdown_file, read_document, rename_entry,
+    delete_entry, duplicate_file, is_markdown_file, rename_entry,
 };
 
 const GUIDE_DOC: &str = r#"---
@@ -257,7 +259,7 @@ pub struct VellirApp {
     open_conflict_dialog: bool,
     preferences: PreferencesState,
     appearance_tab: AppearanceTab,
-    auto_save: AutoSave,
+    auto_save: SaveQueue,
     save_dialog_tab: Option<u64>,
     all_tabs: AllTabsState,
     path_prompt: PathPromptState,
@@ -338,7 +340,7 @@ impl VellirApp {
             open_conflict_dialog: false,
             preferences: PreferencesState::default(),
             appearance_tab: AppearanceTab::Themes,
-            auto_save: AutoSave::default(),
+            auto_save: SaveQueue::default(),
             save_dialog_tab: None,
             all_tabs: AllTabsState::default(),
             path_prompt: PathPromptState::default(),
@@ -389,141 +391,6 @@ impl VellirApp {
             app.set_notice(msg, NoticeKind::Error);
         }
         app
-    }
-
-    fn active_session(&self) -> Option<&DocumentSession> {
-        self.tabs.active_session()
-    }
-
-    fn active_session_mut(&mut self) -> Option<&mut DocumentSession> {
-        self.tabs.active_session_mut()
-    }
-
-    fn active_file_path(&self) -> Option<&PathBuf> {
-        self.tabs.active_file_path()
-    }
-
-    fn active_doc_label(&self) -> String {
-        self.tabs
-            .active_tab()
-            .map(|t| t.display_name(self.config.locale))
-            .unwrap_or_else(|| self.config.locale.strings().untitled_name.to_owned())
-    }
-
-    /// 离开文稿时执行切换保存策略，再将缓冲区及编辑状态移回原标签。
-    fn stash_active_tab(&mut self) {
-        if self.pending_action.is_none() && self.save_dialog_tab.is_none() {
-            if self.config.save_on_tab_switch {
-                self.auto_save_active_if_eligible();
-            } else if self.config.auto_save && self.editor.buffer.version() != self.last_edit_version {
-                self.schedule_auto_save();
-            }
-        }
-        let Some(idx) = self.tabs.take_active_for_stash() else {
-            return;
-        };
-        self.find_origin = None;
-        let (buf, mode, scroll_y) = self.editor.swap_document(
-            DocumentBuffer::new(""),
-            crate::editor::EditorMode::LivePreview,
-            0.0,
-        );
-        if let Some(tab) = self.tabs.get_mut(idx) {
-            // 同一帧输入后立即切换标签时，下一帧已无法通过当前文稿版本发现这次修改。
-            if buf.version() != self.last_edit_version && let Some(path) = &tab.session.file_path {
-                self.sidebar.note_search_change(&self.workspace, path);
-            }
-            tab.stashed_buffer = Some(buf);
-            tab.mode = mode;
-            tab.scroll_y = scroll_y;
-        }
-    }
-
-    /// Mounts tab `idx` into the shared `EditorView`, restoring its undo stack,
-    /// caret, scroll offset, and LivePreview/Source mode.
-    fn mount_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
-            return;
-        }
-        if self.tabs.active_index() == Some(idx) {
-            self.view = AppView::Editor;
-            self.editor.request_focus();
-            return;
-        }
-        self.stash_active_tab();
-
-        let (buf, mode, scroll_y) = {
-            let Some(tab) = self.tabs.get_mut(idx) else {
-                return;
-            };
-            (
-                tab.stashed_buffer
-                    .take()
-                    .unwrap_or_else(|| DocumentBuffer::new("")),
-                tab.mode,
-                tab.scroll_y,
-            )
-        };
-        self.editor.swap_document(buf, mode, scroll_y);
-        self.tabs.set_active_index(Some(idx));
-        self.view = AppView::Editor;
-        self.last_edit_version = self.editor.buffer.version();
-        self.sync_editor_paths();
-        self.check_active_tab_disk_change();
-        let preserve_conflict_stamp = self
-            .active_session()
-            .is_some_and(|s| s.external_conflict);
-        if preserve_conflict_stamp {
-            let file = self.active_file_path().cloned();
-            let _ = self.watcher.watch(file.as_deref());
-        } else {
-            self.update_watch_target();
-        }
-        self.find.invalidate_cache();
-        if self.find.open {
-            self.refresh_find_matches(false);
-        }
-        self.editor.request_focus();
-    }
-
-    /// Checks whether the newly activated tab's file was modified on disk while inactive.
-    fn check_active_tab_disk_change(&mut self) {
-        let Some(path) = self.active_file_path().cloned() else {
-            return;
-        };
-        let changed = self
-            .active_session()
-            .is_some_and(|s| s.has_disk_conflict(&path));
-        if !changed {
-            return;
-        }
-        self.sidebar.note_disk_change(&self.workspace, &path);
-        let Ok(disk_text) = read_document(&path) else {
-            if let Some(sess) = self.active_session_mut() {
-                sess.external_conflict = true;
-            }
-            return;
-        };
-        if disk_text == self.editor.buffer.text_for_save() {
-            if let Some(sess) = self.active_session_mut() {
-                sess.accept_disk_text(&disk_text);
-            }
-            return;
-        }
-        let s = self.config.locale.strings();
-        if !self.editor.buffer.is_dirty() {
-            self.editor.reload_preserving_view(&disk_text);
-            self.last_edit_version = self.editor.buffer.version();
-            if let Some(sess) = self.active_session_mut() {
-                sess.accept_disk_text(&disk_text);
-            }
-            self.set_notice(s.notice_reloaded, NoticeKind::Info);
-        } else {
-            if let Some(sess) = self.active_session_mut() {
-                sess.external_conflict = true;
-            }
-            self.set_notice(s.notice_changed_on_disk, NoticeKind::Warning);
-        }
     }
 
     fn sync_cpui_themes(&self, ui: &mut Ui<'_>) {
@@ -586,405 +453,11 @@ impl VellirApp {
         }
     }
 
-    fn sync_editor_paths(&mut self) {
-        let file = self.active_file_path().cloned();
-        self.editor
-            .set_paths(file.as_deref(), self.workspace.root.as_deref());
-    }
-
-    fn update_watch_target(&mut self) {
-        let file = self.active_file_path().cloned();
-        let stamp = self.watcher.watch(file.as_deref());
-        if let Some(sess) = self.active_session_mut() {
-            sess.last_known_stamp = stamp;
-        }
-    }
-
     fn set_notice(&mut self, text: impl Into<String>, kind: NoticeKind) {
         self.status_notice = Some(StatusNotice {
             text: text.into(),
             kind,
         });
-    }
-
-    /// 处理已收到的磁盘变更通知，读取失败时保留内存中的正文与冲突保护。
-    fn handle_external_file_change(&mut self) {
-        let Some(path) = self.active_file_path().cloned() else {
-            return;
-        };
-        self.sidebar.note_disk_change(&self.workspace, &path);
-        let disk_text = match read_document(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                if let Some(session) = self.active_session_mut() {
-                    session.external_conflict = true;
-                }
-                self.set_notice(format!("{}{err}", self.config.locale.strings().err_reload_failed), NoticeKind::Warning);
-                return;
-            }
-        };
-        let s = self.config.locale.strings();
-        if disk_text == self.editor.buffer.text_for_save() {
-            if let Some(session) = self.active_session_mut() {
-                session.accept_disk_text(&disk_text);
-            }
-            if self.status_notice.as_ref().is_some_and(|notice| notice.text.starts_with(s.err_reload_failed) || notice.text == s.notice_changed_on_disk) {
-                self.status_notice = None;
-            }
-            self.update_watch_target();
-            return;
-        }
-        if !self.editor.buffer.is_dirty() {
-            self.editor.reload_preserving_view(&disk_text);
-            self.last_edit_version = self.editor.buffer.version();
-            if let Some(sess) = self.active_session_mut() {
-                sess.accept_disk_text(&disk_text);
-            }
-            self.update_watch_target();
-            self.find.invalidate_cache();
-            self.refresh_find_matches(false);
-            self.set_notice(s.notice_reloaded, NoticeKind::Info);
-        } else {
-            if let Some(sess) = self.active_session_mut() {
-                sess.external_conflict = true;
-            }
-            self.set_notice(s.notice_changed_on_disk, NoticeKind::Warning);
-        }
-    }
-
-    fn new_document_now(&mut self) {
-        self.stash_active_tab();
-        self.close_find_bar();
-        self.tabs.push_active(TabSession::new_active_untitled());
-        self.editor.load_text("");
-        self.last_edit_version = self.editor.buffer.version();
-        self.view = AppView::Editor;
-        self.sync_editor_paths();
-        self.update_watch_target();
-        self.find.invalidate_cache();
-        self.editor.request_focus();
-        self.set_notice(self.config.locale.strings().notice_new_doc, NoticeKind::Info);
-    }
-
-    fn open_welcome_now(&mut self) {
-        self.stash_active_tab();
-        self.close_find_bar();
-        self.view = AppView::Welcome;
-        self.sync_editor_paths();
-        self.watcher.watch(None);
-        self.status_notice = None;
-    }
-
-    fn open_guide_now(&mut self) {
-        if let Some(existing) = self.tabs.index_of_guide() {
-            self.mount_tab(existing);
-            return;
-        }
-        let guide_title = self.config.locale.strings().guide_tab_title.to_owned();
-        let reuse_active = self.tabs.active_is_pristine_untitled(&self.editor.buffer);
-
-        self.close_find_bar();
-        if reuse_active && let Some(tab) = self.tabs.active_tab_mut() {
-            let old_id = tab.id;
-            *tab = TabSession::new_active_guide(guide_title);
-            self.forget_tab_positions(old_id);
-            self.tabs.bump_revision();
-        } else {
-            self.stash_active_tab();
-            self.tabs.push_active(TabSession::new_active_guide(guide_title));
-        }
-        let base_guide = if self.config.locale == crate::i18n::Locale::En {
-            GUIDE_DOC_EN
-        } else {
-            GUIDE_DOC
-        };
-        #[cfg(windows)]
-        let guide = base_guide
-            .replace("Cmd + Option + F", "Ctrl + H")
-            .replace("Cmd", "Ctrl")
-            .replace("macOS", "Windows")
-            .replace("Retina", if self.config.locale == crate::i18n::Locale::En { "HiDPI" } else { "高分屏" })
-            .replace("格式 → 快速插入", "主菜单 → 插入")
-            .replace("~5MB 单文件", "单文件");
-        #[cfg(not(windows))]
-        self.editor.load_text(base_guide);
-        #[cfg(windows)]
-        self.editor.load_text(&guide);
-        self.last_edit_version = self.editor.buffer.version();
-        self.view = AppView::Editor;
-        self.sync_editor_paths();
-        self.update_watch_target();
-        self.find.invalidate_cache();
-        self.editor.request_focus();
-        self.status_notice = None;
-    }
-
-    fn open_file_path(&mut self, path: PathBuf) -> bool {
-        #[cfg(windows)]
-        if !self.allow_local_path(&path) {
-            return false;
-        }
-        if let Some(existing) = self.tabs.index_by_path(&path) {
-            self.mount_tab(existing);
-            return true;
-        }
-
-        let s = self.config.locale.strings();
-        match read_document(&path) {
-            Ok(content) => {
-                let reuse_active = self.tabs.active_is_pristine_untitled(&self.editor.buffer);
-                if !reuse_active {
-                    self.stash_active_tab();
-                }
-                let stamp = self.watcher.watch(Some(&path));
-                if reuse_active && let Some(tab) = self.tabs.active_tab_mut() {
-                    let old_id = tab.id;
-                    *tab = TabSession::new_active_file(path.clone(), stamp, &content);
-                    self.forget_tab_positions(old_id);
-                    self.tabs.bump_revision();
-                } else {
-                    self.tabs.push_active(TabSession::new_active_file(path.clone(), stamp, &content));
-                }
-
-                self.editor.load_text(&content);
-                self.last_edit_version = self.editor.buffer.version();
-                if self.workspace.root.is_none()
-                    && let Some(parent) = path.parent()
-                {
-                    self.set_workspace_dir(parent.to_path_buf());
-                } else {
-                    self.workspace.reveal_path(&path);
-                }
-                self.view = AppView::Editor;
-                self.sync_editor_paths();
-                self.find.invalidate_cache();
-                self.refresh_find_matches(false);
-                self.config.record_recent_file(path);
-                self.sync_session_snapshot();
-                self.config.save();
-                self.editor.request_focus();
-                self.set_notice(s.notice_opened, NoticeKind::Info);
-                true
-            }
-            Err(err) => {
-                self.set_notice(format!("{}{err}", s.err_open_failed), NoticeKind::Error);
-                false
-            }
-        }
-    }
-
-    fn close_tab_now(&mut self, tab_id: u64) {
-        let Some((was_active, next_idx, path)) = self.tabs.remove_by_id(tab_id) else {
-            return;
-        };
-        if let Some(path) = path {
-            self.sidebar.note_search_change(&self.workspace, &path);
-        }
-        self.forget_tab_positions(tab_id);
-        if was_active {
-            if let Some(next) = next_idx {
-                self.mount_tab(next);
-            } else {
-                self.close_find_bar();
-                self.editor.load_text("");
-                self.last_edit_version = self.editor.buffer.version();
-                self.view = AppView::Welcome;
-                self.sync_editor_paths();
-                self.watcher.watch(None);
-                self.status_notice = None;
-            }
-        }
-        self.sync_session_snapshot();
-    }
-
-    /// Closes a batch of tabs, prompting for any dirty tab one by one while keeping
-    /// the remaining tabs queued until resolved.
-    fn request_close_tabs(&mut self, mut tab_ids: Vec<u64>) {
-        while let Some(&id) = tab_ids.first() {
-            let Some(idx) = self.tabs.index_by_id(id) else {
-                tab_ids.remove(0);
-                continue;
-            };
-            if self.tabs.is_dirty(idx, &self.editor.buffer) {
-                self.pending_action = Some(PendingAction::CloseTabs(tab_ids));
-                self.mount_tab(idx);
-                self.open_unsaved_dialog = true;
-                return;
-            }
-            tab_ids.remove(0);
-            self.close_tab_now(id);
-        }
-    }
-
-    fn switch_tab_by_id(&mut self, tab_id: u64) {
-        if let Some(idx) = self.tabs.index_by_id(tab_id) {
-            self.mount_tab(idx);
-        }
-    }
-
-    fn cycle_tab(&mut self, delta: isize) {
-        if let Some(next) = self.tabs.next_cycle_index(delta) {
-            self.mount_tab(next);
-        }
-    }
-
-    /// 按启动偏好记录会话，默认启动方式无需收集路径。
-    fn sync_session_snapshot(&mut self) {
-        if self.config.startup_behavior != StartupBehavior::RestoreSession {
-            self.config.clear_session_snapshot();
-            return;
-        }
-        let open_files = self.tabs.iter().filter_map(|tab| tab.session.file_path.clone());
-        let active_file = self.active_file_path().cloned();
-        self.config
-            .update_session_snapshot(self.workspace.root.clone(), open_files, active_file);
-    }
-
-    /// 恢复工作区和文稿，仅挂载活动标签，不改动最近文件记录。
-    fn restore_last_session(&mut self) {
-        let workspace = self.config.last_workspace.clone();
-        let open_files = self.config.last_open_files.clone();
-        let active_file = self.config.last_active_file.clone();
-
-        if let Some(dir) = workspace
-            && dir.is_dir()
-        {
-            self.set_workspace_dir(dir);
-            self.sidebar.tab = SidebarTab::Files;
-        }
-
-        let mut first_restored_parent: Option<PathBuf> = None;
-        for path in open_files {
-            #[cfg(windows)]
-            if !crate::workspace::is_local_path(&path) {
-                continue;
-            }
-            if !path.is_file() || self.tabs.index_by_path(&path).is_some() {
-                continue;
-            }
-            let Ok(content) = read_document(&path) else {
-                continue;
-            };
-            let stamp = crate::workspace::read_file_stamp(&path);
-            if first_restored_parent.is_none() {
-                first_restored_parent = path.parent().map(Path::to_path_buf);
-            }
-            self.tabs.push_stashed(TabSession::new_stashed_file(path, stamp, &content));
-        }
-
-        if self.workspace.root.is_none()
-            && let Some(parent) = first_restored_parent
-        {
-            self.set_workspace_dir(parent);
-        }
-
-        if !self.tabs.is_empty() {
-            let target_idx = active_file
-                .as_deref()
-                .and_then(|p| self.tabs.index_by_path(p))
-                .unwrap_or(self.tabs.len() - 1);
-            self.mount_tab(target_idx);
-            if let Some(active) = self.active_file_path().cloned() {
-                self.workspace.reveal_path(&active);
-            }
-        }
-        self.sync_session_snapshot();
-        self.status_notice = None;
-    }
-
-    fn reload_current_from_disk_now(&mut self) {
-        let Some(path) = self.active_file_path().cloned() else {
-            return;
-        };
-        let s = self.config.locale.strings();
-        self.sidebar.note_disk_change(&self.workspace, &path);
-        match read_document(&path) {
-            Ok(disk_text) => {
-                self.editor.reload_preserving_view(&disk_text);
-                self.last_edit_version = self.editor.buffer.version();
-                if let Some(sess) = self.active_session_mut() {
-                    sess.accept_disk_text(&disk_text);
-                }
-                self.update_watch_target();
-                self.find.invalidate_cache();
-                self.refresh_find_matches(false);
-                self.set_notice(s.notice_reloaded, NoticeKind::Success);
-            }
-            Err(err) => {
-                self.set_notice(format!("{}{err}", s.err_reload_failed), NoticeKind::Error);
-            }
-        }
-    }
-
-    fn set_workspace_dir(&mut self, dir: PathBuf) {
-        #[cfg(windows)]
-        if !self.allow_local_path(&dir) {
-            return;
-        }
-        self.workspace.set_root(dir);
-        self.sidebar.invalidate_search_cache();
-        if let Some(active_path) = self.active_file_path().cloned() {
-            self.workspace.reveal_path(&active_path);
-        }
-        self.sync_editor_paths();
-    }
-
-    fn save_to_path(&mut self, path: PathBuf) -> bool {
-        let s = self.config.locale.strings();
-        let content = self.editor.buffer.text_for_save();
-        let same_bound_path = self.tabs.active_file_path() == Some(&path);
-        match atomic_write_file(&path, content.as_bytes()) {
-            Ok(()) => {
-                if !same_bound_path
-                    && let Some(old_path) = self.tabs.active_file_path()
-                {
-                    self.sidebar.note_search_change(&self.workspace, old_path);
-                }
-                self.sidebar.note_disk_change(&self.workspace, &path);
-                self.editor.buffer.mark_saved();
-                let stamp = self.watcher.watch(Some(&path));
-                let is_new_in_ws = self.workspace.contains_and_missing(&path);
-                if let Some(tab) = self.tabs.active_tab_mut() {
-                    if same_bound_path {
-                        tab.session.last_known_stamp = stamp;
-                    } else {
-                        tab.session.bind_file(path.clone(), stamp);
-                    }
-                    tab.session.accept_disk_text(&content);
-                    tab.title_override = None;
-                    tab.is_guide = false;
-                    self.tabs.bump_revision();
-                }
-                // Deduplicate if Save As overwrote a file already open in another inactive tab.
-                let dup_ids = self
-                    .tabs
-                    .inactive_duplicates_of(&path, &self.editor.buffer);
-                for (dup_id, dup_dirty) in dup_ids {
-                    if dup_dirty {
-                        if let Some(i) = self.tabs.index_by_id(dup_id)
-                            && let Some(t) = self.tabs.get_mut(i)
-                        {
-                            t.session.external_conflict = true;
-                        }
-                    } else {
-                        self.close_tab_now(dup_id);
-                    }
-                }
-                self.sync_editor_paths();
-                if is_new_in_ws {
-                    self.workspace.rescan();
-                }
-                self.config.record_recent_file(path);
-                self.sync_session_snapshot();
-                self.config.save();
-                self.set_notice(s.notice_saved, NoticeKind::Success);
-                true
-            }
-            Err(err) => {
-                self.set_notice(format!("{}{err}", s.err_save_failed), NoticeKind::Error);
-                false
-            }
-        }
     }
 
     fn open_wikilink(&mut self, raw_target: &str) {
@@ -1088,115 +561,6 @@ impl VellirApp {
             .map(|item| item.line);
         if let Some(line) = target_line {
             self.editor.jump_to_line(line);
-        }
-    }
-
-    fn update_paths_after_rename(&mut self, old_path: &Path, new_path: &Path, is_dir: bool) {
-        self.tabs.apply_rename(old_path, new_path, is_dir);
-        if is_dir {
-            let mut next_expanded = HashSet::new();
-            for d in &self.workspace.expanded_dirs {
-                if let Ok(rel) = d.strip_prefix(old_path) {
-                    next_expanded.insert(new_path.join(rel));
-                } else {
-                    next_expanded.insert(d.clone());
-                }
-            }
-            self.workspace.expanded_dirs = next_expanded;
-            self.workspace.expansion_revision = self.workspace.expansion_revision.wrapping_add(1);
-            self.config.rename_recent_prefix(old_path, new_path);
-            self.sync_session_snapshot();
-            self.config.save();
-        } else {
-            self.config.remove_recent_file(old_path);
-            self.config.record_recent_file(new_path.to_path_buf());
-            self.sync_session_snapshot();
-            self.config.save();
-        }
-        self.sync_editor_paths();
-        self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
-        self.workspace.rescan();
-        self.workspace.reveal_path(new_path);
-        self.sidebar.invalidate_search_cache();
-    }
-
-    fn handle_path_deleted(&mut self, target: &Path) {
-        let affected_ids: Vec<(u64, bool)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
-                let p = t.session.file_path.as_deref()?;
-                if p == target || p.starts_with(target) {
-                    Some((t.id, self.tabs.is_dirty(i, &self.editor.buffer)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for (id, dirty) in affected_ids {
-            if dirty {
-                if let Some(idx) = self.tabs.index_by_id(id)
-                    && let Some(tab) = self.tabs.get_mut(idx)
-                {
-                    tab.session.reset_untitled();
-                }
-            } else {
-                self.close_tab_now(id);
-            }
-        }
-        self.config.remove_recent_under(target);
-        self.sync_session_snapshot();
-        self.config.save();
-        self.sync_editor_paths();
-        self.watcher.watch(self.active_file_path().map(PathBuf::as_path));
-        self.workspace.rescan();
-        self.sidebar.invalidate_search_cache();
-    }
-
-    fn execute_pending_action(&mut self, action: PendingAction, ui: &mut Ui<'_>, discard_active: bool) {
-        match action {
-            PendingAction::Quit { mut discarded, install } => {
-                if discard_active && let Some(tab) = self.tabs.active_tab() {
-                    discarded.push((tab.id, self.editor.buffer.version()));
-                }
-                if let Some(next_dirty) = self.tabs.first_dirty_index(&self.editor.buffer, &discarded) {
-                    self.pending_action = Some(PendingAction::Quit { discarded, install });
-                    self.mount_tab(next_dirty);
-                    self.open_unsaved_dialog = true;
-                } else {
-                    if install {
-                        let Some(staged) = self.prepared_update.take() else {
-                            return;
-                        };
-                        let mut paths: Vec<_> = self.workspace.root.iter().chain(self.tabs.iter().filter_map(|tab| tab.session.file_path.as_ref())).cloned().collect();
-                        // 再次传入活动路径会切回已打开的标签，不会重复加载文件。
-                        if let Some(active) = self.active_file_path() && paths.last() != Some(active) {
-                            paths.push(active.clone());
-                        }
-                        self.restart.set(Some(Restart { staged, paths }));
-                    }
-                    self.sync_session_snapshot();
-                    self.config.save();
-                    ui.quit();
-                }
-            }
-            PendingAction::CloseTabs(mut ids) => {
-                if let Some(first_id) = ids.first().copied() {
-                    if self.tabs.active_tab().is_none_or(|tab| tab.id != first_id) {
-                        self.request_close_tabs(ids);
-                        return;
-                    }
-                    ids.remove(0);
-                    self.close_tab_now(first_id);
-                }
-                if !ids.is_empty() {
-                    self.request_close_tabs(ids);
-                }
-            }
-            PendingAction::ReloadFromDisk => self.reload_current_from_disk_now(),
-            PendingAction::SaveConflict => {}
         }
     }
 
@@ -1610,7 +974,7 @@ impl VellirApp {
                 if enabled {
                     self.schedule_auto_save();
                 } else {
-                    self.auto_save = AutoSave::default();
+                    self.auto_save.disable_timer();
                 }
                 self.config.save();
             }
@@ -1653,7 +1017,7 @@ impl VellirApp {
             }
             Command::ResetPreferences => {
                 self.config.reset_preferences();
-                self.auto_save = AutoSave::default();
+                self.auto_save.disable_timer();
                 ui.set_locale(self.config.locale.to_cpui());
                 ui.set_appearance(self.config.appearance.to_cpui());
                 self.sync_cpui_themes(ui);
@@ -2024,49 +1388,6 @@ impl VellirApp {
         ui.show_file_dialog("open_folder", dialog);
     }
 
-    fn trigger_save(&mut self, ui: &mut Ui<'_>) -> bool {
-        if let Some(path) = self.active_file_path().cloned() {
-            let has_conflict = self
-                .active_session()
-                .is_some_and(|s| s.has_disk_conflict(&path));
-            if has_conflict {
-                if let Some(sess) = self.active_session_mut() {
-                    sess.external_conflict = true;
-                }
-                self.pending_action.get_or_insert(PendingAction::SaveConflict);
-                self.open_conflict_dialog = true;
-                self.set_notice(
-                    self.config.locale.strings().notice_changed_on_disk,
-                    NoticeKind::Warning,
-                );
-                return false;
-            }
-            let ok = self.save_to_path(path);
-            if !ok {
-                self.pending_action = None;
-            }
-            ok
-        } else {
-            self.trigger_save_as(ui);
-            false
-        }
-    }
-
-    fn trigger_save_as(&mut self, ui: &mut Ui<'_>) {
-        self.save_dialog_tab = self.tabs.active_tab().map(|t| t.id);
-        let name = self.active_doc_label();
-        #[cfg(windows)]
-        let name = if self.active_file_path().is_none() && Path::new(&name).extension().is_none() { format!("{name}.md") } else { name };
-        let mut dialog = FileDialog::save_file()
-            .title(self.config.locale.strings().dlg_save_file)
-            .file_name(name)
-            .filter("Markdown", &["md", "markdown"]);
-        if let Some(dir) = &self.workspace.root {
-            dialog = dialog.directory(dir);
-        }
-        ui.show_file_dialog("save_file", dialog);
-    }
-
     fn export_base_dir(&self) -> Option<&Path> {
         self.active_file_path()
             .and_then(|p| p.parent())
@@ -2180,25 +1501,7 @@ impl VellirApp {
             }
         }
         if let Some(outcome) = save_paths {
-            let target = self.save_dialog_tab.take();
-            match outcome {
-                Some(paths) if target.is_some() && target == self.tabs.active_tab().map(|t| t.id) => {
-                    if let Some(path) = paths.first().cloned() {
-                        if self.save_to_path(path) {
-                            if let Some(action) = self.pending_action.take() {
-                                self.execute_pending_action(action, ui, false);
-                            }
-                        } else {
-                            self.pending_action = None;
-                        }
-                    } else {
-                        self.pending_action = None;
-                    }
-                }
-                _ => {
-                    self.pending_action = None;
-                }
-            }
+            self.resolve_save_dialog(ui, outcome.and_then(|paths| paths.into_iter().next()));
         }
         if let Some(chosen) = export_path
             && let Some(snapshot) = self.pending_export.take()
@@ -3075,46 +2378,7 @@ impl App for VellirApp {
             self.dispatch(cmd, ui);
         }
 
-        // Handle modal decisions
-        match unsaved_decision {
-            UnsavedDecision::Cancel => self.pending_action = None,
-            UnsavedDecision::Discard => {
-                if let Some(action) = self.pending_action.take() {
-                    self.execute_pending_action(action, ui, true);
-                }
-            }
-            UnsavedDecision::Save => {
-                if self.trigger_save(ui)
-                    && let Some(action) = self.pending_action.take()
-                {
-                    self.execute_pending_action(action, ui, false);
-                }
-            }
-            UnsavedDecision::None => {}
-        }
-
-        match conflict_decision {
-            ConflictDecision::Cancel => self.pending_action = None,
-            ConflictDecision::Reload => {
-                self.pending_action = None;
-                self.reload_current_from_disk_now();
-            }
-            ConflictDecision::SaveAs => self.trigger_save_as(ui),
-            ConflictDecision::Overwrite => {
-                if let Some(path) = self.active_file_path().cloned() {
-                    if self.save_to_path(path) {
-                        if let Some(action) = self.pending_action.take() {
-                            self.execute_pending_action(action, ui, false);
-                        }
-                    } else {
-                        self.pending_action = None;
-                    }
-                } else {
-                    self.pending_action = None;
-                }
-            }
-            ConflictDecision::None => {}
-        }
+        self.resolve_document_decisions(ui, unsaved_decision, conflict_decision);
 
         // 输入、标签和文件操作都完成后，用最终查询条件与同一时刻的未保存内容发起搜索。
         self.sync_document_edits();
@@ -3209,6 +2473,7 @@ impl App for VellirApp {
         if self.pending_action.is_some() || self.save_dialog_tab.is_some() {
             return false;
         }
+        self.finish_pending_saves_before_close(None);
         if self.config.auto_save {
             self.auto_save_active_if_eligible();
         }
@@ -3469,14 +2734,14 @@ mod tests {
         assert!(app.open_file_path(file.clone()));
         app.editor.buffer.insert_text("私有草稿");
         let session = app.active_session_mut().unwrap();
-        session.last_known_stamp = Some((std::time::UNIX_EPOCH, 0));
+        session.last_known_stamp.as_mut().unwrap().basic = (std::time::UNIX_EPOCH, 0);
         session.external_conflict = true;
         let renamed = rename_entry(&file, "updated").unwrap();
         app.update_paths_after_rename(&file, &renamed, false);
         assert!(app.active_session().unwrap().external_conflict);
-        assert_eq!(app.active_session().unwrap().last_known_stamp, Some((std::time::UNIX_EPOCH, 0)));
+        assert_eq!(app.active_session().unwrap().last_known_stamp.unwrap().basic, (std::time::UNIX_EPOCH, 0));
         app.active_session_mut().unwrap().external_conflict = false;
-        assert!(app.active_session().unwrap().has_disk_conflict(&renamed));
+        assert!(app.active_session().unwrap().needs_disk_check(crate::workspace::read_file_stamp(&renamed)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3555,7 +2820,7 @@ mod tests {
         assert_eq!(app.active_doc_label(), "新标题");
         assert_eq!(app.editor.buffer.selected_text(), "命中");
         app.navigate(false);
-        let second = app.tabs.get_mut(1).unwrap().stashed_buffer.as_mut().unwrap();
+        let second = app.tabs.get_mut(1).unwrap().buffer_mut(&mut app.editor.buffer).unwrap();
         second.select_all();
         second.insert_text("甲");
         app.navigate(true);
@@ -3690,7 +2955,14 @@ mod tests {
         app.handle_external_file_change();
         assert!(!app.active_session().unwrap().external_conflict);
         assert!(app.status_notice.is_none());
+        assert_eq!(app.editor.buffer.text(), "本地原文");
+        assert!(!app.editor.buffer.is_dirty());
+        assert!(app.editor.buffer.undo());
         assert!(app.editor.buffer.is_dirty());
+        assert_eq!(app.editor.buffer.text(), "原文");
+        assert!(app.editor.buffer.redo());
+        assert!(!app.editor.buffer.is_dirty());
+        assert_eq!(app.editor.buffer.text_for_save(), std::fs::read_to_string(path).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4114,6 +3386,61 @@ mod tests {
 
     /// 切换标签期间文件长度变化，即使时间戳不变也必须阻止直接保存。
     #[test]
+    fn reactivation_checks_native_change_even_when_mtime_and_length_match() {
+        for dirty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("note.md");
+            std::fs::write(&path, "old").unwrap();
+            let mut app = test_app();
+            app.open_file_path(path.clone());
+            let stamp = app.active_session().unwrap().last_known_stamp.unwrap();
+            if dirty { app.editor.buffer.insert_text("local "); }
+            app.new_document_now();
+            std::fs::write(&path, "new").unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.basic.0).unwrap();
+            assert_eq!(crate::workspace::read_file_stamp(&path).unwrap().basic, stamp.basic);
+            assert!(app.mount_tab(0));
+            assert_eq!(app.editor.buffer.text(), if dirty { "local old" } else { "new" });
+            assert_eq!(app.active_session().unwrap().external_conflict, dirty);
+            assert_eq!(app.editor.buffer.is_dirty(), dirty);
+        }
+    }
+
+    #[test]
+    fn external_write_matching_the_draft_moves_the_undo_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "old").unwrap();
+        let mut app = test_app();
+        app.open_file_path(path.clone());
+        app.editor.buffer.insert_text("local ");
+        app.handle_external_file_change();
+        assert!(app.editor.buffer.is_dirty());
+        std::fs::write(&path, "local old").unwrap();
+        app.handle_external_file_change();
+        assert!(!app.editor.buffer.is_dirty());
+        assert!(app.editor.buffer.undo());
+        assert_eq!(app.editor.buffer.text(), "old");
+        assert!(app.editor.buffer.is_dirty());
+    }
+
+    #[test]
+    fn metadata_only_change_keeps_the_draft_and_allows_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "old").unwrap();
+        let mut app = test_app();
+        app.open_file_path(path.clone());
+        app.editor.buffer.insert_text("local ");
+        app.new_document_now();
+        std::fs::write(&path, "old").unwrap();
+        assert!(app.mount_tab(0));
+        assert!(!app.active_session().unwrap().external_conflict);
+        assert!(app.auto_save_active_if_eligible());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "local old");
+    }
+
+    #[test]
     fn inactive_file_with_same_timestamp_keeps_disk_changes() {
         let dir = std::env::temp_dir().join(format!("vellir-stamp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4121,7 +3448,7 @@ mod tests {
         std::fs::write(&path, "原文").unwrap();
         let mut app = test_app();
         assert!(app.open_file_path(path.clone()));
-        let (time, _) = app.active_session().unwrap().last_known_stamp.unwrap();
+        let (time, _) = app.active_session().unwrap().last_known_stamp.unwrap().basic;
         app.editor.buffer.insert_text("本地");
         app.new_document_now();
         std::fs::write(&path, "外部更新的正文").unwrap();
@@ -4495,6 +3822,17 @@ mod tests {
         );
     }
 
+    fn await_save(app: &mut VellirApp, index: usize) {
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.tabs.is_dirty(index, &app.editor.buffer) && !app.tabs.get(index).unwrap().session.external_conflict {
+            ctx.frame(&mut screen, app);
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn save_on_tab_switch_saves_dirty_file_backed_tab_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -4513,6 +3851,7 @@ mod tests {
         assert!(app.editor.buffer.is_dirty());
         let tab1_id = app.tabs.get(0).unwrap().id;
         app.switch_tab_by_id(tab1_id);
+        await_save(&mut app, 1);
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), " updatedtwo");
         assert!(!app.tabs.is_dirty(1, &app.editor.buffer));
 
@@ -4522,6 +3861,52 @@ mod tests {
         assert!(app.editor.buffer.is_dirty());
         app.switch_tab_by_id(tab1_id);
         assert!(app.tabs.is_dirty(2, &app.editor.buffer));
+    }
+
+    #[test]
+    fn manual_save_detects_same_stamp_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "old").unwrap();
+        let mut app = test_app();
+        app.open_file_path(path.clone());
+        let stamp = app.active_session().unwrap().last_known_stamp.unwrap();
+        app.editor.buffer.insert_text("local ");
+        std::fs::write(&path, "new").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.basic.0).unwrap();
+        assert_eq!(crate::workspace::read_file_stamp(&path).unwrap().basic, stamp.basic);
+        app.save_bound_document();
+        await_save(&mut app, 0);
+        assert!(matches!(app.pending_action, Some(PendingAction::SaveConflict)));
+        assert!(app.editor.buffer.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restored_tabs_load_on_demand_without_losing_the_active_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = ["first.md", "second.md", "third.md"].map(|name| dir.path().join(name)).into();
+        for path in &paths { std::fs::write(path, "before").unwrap(); }
+        let config = AppConfig {
+            startup_behavior: StartupBehavior::RestoreSession,
+            last_active_file: Some(paths[0].clone()),
+            last_open_files: paths.clone(),
+            ..Default::default()
+        };
+        let mut app = VellirApp::with_config_and_paths(config, Default::default(), vec![]);
+        assert!(app.tabs.get(1).unwrap().buffer(None).is_none());
+        app.editor.buffer.insert_text("local ");
+        std::fs::remove_file(&paths[1]).unwrap();
+        assert!(!app.open_file_path(paths[1].clone()));
+        assert_eq!(app.editor.buffer.text(), "local before");
+        assert_eq!(app.tabs.active_index(), Some(0));
+        std::fs::write(&paths[2], "after").unwrap();
+        assert!(app.mount_tab(2));
+        assert_eq!(app.editor.buffer.text(), "after");
+        assert!(app.mount_tab(0));
+        assert!(app.editor.buffer.undo());
+        assert_eq!(app.editor.buffer.text(), "before");
     }
 
     #[test]
@@ -4621,8 +4006,8 @@ mod tests {
         let stamp = app.active_session().unwrap().last_known_stamp.unwrap();
         app.editor.buffer.insert_text("local ");
         std::fs::write(&path, "new").unwrap();
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.0).unwrap();
-        assert_eq!(crate::workspace::read_file_stamp(&path), Some(stamp));
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.basic.0).unwrap();
+        assert_eq!(crate::workspace::read_file_stamp(&path).unwrap().basic, stamp.basic);
         assert!(!app.auto_save_active_if_eligible());
         assert!(app.active_session().unwrap().external_conflict);
         assert!(app.editor.buffer.is_dirty());
@@ -4675,6 +4060,7 @@ mod tests {
         app.editor.buffer.insert_text("edited ");
         app.navigate(false);
         assert_eq!(app.tabs.active_index(), Some(0));
+        await_save(&mut app, 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited note");
     }
 

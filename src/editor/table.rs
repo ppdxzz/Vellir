@@ -8,7 +8,7 @@ use cpui::{Font, FontSystem, Frame, Rect, Response, StrokeStyle, TextDirection, 
 
 use crate::markdown::{
     InlineSpan, LineKind, TableAlign, TableBlock, TableCell, TableRowKind, looks_like_table_row,
-    pad_table_cells, parse_inline_spans, split_table_cells_with_ranges,
+    parse_inline_spans, split_table_cells_with_ranges,
 };
 
 use super::inline::{adjust_cjk_break, styled_font, wrap_line};
@@ -118,6 +118,7 @@ pub(super) struct TableToolbarButton {
 pub(super) struct TableMetrics {
     pub table_id: usize,
     pub origin_x: f32,
+    pub scroll_x: f32,
     pub total_w: f32,
     pub col_widths: Vec<f32>,
     /// Cumulative left x of each column relative to editor canvas.
@@ -144,6 +145,7 @@ impl TableMetrics {
         let mut metrics = Self {
             table_id,
             origin_x,
+            scroll_x: 0.0,
             total_w: 0.0,
             col_xs: Vec::with_capacity(col_widths.len()),
             col_widths,
@@ -170,12 +172,7 @@ impl TableMetrics {
         if self.col_widths.is_empty() {
             return 0;
         }
-        for (i, (&cx, &cw)) in self.col_xs.iter().zip(&self.col_widths).enumerate() {
-            if local_x < cx + cw {
-                return i;
-            }
-        }
-        self.col_widths.len() - 1
+        self.col_xs.partition_point(|&x| x <= local_x).saturating_sub(1)
     }
 
     pub(super) fn col_strictly_at_x(&self, local_x: f32) -> Option<usize> {
@@ -194,6 +191,22 @@ impl TableMetrics {
     }
 
     // 首次排版和列宽变化时，按相同的累加顺序更新列起点和表格总宽。
+    fn max_scroll(&self, viewport: f32) -> f32 {
+        let margin = self.origin_x + self.scroll_x;
+        (self.total_w + margin * 2.0 - viewport).max(0.0)
+    }
+
+    /// Keep one set of viewport-relative coordinates for painting, hit tests,
+    /// range selection, drag handles and input method candidate positioning.
+    pub(super) fn scroll_to(&mut self, offset: f32, viewport: f32) -> bool {
+        let next = offset.clamp(0.0, self.max_scroll(viewport));
+        if (self.scroll_x - next).abs() < 0.01 { return false; }
+        self.origin_x += self.scroll_x - next;
+        self.scroll_x = next;
+        self.update_column_positions();
+        true
+    }
+
     fn update_column_positions(&mut self) {
         self.col_xs.clear();
         let mut x = self.origin_x;
@@ -338,10 +351,9 @@ pub(super) fn measure_single_table(
         } else {
             body_font
         };
-        let mut measured_row = Vec::with_capacity(col_count);
-        for i in 0..col_count {
-            let cell_text = cells.get(i).map(|c| c.text.as_str()).unwrap_or("");
-            let measured = CachedTableCell::measure(fonts, font, cell_text);
+        let mut measured_row = Vec::with_capacity(cells.len().min(col_count));
+        for (i, cell) in cells.iter().take(col_count).enumerate() {
+            let measured = CachedTableCell::measure(fonts, font, &cell.text);
             let w = measured.single_line_w + pad_x * 2.0 + 4.0;
             if w > widths[i] {
                 widths[i] = w;
@@ -518,7 +530,34 @@ fn escape_md_cell_text(text: &str) -> String {
 }
 
 impl EditorView {
-    /// Returns the `TableMetrics` for `table_id` in O(1) slice lookup.
+    pub(super) fn scroll_table_at(&mut self, doc_y: f32, delta: f32) -> bool {
+        let Some(table) = self.table_near_doc_y(doc_y, 0.0) else { return false };
+        if table.max_scroll(self.viewport_size.0) < 0.5 { return false; }
+        self.set_table_scroll(table.table_id, table.scroll_x + delta);
+        true
+    }
+
+    fn set_table_scroll(&mut self, id: usize, offset: f32) {
+        if self.layout.table_metrics[id].scroll_to(offset, self.viewport_size.0) {
+            self.ime_caret_cache = None;
+            self.bump_paint();
+        }
+    }
+
+    pub(super) fn reveal_table_column(&mut self, force: bool) {
+        let cell = (self.mode == EditorMode::LivePreview && !self.layout.table_metrics.is_empty())
+            .then(|| self.active_editing_table_cell().or_else(|| self.active_table_cell())).flatten();
+        let target = cell.map(|c| (c.table_id, c.line_idx, c.col_idx));
+        if !force && self.last_table_focus == target { return; }
+        self.last_table_focus = target;
+        let Some((id, _, col)) = target else { return };
+        let m = &self.layout.table_metrics[id];
+        let Some(&x) = m.col_xs.get(col) else { return };
+        let spare = self.viewport_size.0 - 20.0 - x - m.col_widths[col];
+        let dx = if x < 20.0 { x - 20.0 } else { (-spare).max(0.0) };
+        self.set_table_scroll(id, m.scroll_x + dx);
+    }
+
     pub(super) fn table_metrics(&self, table_id: usize) -> Option<&TableMetrics> {
         self.layout.table_metrics.get(table_id)
     }
@@ -561,7 +600,10 @@ impl EditorView {
                 line_idx,
                 col_idx,
                 role: role.clone(),
-                content_range: cells[col_idx].content_range.clone(),
+                content_range: cells.get(col_idx).map_or_else(|| {
+                    let end = self.layout.line_texts[line_idx].len();
+                    end..end
+                }, |cell| cell.content_range.clone()),
             });
         }
         let cell = self.active_table_cell()?;
@@ -743,7 +785,7 @@ impl EditorView {
         };
         let hit_col = metrics.col_at_x(local_x);
         let Some(cell) = cells.get(hit_col) else {
-            return line_start;
+            return line_start + line_text.len();
         };
         let cell_x = metrics.col_xs[hit_col];
         let col_w = metrics.col_widths[hit_col];
@@ -1042,7 +1084,10 @@ impl EditorView {
         let Some(LineKind::TableRow { cells, .. }) = self.layout.line_kinds.get(line_idx) else {
             return;
         };
+        self.virtual_cell = None;
         let Some(cell) = cells.get(col_idx) else {
+            self.buffer.set_caret(self.buffer.line_content_byte_range(line_idx).end, false);
+            self.virtual_cell = Some((self.buffer.version(), line_idx, col_idx));
             return;
         };
         let line_start = self.buffer.line_content_byte_range(line_idx).start;
@@ -1053,6 +1098,26 @@ impl EditorView {
         } else {
             self.buffer.set_caret(end, false);
         }
+    }
+
+    /// Missing cells share the row-end byte offset. Materialize the visual
+    /// column and insert its initial contents in one undo record.
+    pub(super) fn insert_in_virtual_cell(&mut self, text: &str, caret_back: usize) -> bool {
+        if self.virtual_cell.is_none() || self.table_selection.is_some() || self.buffer.has_selection() {
+            return false;
+        }
+        let Some(cell) = self.active_editing_table_cell() else { return false };
+        let line = cell.line_idx;
+        let col = cell.col_idx;
+        if !matches!(&self.layout.line_kinds[line], LineKind::TableRow { cells, .. } if col >= cells.len()) {
+            return false;
+        }
+        if !text.is_empty() {
+            self.buffer.table_replace_rect(&[line], col, col, text);
+            self.buffer.set_caret(self.buffer.caret().saturating_sub(caret_back), false);
+            self.virtual_cell = None;
+        }
+        true
     }
 
     /// 在一次撤销操作内替换多选单元格，传入空文本时清空选区。
@@ -1130,11 +1195,14 @@ impl EditorView {
         if !looks_like_table_row(&new_str) {
             return false;
         }
-        let mut new_cells = split_table_cells_with_ranges(&new_str);
+        let new_cells = split_table_cells_with_ranges(&new_str);
         if new_cells.is_empty() || new_cells.len() > table.col_count || (edit_line == table.header_line && new_cells.len() != table.col_count) {
             return false;
         }
-        pad_table_cells(&mut new_cells, table.col_count, new_str.len());
+        if new_cells.len() != cells.len() {
+            // Only the first commit to a missing cell changes the row's shape.
+            return false;
+        }
 
         let Some(&row_idx) = self.layout.line_first_row.get(edit_line) else {
             return false;
@@ -1166,7 +1234,9 @@ impl EditorView {
                     let Some(cached) = &row.table_row else {
                         return false;
                     };
-                    next = next.max(cached.cells[col].single_line_w + metrics.pad_x * 2.0 + 4.0);
+                    if let Some(cell) = cached.cells.get(col) {
+                        next = next.max(cell.single_line_w + metrics.pad_x * 2.0 + 4.0);
+                    }
                     if next == *widest {
                         break;
                     }
@@ -1183,7 +1253,9 @@ impl EditorView {
             if fitted != metrics.col_widths {
                 old_widths = Some(std::mem::replace(&mut metrics.col_widths, fitted));
                 metrics.origin_x = table_origin_x_for(metrics.col_widths.iter().sum(), self.layout.content_x, self.layout.content_w, self.layout.viewport_w);
+                let offset = std::mem::take(&mut metrics.scroll_x);
                 metrics.update_column_positions();
+                metrics.scroll_to(offset, self.layout.viewport_w);
             }
         }
 
@@ -1341,9 +1413,11 @@ impl EditorView {
             - if is_last_row { 1.0 } else { 0.0 })
             .max(0.0);
 
+        let first = metrics.col_at_x(0.0);
         for (col_idx, (&col_x_local, &col_w)) in
-            metrics.col_xs.iter().zip(&metrics.col_widths).enumerate()
+            metrics.col_xs.iter().zip(&metrics.col_widths).enumerate().skip(first)
         {
+            if col_x_local >= clip.w { break; }
             let cell_x = clip.x + col_x_local;
             if col_idx > 0 {
                 frame.rect(
@@ -1442,7 +1516,10 @@ impl EditorView {
             )
             .intersect(clip);
 
-            if is_active_cell && let Some(cell) = cell {
+            if is_active_cell {
+                let end = line_text.len();
+                let placeholder = TableCell { text: String::new(), content_range: end..end, slot_range: end..end };
+                let cell = cell.unwrap_or(&placeholder);
                 self.paint_active_table_cell(
                     frame,
                     inner_clip,
@@ -1711,6 +1788,19 @@ impl EditorView {
                 clip,
             );
 
+            let overflow = metrics.max_scroll(clip.w);
+            if overflow > 0.5 {
+                let track = (clip.w - 56.0).max(1.0);
+                let thumb = (track * track / metrics.total_w).clamp(24.0_f32.min(track), track);
+                let y = (table_rect.y + table_rect.h + 3.0).min(clip.y + clip.h - 5.0);
+                if y > table_rect.y && y > clip.y {
+                    let x = clip.x + 28.0;
+                    frame.rounded(Rect::new(x, y, track, 3.0), 1.5, tp.border.alpha(0.6));
+                    frame.rounded(Rect::new(x + (track - thumb) * metrics.scroll_x / overflow, y, thumb, 3.0),
+                        1.5, theme.muted_foreground.alpha(0.65));
+                }
+            }
+
             // 2. Unified rectangular range selection outer border
             if let Some(sel) = table_sel
                 && sel.table_id == table_id
@@ -1913,7 +2003,8 @@ impl EditorView {
 
         let total_w: f32 =
             specs.iter().map(|s| s.1).sum::<f32>() + (specs.len() as f32 - 1.0) * 2.5 + 8.0;
-        let mut x = (metrics.origin_x + metrics.total_w - total_w - 2.0).max(metrics.origin_x);
+        let mut x = (metrics.origin_x + metrics.total_w - total_w - 2.0)
+            .max(metrics.origin_x).clamp(8.0, (self.viewport_size.0 - total_w - 8.0).max(8.0));
         let out = std::array::from_fn(|idx| {
             let (label, w, action, active, enabled) = specs[idx];
             if idx == 3 || idx == 7 {
@@ -2183,7 +2274,7 @@ fn fit_table_widths(mut widths: Vec<f32>, content_w: f32, max_table_w: f32, font
         if floor_sum >= max_target {
             let scale = max_target / sum;
             for w in &mut widths {
-                *w = (*w * scale).max(floor_min);
+                *w = (*w * scale).clamp(floor_min, max_target.max(floor_min));
             }
         } else {
             let surplus_avail = max_target - floor_sum;
@@ -2299,6 +2390,124 @@ mod tests {
                 "col3".to_owned()
             ]])
         );
+    }
+
+    #[test]
+    fn wide_table_keyboard_scroll_hit_test_and_ime_share_columns() {
+        struct App(EditorView);
+        impl cpui::App for App {
+            fn ui(&mut self, ui: &mut Ui<'_>) { self.0.show(ui); }
+            fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) { self.0.paint(frame, rect); }
+        }
+        let doc = format!("{}|\n{}|\n|a|b|", "|列".repeat(12), "|---".repeat(12));
+        let mut app = App(EditorView::new(&doc, Locale::ZhCn));
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut screen = cpui::Offscreen::new(380.0, 460.0, 1.0).unwrap();
+        app.0.request_focus();
+        for _ in 0..3 { ctx.frame(&mut screen, &mut app); }
+        app.0.move_caret_into_cell(2, 1, false);
+        for col in 2..12 {
+            ctx.input.push_key(cpui::Key::Tab);
+            ctx.frame(&mut screen, &mut app);
+            assert_eq!(app.0.active_table_cell().unwrap().col_idx, col);
+            let caret = app.0.ime_caret_cache.as_ref().unwrap().1.unwrap();
+            let metrics = &app.0.layout.table_metrics[0];
+            let x = metrics.col_xs[col];
+            assert!(caret.x >= x && caret.x < x + metrics.col_widths[col]);
+        }
+        let m = &app.0.layout.table_metrics[0];
+        assert!(m.scroll_x > 0.0);
+        let y = m.bottom_y - 12.0;
+        let x = m.col_xs[11] + m.col_widths[11] / 2.0;
+        assert!(x < 380.0);
+        assert_eq!(app.0.table_cell_at_point(x, y).unwrap().col, 11);
+        assert!(app.0.compute_table_toolbar_buttons().unwrap().iter().all(|b| b.rect.x > 0.0 && b.rect.x + b.rect.w < 380.0));
+        ctx.input.preedit = "pin".into();
+        ctx.frame(&mut screen, &mut app);
+        let rect = app.0.ime_caret_cache.as_ref().unwrap().1.unwrap();
+        assert!(rect.x >= 0.0 && rect.x < 380.0);
+        assert_eq!(app.0.buffer.text(), doc);
+        ctx.input.preedit.clear();
+        ctx.input.text.push('文');
+        ctx.frame(&mut screen, &mut app);
+        let cells = split_table_cells_with_ranges(&app.0.buffer.line_text(2));
+        assert_eq!(cells.len(), 12);
+        assert_eq!(cells[11].text, "文");
+        assert!(app.0.buffer.undo());
+        assert_eq!(app.0.buffer.text(), doc);
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.pointer = Some((100.0, y));
+        ctx.input.scroll_x = -1000.0;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.0.layout.table_metrics[0].scroll_x, 0.0);
+    }
+
+    #[test]
+    fn shift_click_virtual_cell_preserves_external_anchor() {
+        struct App(EditorView);
+        impl cpui::App for App {
+            fn ui(&mut self, ui: &mut Ui<'_>) { self.0.show(ui); }
+            fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) { self.0.paint(frame, rect); }
+        }
+        let doc = "before\n\n|1|2|3|4|\n|---|---|---|---|\n|a|b|";
+        let mut app = App(EditorView::new(doc, Locale::En));
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut screen = cpui::Offscreen::new(760., 480., 1.).unwrap();
+        app.0.request_focus();
+        for _ in 0..3 { ctx.frame(&mut screen, &mut app); }
+        let m = &app.0.layout.table_metrics[0];
+        let x = m.col_xs[3] + m.col_widths[3] / 2.;
+        let y = m.bottom_y - 12.;
+        assert_eq!(app.0.table_cell_at_point(x, y).unwrap().col, 3);
+        ctx.input.pointer = Some((x, y));
+        ctx.input.shift = true;
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.0.buffer.selection_range(), 0..doc.len());
+        assert!(app.0.virtual_cell.is_none() && app.0.table_selection.is_none());
+    }
+
+    #[test]
+    fn formatting_materializes_the_selected_virtual_column_once() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let doc = "|1|2|3|4|\n|-|-|-|-|\n|a|b|";
+        for (marker, expected) in [("**", "**文**"), ("*", "*文*"), ("", "[文](https://)")] {
+            let mut ed = EditorView::new(doc, Locale::En);
+            ed.ensure_layout(&fonts, 2.);
+            ed.move_caret_into_cell(2, 3, false);
+            if marker.is_empty() { ed.insert_link(); } else { ed.toggle_inline_wrap(marker); }
+            ed.ensure_layout(&fonts, 2.);
+            assert_eq!(ed.active_table_cell().unwrap().col_idx, 3);
+            assert!(ed.buffer.undo());
+            assert_eq!(ed.buffer.text(), doc);
+            assert!(ed.buffer.redo());
+            ed.buffer.insert_text("文");
+            let cells = split_table_cells_with_ranges(&ed.buffer.line_text(2));
+            assert_eq!(cells.len(), 4);
+            assert!(cells[2].text.is_empty());
+            assert_eq!(cells[3].text, expected);
+        }
+    }
+
+    #[test]
+    fn sparse_table_storage_tracks_real_cells() {
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let doc = format!("{}|\n{}|\n{}", "|X".repeat(200), "|---".repeat(200), "|a|b|\n".repeat(2000));
+        let mut ed = EditorView::new(&doc, Locale::En);
+        ed.ensure_layout(&fonts, 2.0);
+        let mut parsed = 0;
+        for kind in &ed.layout.line_kinds {
+            if let LineKind::TableRow { cells, alignments, .. } = kind {
+                assert!(std::sync::Arc::ptr_eq(alignments, &ed.layout.tables[0].alignments));
+                parsed += cells.len();
+            }
+        }
+        let rendered: usize = ed.layout.rows.iter().filter_map(|r| r.table_row.as_ref()).map(|r| r.cells.len()).sum();
+        assert_eq!((parsed, rendered), (4400, 4200));
     }
 
     #[test]

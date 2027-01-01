@@ -55,7 +55,7 @@ pub fn show_toolbar(
 
     let mut palette_resp = None;
 
-    let mut toolbar = ui
+    let toolbar = ui
         .row()
         .w_fill()
         .h(bar_h)
@@ -65,9 +65,7 @@ pub fn show_toolbar(
         .items_center()
         .bg(theme.background);
     #[cfg(target_os = "macos")]
-    {
-        toolbar = toolbar.drag_window();
-    }
+    let toolbar = toolbar.drag_window();
     toolbar.children(|ui| {
             #[cfg(windows)]
             super::windows_menu::show(ui, props, out);
@@ -460,7 +458,7 @@ mod tests {
             is_active: true,
             is_dirty: false,
             external_conflict: false,
-            word_count: 0,
+            word_count: Some(0),
         }];
         assert_eq!(duplicate_title_parent(&tabs[0], &tabs), None);
         tabs.push(TabItemView {

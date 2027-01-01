@@ -48,11 +48,8 @@ impl DocumentSession {
             .unwrap_or_else(|| locale.strings().untitled_name.to_owned())
     }
 
-    pub fn has_disk_conflict(&self, path: &Path) -> bool {
-        if self.external_conflict {
-            return true;
-        }
-        self.last_known_stamp.is_some() && read_file_stamp(path) != self.last_known_stamp
+    pub fn needs_disk_check(&self, observed: Option<FileStamp>) -> bool {
+        self.external_conflict || self.last_known_stamp != observed
     }
 
     pub fn reset_untitled(&mut self) {
@@ -96,14 +93,21 @@ impl DocumentSession {
     }
 }
 
-/// One open document tab. While active, its `DocumentBuffer` is mounted inside
-/// `EditorView` (`stashed_buffer == None`) so active editing has zero indirection.
+/// The editor holds the mounted buffer exclusively. A deferred tab has never
+/// owned text, so it cannot be dirty or supply a snapshot for another tab.
+#[derive(Debug)]
+enum TabDocument {
+    Deferred,
+    Mounted,
+    Stored(Box<DocumentBuffer>),
+}
+
 #[derive(Debug)]
 pub struct TabSession {
     pub id: u64,
     pub session: DocumentSession,
     pub title_override: Option<String>,
-    pub stashed_buffer: Option<DocumentBuffer>,
+    document: TabDocument,
     pub mode: EditorMode,
     pub scroll_y: f32,
     pub is_guide: bool,
@@ -115,7 +119,7 @@ impl TabSession {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             session: DocumentSession::default(),
             title_override: None,
-            stashed_buffer: None,
+            document: TabDocument::Mounted,
             mode: EditorMode::LivePreview,
             scroll_y: 0.0,
             is_guide: false,
@@ -127,7 +131,7 @@ impl TabSession {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             session: DocumentSession::default(),
             title_override: Some(title),
-            stashed_buffer: None,
+            document: TabDocument::Mounted,
             mode: EditorMode::LivePreview,
             scroll_y: 0.0,
             is_guide: true,
@@ -142,18 +146,34 @@ impl TabSession {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             session,
             title_override: None,
-            stashed_buffer: None,
+            document: TabDocument::Mounted,
             mode: EditorMode::LivePreview,
             scroll_y: 0.0,
             is_guide: false,
         }
     }
 
-    /// 恢复非活动文稿，在构建缓冲区前保留原始换行内容的摘要。
-    pub fn new_stashed_file(path: PathBuf, stamp: Option<FileStamp>, content: &str) -> Self {
-        let mut tab = Self::new_active_file(path, stamp, content);
-        tab.stashed_buffer = Some(DocumentBuffer::new(content));
+    fn deferred(path: PathBuf) -> Self {
+        let mut tab = Self::new_active_untitled();
+        tab.session.bind_file(path, None);
+        tab.document = TabDocument::Deferred;
         tab
+    }
+
+    pub fn buffer<'a>(&'a self, mounted: Option<&'a DocumentBuffer>) -> Option<&'a DocumentBuffer> {
+        match &self.document {
+            TabDocument::Mounted => mounted,
+            TabDocument::Stored(buf) => Some(buf),
+            TabDocument::Deferred => None,
+        }
+    }
+
+    pub fn buffer_mut<'a>(&'a mut self, mounted: &'a mut DocumentBuffer) -> Option<&'a mut DocumentBuffer> {
+        match &mut self.document {
+            TabDocument::Mounted => Some(mounted),
+            TabDocument::Stored(buf) => Some(buf),
+            TabDocument::Deferred => None,
+        }
     }
 
     pub fn display_name(&self, locale: Locale) -> String {
@@ -166,23 +186,7 @@ impl TabSession {
     }
 
     pub fn is_dirty(&self, active_buffer: Option<&DocumentBuffer>) -> bool {
-        if let Some(buf) = active_buffer {
-            buf.is_dirty()
-        } else {
-            self.stashed_buffer
-                .as_ref()
-                .is_some_and(DocumentBuffer::is_dirty)
-        }
-    }
-
-    pub fn word_count(&self, active_buffer: Option<&DocumentBuffer>) -> usize {
-        if let Some(buf) = active_buffer {
-            buf.word_count()
-        } else {
-            self.stashed_buffer
-                .as_ref()
-                .map_or(0, DocumentBuffer::word_count)
-        }
+        self.buffer(active_buffer).is_some_and(DocumentBuffer::is_dirty)
     }
 
     /// True if this tab is a completely empty, untouched untitled draft that can be
@@ -191,7 +195,7 @@ impl TabSession {
         if self.session.file_path.is_some() || self.is_guide {
             return false;
         }
-        let Some(buf) = active_buffer.or(self.stashed_buffer.as_ref()) else {
+        let Some(buf) = self.buffer(active_buffer) else {
             return false;
         };
         !buf.is_dirty() && buf.len_bytes() == 0
@@ -208,7 +212,7 @@ pub struct TabItemView {
     pub is_active: bool,
     pub is_dirty: bool,
     pub external_conflict: bool,
-    pub word_count: usize,
+    pub word_count: Option<usize>,
 }
 
 /// Cache signature for avoiding per-frame `Vec<TabItemView>` allocations during idle/hover/scroll.
@@ -311,7 +315,7 @@ impl TabManager {
 
     pub fn first_dirty_index(&self, active_buffer: &DocumentBuffer, discarded: &[(u64, u64)]) -> Option<usize> {
         self.tabs.iter().enumerate().position(|(i, tab)| {
-            let buffer = if self.active == Some(i) { Some(active_buffer) } else { tab.stashed_buffer.as_ref() };
+            let buffer = tab.buffer((self.active == Some(i)).then_some(active_buffer));
             buffer.is_some_and(|b| b.is_dirty() && !discarded.contains(&(tab.id, b.version())))
         })
     }
@@ -322,6 +326,7 @@ impl TabManager {
     }
 
     pub fn push_active(&mut self, tab: TabSession) -> usize {
+        assert!(self.active.is_none(), "store the mounted buffer before opening a tab");
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active = Some(idx);
@@ -329,25 +334,45 @@ impl TabManager {
         idx
     }
 
-    pub fn push_stashed(&mut self, tab: TabSession) -> usize {
-        debug_assert!(tab.stashed_buffer.is_some());
-        self.tabs.push(tab);
+    pub fn restore_path(&mut self, path: PathBuf) {
+        self.tabs.push(TabSession::deferred(path));
         self.bump_revision();
-        self.tabs.len() - 1
     }
 
-    pub fn take_active_for_stash(&mut self) -> Option<usize> {
-        let idx = self.active.take();
-        if idx.is_some() {
+    /// Load before detaching the current editor. Failed reads leave both tabs intact.
+    pub fn ensure_loaded(&mut self, index: usize) -> std::io::Result<()> {
+        let tab = &mut self.tabs[index];
+        if matches!(tab.document, TabDocument::Deferred) {
+            let path = tab.session.file_path.as_deref().ok_or(std::io::ErrorKind::NotFound)?;
+            let stamp = read_file_stamp(path);
+            let content = crate::workspace::read_document(path)?;
+            tab.session.last_known_stamp = stamp;
+            tab.session.accept_disk_text(&content);
+            tab.document = TabDocument::Stored(Box::new(DocumentBuffer::new(&content)));
             self.bump_revision();
         }
-        idx
+        Ok(())
     }
 
-    pub fn set_active_index(&mut self, idx: Option<usize>) {
-        debug_assert!(idx.is_none_or(|i| i < self.tabs.len()));
-        self.active = idx.filter(|&i| i < self.tabs.len());
+    pub fn store_active(&mut self, (buf, mode, scroll_y): (DocumentBuffer, EditorMode, f32)) {
+        let index = self.active.take().expect("only a mounted document can be stored");
+        let tab = &mut self.tabs[index];
+        tab.document = TabDocument::Stored(Box::new(buf));
+        tab.mode = mode;
+        tab.scroll_y = scroll_y;
         self.bump_revision();
+    }
+
+    pub fn mount(&mut self, index: usize) -> (DocumentBuffer, EditorMode, f32) {
+        debug_assert!(self.active.is_none());
+        let tab = &mut self.tabs[index];
+        let TabDocument::Stored(buf) = std::mem::replace(&mut tab.document, TabDocument::Mounted) else {
+            unreachable!("load document before mount");
+        };
+        let state = (*buf, tab.mode, tab.scroll_y);
+        self.active = Some(index);
+        self.bump_revision();
+        state
     }
 
     /// 返回是否关闭了当前标签、建议激活的下标和需要更新搜索结果的原路径。
@@ -474,11 +499,7 @@ impl TabManager {
             if paths.is_some_and(|changed| !changed.contains(path)) {
                 continue;
             }
-            if self.active == Some(i) {
-                if active_buffer.is_dirty() {
-                    out.insert(path.clone(), active_buffer.text_snapshot());
-                }
-            } else if let Some(ref buf) = tab.stashed_buffer
+            if let Some(buf) = tab.buffer((self.active == Some(i)).then_some(active_buffer))
                 && buf.is_dirty()
             {
                 out.insert(path.clone(), buf.text_snapshot());
@@ -523,7 +544,7 @@ impl TabManager {
                 && let Some(index) = self.active
             {
                 let item = &mut self.cached_views[index];
-                item.word_count = active_buffer.word_count();
+                item.word_count = Some(active_buffer.word_count());
                 item.is_dirty = active_dirty;
                 item.external_conflict = active_conflict;
                 self.cached_views_key = key;
@@ -548,7 +569,7 @@ impl TabManager {
                     is_active,
                     is_dirty: tab.is_dirty(mounted),
                     external_conflict: tab.session.external_conflict,
-                    word_count: tab.word_count(mounted),
+                    word_count: tab.buffer(mounted).map(DocumentBuffer::word_count),
                 });
             }
             self.cached_views_key = key;
@@ -577,7 +598,7 @@ mod tests {
         edited.insert_text("hello");
         assert!(!tab.is_pristine_untitled(Some(&edited)));
 
-        tab.stashed_buffer = Some(empty);
+        tab.document = TabDocument::Stored(Box::new(empty));
         assert!(tab.is_pristine_untitled(None));
 
         tab.is_guide = true;
@@ -602,7 +623,9 @@ mod tests {
         let id1 = t1.id;
         let id2 = t2.id;
         mgr.push_active(t0);
+        mgr.store_active((DocumentBuffer::new("first"), EditorMode::LivePreview, 0.));
         mgr.push_active(t1);
+        mgr.store_active((DocumentBuffer::new("second"), EditorMode::LivePreview, 0.));
         mgr.push_active(t2);
         assert_eq!(mgr.active_index(), Some(2));
         assert_eq!(mgr.ids_other_than(id1), vec![id0, id2]);
@@ -619,7 +642,7 @@ mod tests {
 
         // Remove active tab -> suggests index 0 (id0).
         assert_eq!(mgr.remove_by_id(id2), Some((true, Some(0), None)));
-        mgr.set_active_index(Some(0));
+        assert_eq!(mgr.mount(0).0.text(), "first");
         assert_eq!(mgr.remove_by_id(id0), Some((true, None, None)));
         assert!(mgr.is_empty());
     }

@@ -1550,9 +1550,9 @@ pub fn show_all_tabs_dialog(
                                                     ui.text(sub).text_sm().muted().truncate();
                                                 }
                                                 ui.spacer();
-                                                ui.text(format_tab_words(locale, tab.word_count))
-                                                    .text_sm()
-                                                    .muted();
+                                                if let Some(words) = tab.word_count {
+                                                    ui.text(format_tab_words(locale, words)).text_sm().muted();
+                                                }
                                             });
                                         });
                                         if ui
@@ -2184,7 +2184,7 @@ mod quick_open_tests {
             is_active: false,
             is_dirty: true,
             external_conflict: false,
-            word_count: 1,
+            word_count: Some(1),
         };
         let tabs = [
             TabItemView { id: 2, title: "open.md".to_owned(), file_path: Some(root.join("open.md")), ..draft.clone() },

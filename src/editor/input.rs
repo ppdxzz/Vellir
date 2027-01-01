@@ -14,6 +14,9 @@ use super::{
 
 impl EditorView {
     pub(super) fn active_table_cell(&self) -> Option<ActiveTableCell> {
+        if self.layout.doc_id != self.buffer.doc_id() {
+            return None;
+        }
         let (caret_line, caret_col) = self.buffer.byte_to_line_col(self.buffer.caret());
         let LineKind::TableRow {
             table_id,
@@ -26,6 +29,16 @@ impl EditorView {
         };
         if *role == TableRowKind::Separator || cells.is_empty() {
             return None;
+        }
+        if let Some((version, line, col_idx)) = self.virtual_cell
+            && version == self.buffer.version() && line == caret_line
+            && caret_col == self.layout.line_texts[line].len()
+            && col_idx >= cells.len() && col_idx < self.layout.tables[*table_id].col_count
+        {
+            return Some(ActiveTableCell {
+                table_id: *table_id, line_idx: line, col_idx, role: role.clone(),
+                content_range: caret_col..caret_col,
+            });
         }
         // Find the cell whose slot covers `caret_col`, or the closest cell.
         let mut col_idx = cells.len() - 1;
@@ -53,16 +66,16 @@ impl EditorView {
         let Some(cell) = self.active_table_cell() else {
             return;
         };
-        let Some(table) = self.layout.tables.get(cell.table_id).cloned() else {
+        let Some(table) = self.layout.tables.get(cell.table_id) else {
             return;
         };
         let Some(editable_rows) = self
             .table_metrics(cell.table_id)
-            .map(|m| m.editable_lines.clone())
+            .map(|m| &m.editable_lines)
         else {
             return;
         };
-        let Some(pos) = editable_rows.iter().position(|&l| l == cell.line_idx) else {
+        let Ok(pos) = editable_rows.binary_search(&cell.line_idx) else {
             return;
         };
 
@@ -542,6 +555,16 @@ impl EditorView {
                     }
 
                     self.table_selection = None;
+                    self.virtual_cell = None;
+                    if !extend
+                        && let Some(coord) = cell_coord
+                        && let Some(metrics) = self.table_metrics(coord.table_id)
+                        && let Some(&line) = metrics.editable_lines.get(coord.editable_row)
+                        && let LineKind::TableRow { cells, .. } = &self.layout.line_kinds[line]
+                        && coord.col >= cells.len()
+                    {
+                        self.move_caret_into_cell(line, coord.col, false);
+                    }
                     let byte_idx = self.hit_test(ui.font_system(), local_x, local_y);
                     self.buffer.set_caret(byte_idx, extend);
                     self.pointer_drag = PointerDrag::Selecting {
@@ -695,6 +718,8 @@ impl EditorView {
                     if table_sel.is_some() {
                         edited = self.replace_table_selection_cells(text);
                         self.table_selection = None;
+                    } else if cell_input && self.insert_in_virtual_cell(text, 0) {
+                        edited = true;
                     } else {
                         if cell_input && text.contains('|') {
                             self.buffer.insert_text(&text.replace('|', "\\|"));

@@ -313,8 +313,8 @@ pub fn paint_prepared_mermaid(
     theme: Theme,
 ) {
     match &prepared.diagram {
-        MermaidDiagram::Flowchart { dir, nodes, edges } => {
-            paint_flowchart(frame, rect, clip, *dir, nodes, edges, &prepared.flow_layers, theme);
+        MermaidDiagram::Flowchart { .. } => {
+            paint_flowchart(frame, rect, clip, prepared, theme);
         }
         MermaidDiagram::Sequence {
             participants,
@@ -362,12 +362,11 @@ fn paint_flowchart(
     frame: &mut Frame<'_>,
     rect: Rect,
     clip: Rect,
-    dir: FlowDir,
-    nodes: &[FlowNode],
-    edges: &[FlowEdge],
-    layers: &[usize],
+    prepared: &PreparedMermaid,
     theme: Theme,
 ) {
+    let MermaidDiagram::Flowchart { dir, nodes, edges } = &prepared.diagram else { return };
+    let layers = &prepared.flow_layers;
     if nodes.is_empty() {
         return;
     }

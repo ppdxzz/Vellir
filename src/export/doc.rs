@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pulldown_cmark::{
-    Alignment, CodeBlockKind, CowStr, Event, HeadingLevel, Options as MdOptions, Parser, Tag,
+    Alignment, CodeBlockKind, CowStr, Event, HeadingLevel, Parser, Tag,
     TagEnd,
 };
 
@@ -126,13 +126,7 @@ pub fn parse_export_doc(title: &str, markdown: &str) -> ExportDoc {
     let (frontmatter, body_md) = extract_frontmatter(markdown);
     let preprocessed = preprocess_markdown(body_md);
 
-    let mut options = MdOptions::empty();
-    options.insert(MdOptions::ENABLE_TABLES);
-    options.insert(MdOptions::ENABLE_STRIKETHROUGH);
-    options.insert(MdOptions::ENABLE_TASKLISTS);
-    options.insert(MdOptions::ENABLE_FOOTNOTES);
-    options.insert(MdOptions::ENABLE_MATH);
-
+    let options = crate::markdown::parser_options();
     let events: Vec<Event<'_>> = Parser::new_ext(&preprocessed, options).collect();
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
     let mut headings = Vec::new();
