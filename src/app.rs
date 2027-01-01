@@ -3516,9 +3516,19 @@ mod tests {
             let stamp = app.active_session().unwrap().last_known_stamp.unwrap();
             if dirty { app.editor.buffer.insert_text("local "); }
             app.new_document_now();
-            std::fs::write(&path, "new").unwrap();
-            std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.basic.0).unwrap();
-            assert_eq!(crate::workspace::read_file_stamp(&path).unwrap().basic, stamp.basic);
+            // Windows NTFS 的 ChangeTime 依赖系统时钟刻度（约 15.6ms），极快连续写盘可能落在同一刻度内。
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                std::fs::write(&path, "new").unwrap();
+                std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp.basic.0).unwrap();
+                let next = crate::workspace::read_file_stamp(&path).unwrap();
+                assert_eq!(next.basic, stamp.basic);
+                if next != stamp {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "native file stamp did not advance");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             assert!(app.mount_tab(0));
             assert_eq!(app.editor.buffer.text(), if dirty { "local old" } else { "new" });
             assert_eq!(app.active_session().unwrap().external_conflict, dirty);

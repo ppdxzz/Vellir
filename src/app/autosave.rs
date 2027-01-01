@@ -585,15 +585,24 @@ fn external_replacement_during_handoff_preserves_both_versions() {
     let result = app.auto_save.queued.pop_front().unwrap().prepare();
     let stamp = result.request.stamp.unwrap();
     let other = dir.path().join("other.md");
-    std::fs::write(&other, "new").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&other)
-        .unwrap()
-        .set_modified(stamp.basic.0)
-        .unwrap();
-    std::fs::rename(&other, &path).unwrap();
-    assert_eq!(read_file_stamp(&path).unwrap().basic, stamp.basic);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        std::fs::write(&other, "new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(stamp.basic.0)
+            .unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let next = read_file_stamp(&path).unwrap();
+        assert_eq!(next.basic, stamp.basic);
+        if next != stamp {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "native file stamp did not advance");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(!app.finish_auto_save(result));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     assert!(app.editor.buffer.is_dirty());
