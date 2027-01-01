@@ -1,85 +1,98 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="Vellir" width="80" height="80" />
+<img src="docs/assets/logo.png" alt="" width="80" height="80">
 
 # Vellir
 
-**纯粹写作，轻盈如纸 — 纯 Rust + CPU 渲染的本地 Markdown 编辑器**
+**一款免费开源的本地 Markdown 编辑器，适用于 macOS 和 Windows。**
 
-<p>
-  <a href="https://github.com/ppdxzz/Vellir/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/ppdxzz/Vellir?style=flat&color=3d7afc&label=Release&labelColor=131726"></a>
-  <a href="#下载"><img alt="Platform" src="https://img.shields.io/badge/macOS%20%7C%20Windows-3d7afc?style=flat&label=Platform&labelColor=131726"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/MIT-3d7afc?style=flat&label=License&labelColor=131726"></a>
-</p>
+边写边看排版，在文件夹里整理笔记，离线导出 PDF 或网页。
 
-<p>
-  <b>简体中文</b> · <a href="README.en.md">English</a> · <a href="https://github.com/ppdxzz/Vellir/releases/latest">下载</a> · <a href="CHANGELOG.md">更新日志</a>
-</p>
-
-<br>
+**[下载 Vellir](https://github.com/ppdxzz/Vellir/releases/latest)**　·　[安装说明](#下载安装)　·　[快速上手](#快速上手)　·　[官网](https://vellir.cloud.run/)　·　[English](README.en.md)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
-  <img alt="Vellir" src="docs/assets/preview-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="website/assets/screenshots/night-zh.png">
+  <img src="website/assets/screenshots/journal-zh.png" width="100%" alt="Vellir 中的海岸观察日志，左侧为工作区文件树，正文包含双链、提示块和采样表格">
 </picture>
 
 </div>
 
----
+把一篇 `.md` 文稿或整个笔记文件夹拖进 Vellir，就能开始写作。光标移到粗体、链接等内容时，Markdown 标记会展开，其他段落保持排版。文件保存在原来的位置，随时可以用其他编辑器打开。
 
-**Vellir** 是一款本地优先的桌面 Markdown 编辑器。基于纯 Rust 原生框架 [CPUI](https://github.com/DEEIX-AI/cpui) 直接在 CPU 帧缓冲绘制界面，不嵌入任何浏览器内核或 JavaScript 运行时，力求启动即写、内存轻盈、纯文本永远归你所有。
+## 下载安装
 
-## 特性
+在 **[GitHub Releases](https://github.com/ppdxzz/Vellir/releases)** 的 **Assets** 中选择对应的文件。使用 Mac 时，先打开苹果菜单 →「关于本机」，查看芯片或处理器型号。
 
-- **极致轻盈**：零 WebView / Electron，macOS 安装包仅约 **5 MB**，Windows 提供解压即用的免安装版。
-- **零跳动即时预览**：由单一 `ropey::Rope` 驱动，行内标记仅在光标处展开，随时无损切换源码并保持阅读位置。
-- **原位编辑表格**：点击单元格即可原位编辑（原生支持中文 IME），支持宽表智能换行、多格选区、TSV 互操作与表头悬浮工具栏。
-- **多标签与工作区**：单文稿自动收起标签栏；集可折叠大纲、文件树、跳转历史与覆盖未保存内容的全库检索于一体。
-- **Obsidian 与离线渲染**：原生支持 Frontmatter、Callouts、`[[双链]]`、异步高清贴图（64 MB LRU），内置纯 Rust LaTeX 公式、Mermaid 流程图 / 时序图与常见语言代码高亮。
-- **原生导出与协作安全**：内置纯 Rust 矢量 PDF 引擎（零浏览器依赖，支持纸张/边距、目录页、PDF 书签、跨页重复表头与主题同步）与升级版单文件 HTML（同步主题、内联 Mermaid SVG / MathML 与 Base64 嵌图），搭配应用内导出弹窗；实时监听外改冲突，同目录原子写入并保留 CRLF / LF。
-- **极简主题与双语**：内置 **Paper / Ivory / Vue / Graphite / Vue Dark / Midnight** 六套页面主题与六套独立代码主题，支持浅/深色跟随系统、自定义 `.theme` / `.code-theme` 及中英双语切换。
+| 平台 | 架构与要求 | 下载文件 |
+| --- | --- | --- |
+| **macOS** | Apple 芯片（M 系列），macOS 12+ | `Vellir-v*-macos-arm64.dmg` |
+| **macOS** | Intel 处理器，macOS 12+ | `Vellir-v*-macos-x64.dmg` |
+| **Windows** | x64 免安装版 | `Vellir-v*-windows-x64.zip` |
 
-## 界面预览
+- **macOS**　打开 DMG，将 Vellir 拖入「应用程序」，再从那里启动。
+- **Windows**　解压 ZIP，打开解压后的文件夹，双击 `Vellir.exe`。
+
+每次发布均附带 `SHA256SUMS.txt`，可用于校验下载文件。
+
+## 快速上手
+
+1. **打开文稿。** 在欢迎页选择「新建空白文档」，或点「打开目录 / Vault…」继续使用已有的笔记文件夹或 Obsidian 库。
+2. **试试即时预览。** 输入 `# 今天的计划`，换行后写下 `- [ ] 整理照片`。把光标移开，看看标题和任务列表的样式。
+3. **保存到本地。** 按 <kbd>⌘</kbd> + <kbd>S</kbd>（Windows 用 <kbd>Ctrl</kbd> + <kbd>S</kbd>）选择保存位置。之后可在「偏好设置 → 编辑器」开启自动保存。
+
+> [!TIP]
+> 想先试试表格、公式和图表？在欢迎页点「打开快速上手指南」。里面的示例可以直接编辑，也能另存为自己的笔记。
+
+## 写作与整理
+
+- **找回一段文字**　用大纲跳转到章节，或在整个文件夹中搜索。搜索范围包括已打开文稿里尚未保存的修改。
+- **把笔记连起来**　输入 `[[笔记名]]` 关联其他文稿，直接粘贴截图或拖入图片。图片存放位置和链接格式都可以自定义。
+- **下次接着写**　在「偏好设置 → 通用」选择「恢复上次会话」。它会重新打开工作区和标签页，只记录文件路径，不会备份未保存的正文。
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/preview-paper-guide.png" alt="Paper 浅色主题" width="100%" /><br>
-      <sub>Paper 浅色</sub>
+    <td width="50%" valign="top">
+      <img src="website/assets/screenshots/table-zh.png" alt="在正文中编辑潮位记录表，工具栏显示整列对齐选项">
+      <p><b>直接编辑表格</b><br>点击单元格修改内容，用 Tab 跳到下一格。拖选多格，就能和电子表格互相复制数据。</p>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/preview-dark.png" alt="Graphite 深色主题" width="100%" /><br>
-      <sub>Graphite 深色</sub>
+    <td width="50%" valign="top">
+      <img src="website/assets/screenshots/code-zh.png" alt="深色模式下的 Rust 代码与 Mermaid 流程图">
+      <p><b>写技术文档</b><br>高亮显示代码，按需打开行号与折行。离线查看 LaTeX 公式、Mermaid 流程图和时序图。</p>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="website/assets/screenshots/appearance-zh.png" alt="在外观设置中选择页面和代码主题">
+      <p><b>调整阅读体验</b><br>分别设置浅色、深色和代码主题。调整字号与行距时，直接在当前文稿里预览效果。</p>
+    </td>
+    <td valign="top">
+      <img src="website/assets/screenshots/export-zh.png" alt="导出文稿时选择 PDF 纸张、边距、目录与书签">
+      <p><b>分享写好的文稿</b><br>导出带目录和书签的 PDF，或把正文、图片和图表一起保存为单个 HTML 文件。</p>
     </td>
   </tr>
 </table>
 
-## 下载
-
-前往 **[GitHub Releases](https://github.com/ppdxzz/Vellir/releases/latest)** 下载对应版本（均附 `SHA256SUMS.txt`）：
-
-| 平台 | 架构 / 要求 | 文件 |
-| :--- | :--- | :--- |
-| **macOS** | Apple Silicon（M1–M4，macOS 12+） | `Vellir-v*-macos-arm64.dmg` |
-| **macOS** | Intel（x86_64，macOS 12+） | `Vellir-v*-macos-x64.dmg` |
-| **Windows** | x64 免安装版（解压运行 `Vellir.exe`） | `Vellir-v*-windows-x64.zip` |
-
 <details>
-<summary>首次启动提示安全拦截？</summary>
+<summary><b>常用快捷键 · macOS / Windows</b></summary>
 
-个人开源版本暂未购买商业代码签名证书，首次运行放行一次即可：
-- **macOS**：在访达中右键 `Vellir.app` → **打开**，或在终端执行：
+| 操作 | macOS | Windows |
+| --- | --- | --- |
+| 新建文档 | `⌘ N` | `Ctrl N` |
+| 打开文件夹 | `⌘ ⇧ O` | `Ctrl Shift O` |
+| 快速打开，输入 `#` 查找标题 | `⌘ P` | `Ctrl P` |
+| 工作区搜索 | `⌘ ⇧ G` | `Ctrl Shift G` |
+| 切换即时预览和源码 | `⌘ /` | `Ctrl /` |
+| 偏好设置 | `⌘ ,` | `Ctrl ,` |
+| 导出 PDF | `⌘ ⇧ P` | `Ctrl Shift P` |
+| 导出 HTML | `⌘ ⇧ E` | `Ctrl Shift E` |
 
-```bash
-xattr -cr /Applications/Vellir.app
-```
-
-- **Windows**：若弹出 SmartScreen 提示，点击 **更多信息** → **仍要运行**。
+完整列表见「偏好设置 → 快捷键」。
 
 </details>
 
-## 开源协议
+---
 
-本项目源码基于 [MIT License](LICENSE) 开源。
+<div align="center">
+[反馈问题](https://github.com/ppdxzz/Vellir/issues)　·　[更新日志](CHANGELOG.md)　·　[MIT 许可证](LICENSE)　·　[第三方声明](THIRD-PARTY-NOTICES.txt)
 
-本项目依赖包括 [CPUI](https://github.com/DEEIX-AI/cpui)（Apache License 2.0）在内的第三方开源组件，完整的第三方开源协议与 `NOTICE` 声明见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)，并随 macOS 与 Windows 发布包一并附带。
+</div>

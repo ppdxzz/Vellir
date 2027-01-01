@@ -9,7 +9,8 @@ use crate::ui::NoticeKind;
 use super::inline::build_row_runs;
 use super::table::{TableDragMode, TableHandle, TableRangeSelection};
 use super::{
-    ActiveTableCell, EditorMode, EditorView, LinkTarget, MERMAID_HEADER_H, PointerDrag, VisualRow,
+    ActiveTableCell, CodeBlockMetrics, EditorMode, EditorView, HScrollGeom, HScrollTarget,
+    LinkTarget, MERMAID_HEADER_H, PointerDrag, VisualRow,
 };
 
 impl EditorView {
@@ -325,8 +326,174 @@ impl EditorView {
         self.bump_paint();
     }
 
+    /// 计算代码块底部横向滚动条的本地坐标几何，绘制与点击/拖拽复用同一套公式。
+    pub(super) fn code_block_scrollbar_geom(&self, blk: &CodeBlockMetrics) -> Option<HScrollGeom> {
+        if self.mode != EditorMode::LivePreview
+            || self.typography.code_word_wrap
+            || !blk.has_closing_fence
+        {
+            return None;
+        }
+        let max_scroll = blk.max_scroll_x();
+        if max_scroll <= 0.5 {
+            return None;
+        }
+        let card_x = self.layout.content_x - 10.0;
+        let card_w = self.layout.content_w + 20.0;
+        let card_h = (blk.bottom_y - blk.top_y).max(blk.header_h + 12.0);
+        let track_x = card_x + blk.gutter_w + 14.0;
+        let track_w = (card_w - blk.gutter_w - 28.0).max(24.0);
+        let track_y = blk.top_y - self.scroll_y + card_h - 7.5;
+        let total_w = blk.viewport_w + max_scroll;
+        let thumb_w = (track_w * (blk.viewport_w / total_w)).clamp(28.0_f32.min(track_w), track_w);
+        let sx = self.code_block_scroll_x(blk.open_line);
+        let progress = (sx / max_scroll).clamp(0.0, 1.0);
+        let thumb_x = track_x + (track_w - thumb_w) * progress;
+        Some(HScrollGeom {
+            track_x,
+            track_y,
+            track_w,
+            thumb_x,
+            thumb_w,
+            max_scroll,
+        })
+    }
+
+    /// 计算宽表格底部横向滚动条的本地坐标几何，绘制与点击/拖拽复用同一套公式。
+    pub(super) fn table_scrollbar_geom(
+        &self,
+        metrics: &super::table::TableMetrics,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<HScrollGeom> {
+        if self.mode != EditorMode::LivePreview {
+            return None;
+        }
+        let overflow = metrics.max_scroll(viewport_w);
+        if overflow <= 0.5 {
+            return None;
+        }
+        let track_w = (viewport_w - 56.0).max(24.0);
+        let thumb_w = (track_w * track_w / metrics.total_w).clamp(24.0_f32.min(track_w), track_w);
+        let table_top = metrics.top_y - self.scroll_y;
+        let table_bot = metrics.bottom_y - self.scroll_y;
+        let track_y = (table_bot + 3.0).min(viewport_h - 5.0);
+        if track_y <= table_top || track_y <= 0.0 {
+            return None;
+        }
+        let track_x = 28.0;
+        let thumb_x = track_x + (track_w - thumb_w) * (metrics.scroll_x / overflow).clamp(0.0, 1.0);
+        Some(HScrollGeom {
+            track_x,
+            track_y,
+            track_w,
+            thumb_x,
+            thumb_w,
+            max_scroll: overflow,
+        })
+    }
+
+    pub(super) fn hscroll_geom(&self, target: HScrollTarget, rect: Rect) -> Option<HScrollGeom> {
+        match target {
+            HScrollTarget::CodeBlock { open_line } => {
+                let idx = self
+                    .layout
+                    .code_blocks
+                    .binary_search_by_key(&open_line, |b| b.open_line)
+                    .ok()?;
+                self.code_block_scrollbar_geom(&self.layout.code_blocks[idx])
+            }
+            HScrollTarget::Table { table_id } => {
+                let metrics = self.table_metrics(table_id)?;
+                self.table_scrollbar_geom(metrics, rect.w, rect.h)
+            }
+        }
+    }
+
+    pub(super) fn is_hscroll_active(&self, target: HScrollTarget) -> bool {
+        self.hovered_hscroll.is_some_and(|(t, _)| t == target)
+            || matches!(self.pointer_drag, PointerDrag::HorizontalScroll { target: t, .. } if t == target)
+    }
+
+    pub(super) fn set_hscroll(&mut self, target: HScrollTarget, next: f32) {
+        match target {
+            HScrollTarget::CodeBlock { open_line } => {
+                let Ok(idx) = self
+                    .layout
+                    .code_blocks
+                    .binary_search_by_key(&open_line, |b| b.open_line)
+                else {
+                    return;
+                };
+                let max_sx = self.layout.code_blocks[idx].max_scroll_x();
+                let clamped = next.clamp(0.0, max_sx);
+                let cur = self.code_block_scroll_x(open_line);
+                if (clamped - cur).abs() > 0.01 {
+                    if clamped <= 0.01 {
+                        self.code_scroll_x.remove(&open_line);
+                    } else {
+                        self.code_scroll_x.insert(open_line, clamped);
+                    }
+                    self.bump_paint();
+                }
+            }
+            HScrollTarget::Table { table_id } => {
+                self.set_table_scroll(table_id, next);
+            }
+        }
+    }
+
+    pub(super) fn hscroll_at_pointer(
+        &self,
+        ui: &Ui<'_>,
+        response: &Response,
+    ) -> Option<(HScrollTarget, bool)> {
+        if self.mode != EditorMode::LivePreview {
+            return None;
+        }
+        let (px, py) = ui.pointer()?;
+        let rect = response.rect();
+        let local_x = px - rect.x;
+        let local_y = py - rect.y;
+        let doc_y = local_y + self.scroll_y;
+
+        // 1. 优先命中代码块底部横向滚动条（上下留足点击容差，避免 3.5px 细条难瞄准）。
+        if !self.typography.code_word_wrap
+            && let Some(blk) = self.code_block_at_doc_y(doc_y)
+            && let Some(geom) = self.code_block_scrollbar_geom(blk)
+            && local_x >= geom.track_x - 2.0
+            && local_x <= geom.track_x + geom.track_w + 2.0
+            && local_y >= geom.track_y - 6.0
+            && local_y <= geom.track_y + 9.0
+        {
+            let on_thumb = local_x >= geom.thumb_x - 2.0 && local_x <= geom.thumb_x + geom.thumb_w + 2.0;
+            return Some((HScrollTarget::CodeBlock { open_line: blk.open_line }, on_thumb));
+        }
+
+        // 2. 宽表格底部横向滚动条（包含吸底显示在视口底部的情形）。
+        if let Some(metrics) = self.table_near_doc_y(doc_y, 0.0, 12.0)
+            && let Some(geom) = self.table_scrollbar_geom(metrics, rect.w, rect.h)
+            && local_x >= geom.track_x - 2.0
+            && local_x <= geom.track_x + geom.track_w + 2.0
+            && local_y >= geom.track_y - 6.0
+            && local_y <= geom.track_y + 9.0
+        {
+            let on_thumb = local_x >= geom.thumb_x - 2.0 && local_x <= geom.thumb_x + geom.thumb_w + 2.0;
+            return Some((HScrollTarget::Table { table_id: metrics.table_id }, on_thumb));
+        }
+
+        None
+    }
+
     pub(super) fn handle_pointer(&mut self, ui: &Ui<'_>, response: &Response) {
         let rect = response.rect();
+        if matches!(self.pointer_drag, PointerDrag::HorizontalScroll { .. })
+            && (!response.pressed() || ui.pointer().is_none())
+        {
+            self.pointer_drag = PointerDrag::None;
+            self.bump_paint();
+            return;
+        }
         let Some((px, py)) = ui.pointer() else {
             self.pointer_drag = PointerDrag::None;
             return;
@@ -337,6 +504,7 @@ impl EditorView {
         let over_inline_control = self.hovered_table_action.is_some()
             || self.hovered_table_handle.is_some()
             || self.hovered_copy_fence.is_some()
+            || self.hovered_hscroll.is_some()
             || self.hovered_link.is_some()
             || (self.mode == EditorMode::LivePreview
                 && self.task_checkbox_line_at(local_x, local_y).is_some());
@@ -407,6 +575,26 @@ impl EditorView {
         if response.pressed() {
             match self.pointer_drag {
                 PointerDrag::None => {
+                    // 0. Horizontal scrollbar click & drag (code blocks & wide tables)
+                    if let Some((target, on_thumb)) = self.hovered_hscroll
+                        && let Some(geom) = self.hscroll_geom(target, rect)
+                    {
+                        let grab_offset = if on_thumb {
+                            local_x - geom.thumb_x
+                        } else {
+                            let half = geom.thumb_w * 0.5;
+                            let travel = (geom.track_w - geom.thumb_w).max(1.0);
+                            let ratio = ((local_x - half - geom.track_x) / travel).clamp(0.0, 1.0);
+                            self.set_hscroll(target, ratio * geom.max_scroll);
+                            half
+                        };
+                        self.pointer_drag = PointerDrag::HorizontalScroll {
+                            target,
+                            grab_offset,
+                        };
+                        self.bump_paint();
+                        return;
+                    }
                     // 1. Floating table toolbar clicks
                     if let Some(action) = self.hovered_table_action {
                         self.execute_table_action(action);
@@ -667,6 +855,16 @@ impl EditorView {
                             self.table_selection = Some(next);
                             self.bump_paint();
                         }
+                    }
+                }
+                PointerDrag::HorizontalScroll {
+                    target,
+                    grab_offset,
+                } => {
+                    if let Some(geom) = self.hscroll_geom(target, rect) {
+                        let travel = (geom.track_w - geom.thumb_w).max(1.0);
+                        let ratio = ((local_x - grab_offset - geom.track_x) / travel).clamp(0.0, 1.0);
+                        self.set_hscroll(target, ratio * geom.max_scroll);
                     }
                 }
                 PointerDrag::ConsumedByControl => {

@@ -1,85 +1,99 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="Vellir" width="80" height="80" />
+<img src="docs/assets/logo.png" alt="" width="80" height="80">
 
 # Vellir
 
-**Write Simply, Light as Paper — A Pure-Rust, CPU-Rendered Local Markdown Editor**
+**A free, open-source Markdown editor for macOS and Windows.**
 
-<p>
-  <a href="https://github.com/ppdxzz/Vellir/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/ppdxzz/Vellir?style=flat&color=3d7afc&label=Release&labelColor=131726"></a>
-  <a href="#download"><img alt="Platform" src="https://img.shields.io/badge/macOS%20%7C%20Windows-3d7afc?style=flat&label=Platform&labelColor=131726"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/MIT-3d7afc?style=flat&label=License&labelColor=131726"></a>
-</p>
+See formatting as you write, organize notes in local folders and export PDFs or web pages offline.
 
-<p>
-  <a href="README.md">简体中文</a> · <b>English</b> · <a href="https://github.com/ppdxzz/Vellir/releases/latest">Download</a> · <a href="CHANGELOG.md">Changelog</a>
-</p>
-
-<br>
+**[Download Vellir](https://github.com/ppdxzz/Vellir/releases/latest)**　·　[Installation](#installation)　·　[Quick start](#quick-start)　·　[Website](https://vellir.cloud.run/?lang=en)　·　[简体中文](README.md)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
-  <img alt="Vellir" src="docs/assets/preview-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="website/assets/screenshots/night-en.png">
+  <img src="website/assets/screenshots/journal-en.png" width="100%" alt="A coastal field journal in Vellir with a folder tree, a wikilink, a callout and a survey table">
 </picture>
 
 </div>
 
----
+Drop a `.md` file or an entire folder into Vellir to start writing. Move your cursor into a link or a bold phrase to reveal its Markdown syntax while the rest of the page stays formatted. Your files stay where they are, ready to open in any text editor.
 
-**Vellir** is a local-first desktop Markdown editor built in pure Rust with [CPUI](https://github.com/DEEIX-AI/cpui). It renders directly to a CPU framebuffer with no embedded browser engine or JavaScript runtime—fast to launch, quiet on memory, and keeping every `.md` file purely yours.
+## Installation
 
-## Features
+Choose a file under **Assets** on [GitHub Releases](https://github.com/ppdxzz/Vellir/releases). On a Mac, open the Apple menu and select **About This Mac** to check your chip or processor.
 
-- **Radically Lightweight**: Zero WebView or Electron. ~**5 MB** macOS `.dmg` and portable Windows zip.
-- **Zero-Jump Live Preview**: Backed by a single `ropey::Rope` buffer; inline syntax reveals only at your caret, with lossless Source switching.
-- **In-Place Tables**: Click cells to edit directly (with native CJK IME support), smart wide-table wrapping, rectangular selection, TSV interop, and a floating header bar.
-- **Multi-Tab & Workspace**: Auto-collapsing single-file tabs, collapsible outline, file tree CRUD, jump history, and full-text vault search including unsaved edits.
-- **Obsidian & Offline Engine**: Native Frontmatter, Callouts, `[[wikilinks]]`, async Retina images (64 MB LRU), plus pure-Rust LaTeX math, Mermaid flowcharts / sequence diagrams, and built-in code highlighting.
-- **Native Export & File Safety**: Built-in pure-Rust vector PDF engine (zero browser dependency, with paper/margins, TOC, PDF bookmarks, repeated multi-page table headers, and theme sync) & theme-aware standalone HTML (inline Mermaid SVG, MathML & Base64 images) via an in-app export dialog; live disk conflict protection and atomic writes preserving CRLF / LF.
-- **Themes & Bilingual UI**: 6 built-in page themes (**Paper**, **Ivory**, **Vue**, **Graphite**, **Vue Dark**, **Midnight**) and 6 decoupled code themes, system light/dark auto-switching, custom `.theme` / `.code-theme` support, and English / Simplified Chinese UI.
+| Platform | Requirements | Download |
+| --- | --- | --- |
+| **macOS** | Apple Silicon (M series), macOS 12+ | `Vellir-v*-macos-arm64.dmg` |
+| **macOS** | Intel, macOS 12+ | `Vellir-v*-macos-x64.dmg` |
+| **Windows** | x64, portable | `Vellir-v*-windows-x64.zip` |
 
-## Screenshots
+- **macOS** — Open the DMG, drag Vellir into Applications and launch it from there.
+- **Windows** — Extract the ZIP, open the extracted folder and double-click `Vellir.exe`.
+
+Each release includes `SHA256SUMS.txt` to verify your download.
+
+## Quick start
+
+1. **Open a document.** Choose **New Document** on the welcome screen, or select **Open Folder / Vault…** to work with an existing notes folder or Obsidian vault.
+2. **Try Live Preview.** Type `# Today's plan`, then `- [ ] Sort photos` on the next line. Move the cursor away to see the heading and checkbox.
+3. **Save your note.** Press <kbd>⌘</kbd> + <kbd>S</kbd> on macOS or <kbd>Ctrl</kbd> + <kbd>S</kbd> on Windows to choose a location. You can then enable Auto-Save under **Preferences → Editor**.
+
+> [!TIP]
+> Want to try tables, formulas and diagrams? Choose **Open Quick Start Guide** on the welcome screen. Edit the examples directly and save a copy as your own note.
+
+## Writing and organizing notes
+
+- **Find a passage.** Jump to a section with the outline or search the whole folder, including unsaved edits in open documents.
+- **Connect notes.** Link to another page with `[[Note title]]`, paste a screenshot or drop in a local image. Choose where images are saved and how to link them.
+- **Pick up where you left off.** Choose **Restore Session** under **Preferences → General** to reopen your folder and tabs. Session restore remembers file paths and does not back up unsaved text.
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/preview-paper-guide.png" alt="Paper Light" width="100%" /><br>
-      <sub>Paper Light</sub>
+    <td width="50%" valign="top">
+      <img src="website/assets/screenshots/table-en.png" alt="Editing a tide table with the column alignment toolbar open">
+      <p><b>Edit tables in place</b><br>Click a cell to edit it and press Tab to move to the next one. Drag across cells to copy data to and from a spreadsheet.</p>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/preview-dark.png" alt="Graphite Dark" width="100%" /><br>
-      <sub>Graphite Dark</sub>
+    <td width="50%" valign="top">
+      <img src="website/assets/screenshots/code-en.png" alt="Highlighted Rust code and a Mermaid flowchart in dark mode">
+      <p><b>Write technical notes</b><br>Highlight code, toggle line numbers and wrap long lines. View LaTeX math, Mermaid flowcharts and sequence diagrams offline.</p>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="website/assets/screenshots/appearance-en.png" alt="Choosing page and code themes in Appearance preferences">
+      <p><b>Make reading comfortable</b><br>Choose light, dark and code themes independently. Preview font size and line spacing in your current document.</p>
+    </td>
+    <td valign="top">
+      <img src="website/assets/screenshots/export-en.png" alt="PDF export options for paper size, margins, contents and bookmarks">
+      <p><b>Share your work</b><br>Export a PDF with a table of contents and bookmarks, or share the text, images and diagrams in a single HTML file.</p>
     </td>
   </tr>
 </table>
 
-## Download
-
-Get the latest release from **[GitHub Releases](https://github.com/ppdxzz/Vellir/releases/latest)** (with `SHA256SUMS.txt`):
-
-| Platform | Architecture / Requirement | Artifact |
-| :--- | :--- | :--- |
-| **macOS** | Apple Silicon (M1–M4, macOS 12+) | `Vellir-v*-macos-arm64.dmg` |
-| **macOS** | Intel (x86_64, macOS 12+) | `Vellir-v*-macos-x64.dmg` |
-| **Windows** | x64 Portable (unzip & run `Vellir.exe`) | `Vellir-v*-windows-x64.zip` |
-
 <details>
-<summary>Security warning on first launch?</summary>
+<summary><b>Keyboard shortcuts · macOS / Windows</b></summary>
 
-Indie open-source builds are not commercially notarized/signed yet. Allow it once on first launch:
-- **macOS**: Right-click `Vellir.app` in Finder → **Open**, or run:
+| Action | macOS | Windows |
+| --- | --- | --- |
+| New document | `⌘ N` | `Ctrl N` |
+| Open folder | `⌘ ⇧ O` | `Ctrl Shift O` |
+| Quick Open, then `#` for headings | `⌘ P` | `Ctrl P` |
+| Search workspace | `⌘ ⇧ G` | `Ctrl Shift G` |
+| Toggle Live Preview and Source | `⌘ /` | `Ctrl /` |
+| Preferences | `⌘ ,` | `Ctrl ,` |
+| Export PDF | `⌘ ⇧ P` | `Ctrl Shift P` |
+| Export HTML | `⌘ ⇧ E` | `Ctrl Shift E` |
 
-```bash
-xattr -cr /Applications/Vellir.app
-```
-
-- **Windows**: If SmartScreen appears, click **More info** → **Run anyway**.
+See **Preferences → Shortcuts** for the full list.
 
 </details>
 
-## License
+---
 
-Vellir is licensed under the [MIT License](LICENSE).
+<div align="center">
 
-Vellir incorporates third-party open-source components, including [CPUI](https://github.com/DEEIX-AI/cpui) (Apache License 2.0). Full third-party license texts and `NOTICE` attributions are provided in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and bundled with macOS and Windows release packages.
+[Report an issue](https://github.com/ppdxzz/Vellir/issues)　·　[Changelog](CHANGELOG.md)　·　[MIT License](LICENSE)　·　[Third-party notices](THIRD-PARTY-NOTICES.txt)
+
+</div>

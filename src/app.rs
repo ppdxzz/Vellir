@@ -26,8 +26,10 @@ use crate::images::percent_decode;
 #[cfg(target_os = "macos")]
 use crate::macos_menu::{NativeMenu, NativeMenuState};
 use crate::session::{AppView, TabItemView, TabManager};
+#[cfg(any(target_os = "macos", test))]
+use crate::theme::ThemeKey;
 use crate::theme::{
-    AppearanceMode, BuiltinTheme, CodeBlockStyle, ThemeKey, ThemeRegistry, ThemeSpec,
+    AppearanceMode, BuiltinTheme, CodeBlockStyle, ThemeRegistry, ThemeSpec,
     formal_paper_spec,
 };
 use crate::ui::find_bar::{FindState, show_find_bar};
@@ -42,7 +44,7 @@ use crate::ui::overlays::{
     show_update_dialog,
 };
 use crate::ui::preferences::{
-    PREFERENCES_DIALOG_ID, PreferencesProps, PreferencesState, UpdateStatus,
+    PREFERENCES_DIALOG_ID, PreferencesDecision, PreferencesProps, PreferencesState, UpdateStatus,
     show_preferences_dialog,
 };
 use crate::ui::shell::{
@@ -65,142 +67,130 @@ use crate::workspace::{
 
 const GUIDE_DOC: &str = r#"---
 title: 欢迎使用 Vellir
-author: Vellir
-tags: [rust, markdown, cpui, obsidian]
+tags: [Markdown, 写作, 快速上手]
 ---
 
 # 欢迎使用 Vellir
 
-Vellir 是一款基于 **纯 Rust + CPUI** 构建的现代极简本地 Markdown 编辑器——零 WebView、无 Electron 负担、原生 CPU 渲染。
+打开一个本地 Markdown 文件，或按 `Cmd + Shift + O` 选择整个文件夹。你可以直接编辑这份指南，按 `Cmd + S` 把它存成自己的第一篇笔记。
 
-> [!TIP] 轻快、克制、本地优先
-> 支持 6 套现代极简主题（含 **Vue 翠绿** 与 **Vue Dark 深翠**）以及自定义 `.theme` 主题，点击右上角的调色板或按 `Cmd + ,` 随时切换外观、页宽、行距、专注模式与打字机模式。
+> [!TIP] 试试即时预览
+> 把光标放进 **这段粗体文字**，看看星号如何出现。按 `Cmd + /` 切换到源码，再按一次回到预览。
 
-## 核心亮点
+## 找到下一篇笔记
 
-1. **多标签页 + 增强侧边栏**：支持同窗多文档标签页（`Cmd+T` 新建、`Cmd+W` 关闭、`Cmd+Shift+\` 总览、双击重命名、右键菜单），侧边栏集成了可折叠大纲、文件树增删改与工作区全文搜索（`Cmd+Shift+G`）。
-2. **Typora 式表格原位编辑**：直接点击下方任意单元格就能输入和修改中文；按 `Tab` / `Shift+Tab` 切格，尾格按 `Tab` 自动新增行；表头悬浮条可一键调整对齐与增删行列。
-3. **Obsidian 语法友好 + 高清异步贴图**：
-   - 截屏按 `Cmd + V` 自动存到 `./assets/` 并原位渲染（Retina 高清异步解码 + 64MB LRU 内存上限，兼容 `![](path)` 与 `![[image.png|400]]`）；
-   - 支持 ==荧光笔高亮== 与 [[README|双链跳转]]（按住 `Cmd + 点击` 打开目标文档）；
-   - 外部文件修改自动重载，可与 Obsidian / Git / AI 工具同时打开同一目录。
-4. **常用快捷键**：
-   - `Cmd + T` / `Cmd + W`：新建 / 关闭标签页；`Cmd + Shift + [` / `]` 切换标签页；`Cmd + Shift + \` 查看所有标签页
-   - `Cmd + ,`：打开偏好设置
-   - `Cmd + F` / `Cmd + Option + F`：文内查找 / 查找替换；`Cmd + Shift + G`：工作区全文搜索
-   - `Cmd + P`：切换已打开、最近使用或工作区内的文稿，输入 `#` 跳转到当前文稿的标题
-   - `Cmd + [` / `Cmd + ]`：在跳转位置间后退 / 前进
-   - 从「格式 → 快速插入」添加表格、公式或提示块
-   - `Cmd + Shift + F` / `Cmd + Shift + T`：专注模式 / 打字机模式
-   - `Cmd + Shift + P` / `Cmd + Shift + E`：自研出版级 PDF / 独立 HTML 导出
-   - `Cmd + /` / `Cmd + \`：切换源码模式 / 开关侧边栏
+- 按 `Cmd + P` 快速打开文件。输入 `#`，就能跳到当前文稿中的标题。
+- 按 `Cmd + Shift + G` 搜索工作区，结果包含已打开文件中尚未保存的修改。
+- 用 `Cmd + 点击` 打开 [[README|项目说明]] 这样的双链，按 `Cmd + [` 返回。
+- 粘贴截图或拖入本地图片。在偏好设置的「图像」页选择存放目录和链接格式。
 
----
+## 让写作环境适合自己
 
-## 数学公式与 Mermaid 图表（纯 Rust 离线渲染）
+按 `Cmd + ,` 打开偏好设置。「外观」提供 6 套页面主题和 6 套代码主题，也可以导入 `.theme` 与 `.code-theme` 文件。预览后点「保存」保留修改，或点「取消」还原。
 
-行内公式支持自动排版：$E = mc^2$、$\alpha + \beta \le \pi$、$x_i \in \mathbb{R}$；点击公式即可原位编辑源码。
+- 在「编辑器」中可分别开启自动保存和切换标签页时保存。新文稿需要先手动保存一次。
+- 在「通用」中选择「恢复上次会话」，下次启动时重新打开上次的文件与工作区。
+- 按 `Cmd + Shift + F` 开关专注模式，按 `Cmd + Shift + T` 开关打字机模式。
+
+## 编辑表格
+
+点击一个单元格，用 `Tab` 或 `Shift + Tab` 前后移动。表格上方的 L、C、R 调整整列对齐。拖选多个单元格后，可将数据复制到电子表格。
+
+| 任务 | 快捷键 | 用途 |
+| :--- | :---: | :--- |
+| 文内查找 | Cmd + F | 定位关键词 |
+| 查找替换 | Cmd + Option + F | 批量修改文稿 |
+| 导出 PDF | Cmd + Shift + P | 设置纸张、目录和书签 |
+| 导出 HTML | Cmd + Shift + E | 分享单文件网页 |
+
+## 公式与图表
+
+试着点击行内公式 $E = mc^2$ 或下方的公式，查看原始标记。
 
 $$x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$$
 
 ```mermaid
 flowchart LR
-  A[打开 .md] --> B{Vellir 解析}
-  B -->|即时预览| C(CPUI CPU 渲染)
-  B -->|一键导出| D((HTML / PDF))
+  A[打开笔记] --> B[编辑 Markdown]
+  B --> C[导出 PDF]
+  B --> D[导出 HTML]
 ```
 
-## 表格与待办示例
+## 待办与代码
 
-| 特性 | 实现方式 | 体验亮点 |
-| :--- | :---: | ---: |
-| 渲染引擎 | 纯 Rust + CPUI | ~5MB 单文件，零 WebView |
-| 主题系统 | 4 套极简 + 自定义 `.theme` | 零依赖，秒级无重排切换 |
-| 数学与图表 | 纯 Rust 离线渲染 | 竖排分数 + 矢量 Mermaid |
-
-- [x] 纯 Rust + CPUI 0.4 原生架构与 macOS 中文 IME 支持
-- [x] 多标签页、标签总览、可折叠大纲、文件树管理与工作区全文搜索
-- [x] 现代极简界面、Vue 翠绿主题、专属欢迎页与本地偏好持久化
-- [x] 专注模式、打字机模式、页宽与行距调节、自定义主题支持
-- [x] YAML Frontmatter 标签胶囊、Callouts、LaTeX 公式、Mermaid 图表与 HTML/PDF 导出
-
-### 代码块示例（支持配套色板与右上角一键 Copy）
+- [x] 切换即时预览和源码
+- [ ] 修改表格里的一个单元格
+- [ ] 选择喜欢的代码主题
 
 ```rust
 fn main() {
-    let app = "Vellir";
-    let memory_mb = 30;
-    println!("Hello from {app} — pure Rust, ~{memory_mb}MB RAM, zero WebView!");
+    let editor = "Vellir";
+    println!("Hello, {editor}!");
 }
 ```
 "#;
 
 const GUIDE_DOC_EN: &str = r#"---
 title: Welcome to Vellir
-author: Vellir
-tags: [rust, markdown, cpui, obsidian]
+tags: [Markdown, writing, getting-started]
 ---
 
 # Welcome to Vellir
 
-Vellir is a minimalist, local-first Markdown editor built with **pure Rust + CPUI** — zero WebView, zero Electron overhead, native CPU rendering.
+Open a local Markdown file or press `Cmd + Shift + O` to choose a folder. You can edit this guide and press `Cmd + S` to save it as your first note.
 
-> [!TIP] Fast, focused, local-first
-> Choose from 6 minimalist built-in themes (including **Vue** and **Vue Dark**) or add custom `.theme` files. Click the palette icon or press `Cmd + ,` to adjust appearance, column width, line spacing, Focus mode, and Typewriter mode.
+> [!TIP] Try Live Preview
+> Place the cursor inside **these bold words** to reveal the asterisks. Press `Cmd + /` to see the source, then press it again to return.
 
-## Highlights
+## Find your next note
 
-1. **Multi-Tab & Workspace Sidebar**: Open multiple notes in tabs (`Cmd+T` new, `Cmd+W` close, `Cmd+Shift+\` overview, double-click to rename), paired with a collapsible outline, file tree management, and full-vault search (`Cmd+Shift+G`).
-2. **In-Place Table Editing**: Click any cell below to edit directly with native IME support; press `Tab` / `Shift+Tab` to move between cells (pressing `Tab` in the last cell appends a row); hover the table header for alignment and row/column controls.
-3. **Obsidian-Friendly & Async HD Images**:
-   - Paste screenshots with `Cmd + V` or drag-and-drop images directly into the editor (saved to `./assets/`, Retina async decoding with 64 MB LRU cache, supporting both `![](path)` and `![[image.png|400]]`);
-   - Supports ==highlights== and [[README|wikilinks]] (`Cmd + click` to jump);
-   - Watches external disk changes automatically so you can work alongside Obsidian, Git, or AI tools.
-4. **Key Shortcuts**:
-   - `Cmd + T` / `Cmd + W`: New / close tab; `Cmd + Shift + [` / `]` cycle tabs; `Cmd + Shift + \` all tabs
-   - `Cmd + ,`: Open Preferences
-   - `Cmd + F` / `Cmd + Option + F`: Find / Find & Replace; `Cmd + Shift + G`: Search workspace
-   - `Cmd + P`: Quick Open (type `#` to jump to headings in the current document)
-   - `Cmd + [` / `Cmd + ]`: Navigate back / forward
-   - `Cmd + Shift + F` / `Cmd + Shift + T`: Focus mode / Typewriter mode
-   - `Cmd + Shift + P` / `Cmd + Shift + E`: Pure-Rust PDF / standalone HTML export
-   - `Cmd + /` / `Cmd + \`: Toggle Source mode / toggle sidebar
+- Press `Cmd + P` to open a file. Type `#` to jump to a heading in this note.
+- Press `Cmd + Shift + G` to search the workspace, including unsaved edits in open files.
+- Hold `Cmd` and click a link like [[README|project notes]]. Press `Cmd + [` to go back.
+- Paste a screenshot or drag in a local image. Choose a folder and link format under Images in Preferences.
 
----
+## Set up your workspace
 
-## Offline LaTeX Math & Mermaid Diagrams
+Press `Cmd + ,` to open Preferences. Under Appearance, mix six page themes with six code themes, or import `.theme` and `.code-theme` files. Preview changes, then choose Save to keep them or Cancel to revert.
 
-Inline math renders cleanly: $E = mc^2$, $\alpha + \beta \le \pi$, $x_i \in \mathbb{R}$. Click any equation to edit its source in place.
+- Under Editor, turn on Auto-Save or Save When Switching Tabs independently. Save a new note manually once to give it a file path.
+- Under General, choose Restore Session to reopen your files and workspace on launch.
+- Press `Cmd + Shift + F` for Focus Mode or `Cmd + Shift + T` for Typewriter Mode.
+
+## Edit a table
+
+Click a cell and use `Tab` or `Shift + Tab` to move between cells. L, C and R change alignment for the whole column. Drag to select several cells and copy them into a spreadsheet.
+
+| Action | Shortcut | Use |
+| :--- | :---: | :--- |
+| Find | Cmd + F | Locate a phrase |
+| Replace | Cmd + Option + F | Change repeated text |
+| Export PDF | Cmd + Shift + P | Set paper size, contents and bookmarks |
+| Export HTML | Cmd + Shift + E | Share a single web page |
+
+## Math and diagrams
+
+Click the inline equation $E = mc^2$ or the formula below to see its source.
 
 $$x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$$
 
 ```mermaid
 flowchart LR
-  A[Open .md] --> B{Vellir Engine}
-  B -->|Live Preview| C(CPUI CPU Render)
-  B -->|Export| D((HTML / PDF))
+  A[Open note] --> B[Edit Markdown]
+  B --> C[Export PDF]
+  B --> D[Export HTML]
 ```
 
-## Table & Task List Example
+## Tasks and code
 
-| Feature | Implementation | Benefit |
-| :--- | :---: | ---: |
-| Render Engine | Pure Rust + CPUI | ~5 MB binary, zero WebView |
-| Themes | 4 built-in + `.theme` | Instant switching, zero reflow |
-| Math & Diagrams | Pure Rust offline | Stacked fractions + vector Mermaid |
-
-- [x] Pure Rust + CPUI 0.4 native desktop architecture
-- [x] Multi-tab editing, collapsible outline, file tree & workspace search
-- [x] Focus mode, typewriter mode, column width, line spacing & custom themes
-- [x] YAML frontmatter tags, Callouts, LaTeX math, Mermaid & native PDF/HTML export
-
-### Code Block Example
+- [x] Switch between Live Preview and Source
+- [ ] Edit a table cell
+- [ ] Choose a code theme
 
 ```rust
 fn main() {
-    let app = "Vellir";
-    let memory_mb = 30;
-    println!("Hello from {app} — pure Rust, ~{memory_mb}MB RAM, zero WebView!");
+    let editor = "Vellir";
+    println!("Hello, {editor}!");
 }
 ```
 "#;
@@ -822,64 +812,74 @@ impl VellirApp {
             Command::ZoomIn => {
                 let pct = self.editor.adjust_font_scale(0.1);
                 self.config.font_scale = self.editor.font_scale();
-                self.config.save();
-                self.set_notice(format_zoom_notice(self.config.locale, pct), NoticeKind::Info);
+                self.save_config_if_committed();
+                if !self.config.previewing() {
+                    self.set_notice(format_zoom_notice(self.config.locale, pct), NoticeKind::Info);
+                }
             }
             Command::ZoomOut => {
                 let pct = self.editor.adjust_font_scale(-0.1);
                 self.config.font_scale = self.editor.font_scale();
-                self.config.save();
-                self.set_notice(format_zoom_notice(self.config.locale, pct), NoticeKind::Info);
+                self.save_config_if_committed();
+                if !self.config.previewing() {
+                    self.set_notice(format_zoom_notice(self.config.locale, pct), NoticeKind::Info);
+                }
             }
             Command::ZoomReset => {
                 let pct = self.editor.reset_font_scale();
                 self.config.font_scale = self.editor.font_scale();
-                self.config.save();
-                self.set_notice(format_zoom_notice(self.config.locale, pct), NoticeKind::Info);
+                self.save_config_if_committed();
+                if !self.config.previewing() {
+                    self.set_notice(format_zoom_notice(self.config.locale, pct), NoticeKind::Info);
+                }
             }
             Command::SetColumnWidth(w) => {
                 self.config.typography.column_width = w;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::SetLineSpacing(sp) => {
                 self.config.typography.line_spacing = sp;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::ToggleFocusMode => {
                 self.config.typography.focus_mode = !self.config.typography.focus_mode;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
-                let s = self.config.locale.strings();
-                let msg = if self.config.typography.focus_mode {
-                    s.notice_focus_on
-                } else {
-                    s.notice_focus_off
-                };
-                self.set_notice(msg, NoticeKind::Info);
+                self.save_config_if_committed();
+                if !self.config.previewing() {
+                    let s = self.config.locale.strings();
+                    let msg = if self.config.typography.focus_mode {
+                        s.notice_focus_on
+                    } else {
+                        s.notice_focus_off
+                    };
+                    self.set_notice(msg, NoticeKind::Info);
+                }
             }
             Command::ToggleTypewriterMode => {
                 self.config.typography.typewriter_mode = !self.config.typography.typewriter_mode;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
-                let s = self.config.locale.strings();
-                let msg = if self.config.typography.typewriter_mode {
-                    s.notice_typewriter_on
-                } else {
-                    s.notice_typewriter_off
-                };
-                self.set_notice(msg, NoticeKind::Info);
+                self.save_config_if_committed();
+                if !self.config.previewing() {
+                    let s = self.config.locale.strings();
+                    let msg = if self.config.typography.typewriter_mode {
+                        s.notice_typewriter_on
+                    } else {
+                        s.notice_typewriter_off
+                    };
+                    self.set_notice(msg, NoticeKind::Info);
+                }
             }
 
             // Preferences & Theme
             Command::OpenPreferences => {
-                self.preferences.open(&self.config.image_folder);
+                self.preferences.open(&mut self.config);
             }
             Command::SetAppearance(mode) => {
                 self.config.appearance = mode;
                 ui.set_appearance(mode.to_cpui());
-                self.config.save();
+                self.save_config_if_committed();
                 self.sync_theme(ui);
             }
             Command::SelectTheme(key) => {
@@ -898,7 +898,7 @@ impl VellirApp {
                             ui.set_appearance(AppearanceMode::Light.to_cpui());
                         }
                     }
-                    self.config.save();
+                    self.save_config_if_committed();
                     self.sync_cpui_themes(ui);
                     self.sync_theme(ui);
                 }
@@ -909,23 +909,23 @@ impl VellirApp {
                 } else {
                     self.config.light_code_theme = code_key;
                 }
-                self.config.save();
+                self.save_config_if_committed();
                 self.sync_theme(ui);
             }
             Command::SetCodeBlockStyle(style) => {
                 self.config.typography.code_block_style = style;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::ToggleCodeLineNumbers => {
                 self.config.typography.code_line_numbers = !self.config.typography.code_line_numbers;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::ToggleCodeWordWrap => {
                 self.config.typography.code_word_wrap = !self.config.typography.code_word_wrap;
                 self.editor.set_typography(self.config.typography);
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::ImportThemeDialog => {
                 let dialog = FileDialog::open_file()
@@ -966,42 +966,51 @@ impl VellirApp {
             }
             Command::SetStartupBehavior(behavior) => {
                 self.config.startup_behavior = behavior;
-                self.sync_session_snapshot();
-                self.config.save();
+                if !self.config.previewing() {
+                    self.sync_session_snapshot();
+                    self.config.save();
+                }
             }
             Command::SetAutoSave(enabled) => {
                 self.config.auto_save = enabled;
-                if enabled {
-                    self.schedule_auto_save();
-                } else {
-                    self.auto_save.disable_timer();
+                if !self.config.previewing() {
+                    if enabled {
+                        self.schedule_auto_save();
+                    } else {
+                        self.auto_save.disable_timer();
+                    }
+                    self.config.save();
                 }
-                self.config.save();
             }
             Command::SetSaveOnTabSwitch(enabled) => {
                 self.config.save_on_tab_switch = enabled;
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::SetRecordRecentFiles(enabled) => {
                 self.config.record_recent_files = enabled;
-                self.config.save();
+                self.save_config_if_committed();
             }
             Command::SetImageFolder(raw) => {
                 self.config.image_folder = sanitize_image_folder(&raw);
                 self.preferences.sync_image_folder(&self.config.image_folder);
-                self.editor.set_image_preferences(&self.config.image_folder, self.config.image_link_style);
-                self.config.save();
+                if !self.config.previewing() {
+                    self.editor.set_image_preferences(&self.config.image_folder, self.config.image_link_style);
+                    self.config.save();
+                }
             }
             Command::SetImageLinkStyle(style) => {
                 self.config.image_link_style = style;
-                self.editor
-                    .set_image_preferences(&self.config.image_folder, style);
-                self.config.save();
+                if !self.config.previewing() {
+                    self.editor.set_image_preferences(&self.config.image_folder, style);
+                    self.config.save();
+                }
             }
             Command::SetExportSettings(settings) => {
                 self.config.export = settings.clone();
-                self.export_dialog.settings = settings;
-                self.config.save();
+                if !self.config.previewing() {
+                    self.export_dialog.settings = settings;
+                    self.config.save();
+                }
             }
             Command::OpenConfigFolder => {
                 if let Some(dir) = AppConfig::app_data_dir() {
@@ -1017,7 +1026,12 @@ impl VellirApp {
             }
             Command::ResetPreferences => {
                 self.config.reset_preferences();
-                self.auto_save.disable_timer();
+                if !self.config.previewing() {
+                    self.auto_save.disable_timer();
+                    self.sync_session_snapshot();
+                    self.editor.set_image_preferences(&self.config.image_folder, self.config.image_link_style);
+                    self.export_dialog.settings = self.config.export.clone();
+                }
                 ui.set_locale(self.config.locale.to_cpui());
                 ui.set_appearance(self.config.appearance.to_cpui());
                 self.sync_cpui_themes(ui);
@@ -1025,20 +1039,17 @@ impl VellirApp {
                 self.editor.set_locale(self.config.locale);
                 self.editor.set_typography(self.config.typography);
                 self.editor.set_font_scale(self.config.font_scale);
-                self.editor.set_image_preferences(
-                    &self.config.image_folder,
-                    self.config.image_link_style,
-                );
                 let guide_title = self.config.locale.strings().guide_tab_title;
                 self.tabs.sync_guide_titles(guide_title);
-                self.export_dialog.settings = self.config.export.clone();
                 self.preferences.sync_image_folder(&self.config.image_folder);
                 self.theme_rev = self.theme_rev.wrapping_add(1);
-                self.config.save();
-                self.set_notice(
-                    self.config.locale.strings().notice_preferences_reset,
-                    NoticeKind::Success,
-                );
+                if !self.config.previewing() {
+                    self.config.save();
+                    self.set_notice(
+                        self.config.locale.strings().notice_preferences_reset,
+                        NoticeKind::Success,
+                    );
+                }
             }
 
             // Locale & Workspace
@@ -1058,14 +1069,16 @@ impl VellirApp {
             Command::CheckForUpdates => self.start_manual_update_check(ui.waker()),
             Command::SetUpdateCheckInterval(interval) => {
                 self.config.update_check = interval;
-                self.config.save();
-                let s = self.config.locale.strings();
-                let msg = match interval {
-                    UpdateCheckInterval::Off => s.notice_auto_check_off,
-                    UpdateCheckInterval::Daily => s.notice_auto_check_daily,
-                    UpdateCheckInterval::Weekly => s.notice_auto_check_weekly,
-                };
-                self.set_notice(msg, NoticeKind::Info);
+                self.save_config_if_committed();
+                if !self.config.previewing() {
+                    let s = self.config.locale.strings();
+                    let msg = match interval {
+                        UpdateCheckInterval::Off => s.notice_auto_check_off,
+                        UpdateCheckInterval::Daily => s.notice_auto_check_daily,
+                        UpdateCheckInterval::Weekly => s.notice_auto_check_weekly,
+                    };
+                    self.set_notice(msg, NoticeKind::Info);
+                }
             }
             Command::JumpToLine(line) => {
                 if self.view == AppView::Editor {
@@ -1767,6 +1780,90 @@ impl VellirApp {
         }
     }
 
+    fn save_config_if_committed(&self) {
+        if !self.config.previewing() {
+            self.config.save();
+        }
+    }
+
+    /// 偏好设置点击「保存」时一次性落盘并应用延迟副作用，无实际改动则不写盘。
+    fn save_preferences(&mut self) {
+        let Some(snapshot) = self.preferences.take_snapshot(&mut self.config) else {
+            return;
+        };
+        if self.preferences.image_folder_draft != self.config.image_folder {
+            self.config.image_folder = sanitize_image_folder(&self.preferences.image_folder_draft);
+            self.preferences.sync_image_folder(&self.config.image_folder);
+        }
+
+        if snapshot.matches_config(&self.config, &self.config.image_folder) {
+            return;
+        }
+        if self.config.startup_behavior != snapshot.startup_behavior {
+            self.sync_session_snapshot();
+        }
+        if self.config.auto_save != snapshot.auto_save {
+            if self.config.auto_save {
+                self.schedule_auto_save();
+            } else {
+                self.auto_save.disable_timer();
+            }
+        }
+        if self.config.image_folder != snapshot.image_folder
+            || self.config.image_link_style != snapshot.image_link_style
+        {
+            self.editor.set_image_preferences(&self.config.image_folder, self.config.image_link_style);
+        }
+        if self.config.export != snapshot.export {
+            self.export_dialog.settings = self.config.export.clone();
+        }
+        self.config.save();
+    }
+
+    /// 偏好设置取消或关闭时按差异回滚到打开前快照，未变动子系统零开销、零写盘。
+    fn cancel_preferences(&mut self, ui: &mut Ui<'_>) {
+        let Some(snapshot) = self.preferences.take_snapshot(&mut self.config) else {
+            return;
+        };
+        let prev = &self.config;
+        let locale_changed = prev.locale_pref != snapshot.locale_pref || prev.locale != snapshot.locale;
+        let appearance_changed = prev.appearance != snapshot.appearance;
+        let cpui_themes_changed =
+            prev.light_theme != snapshot.light_theme || prev.dark_theme != snapshot.dark_theme;
+        let theme_changed = appearance_changed
+            || cpui_themes_changed
+            || prev.light_code_theme != snapshot.light_code_theme
+            || prev.dark_code_theme != snapshot.dark_code_theme;
+        let typography_changed = prev.typography != snapshot.typography;
+        let font_scale_changed = (prev.font_scale - snapshot.font_scale).abs() >= 1e-4;
+
+        self.config.restore_preferences(snapshot);
+        self.preferences.sync_image_folder(&self.config.image_folder);
+
+        if locale_changed {
+            ui.set_locale(self.config.locale.to_cpui());
+            self.editor.set_locale(self.config.locale);
+            let guide_title = self.config.locale.strings().guide_tab_title;
+            self.tabs.sync_guide_titles(guide_title);
+            self.theme_rev = self.theme_rev.wrapping_add(1);
+        }
+        if appearance_changed {
+            ui.set_appearance(self.config.appearance.to_cpui());
+        }
+        if cpui_themes_changed {
+            self.sync_cpui_themes(ui);
+        }
+        if theme_changed {
+            self.sync_theme(ui);
+        }
+        if typography_changed {
+            self.editor.set_typography(self.config.typography);
+        }
+        if font_scale_changed {
+            self.editor.set_font_scale(self.config.font_scale);
+        }
+    }
+
     /// 语言切换时同步菜单、编辑器和指南标题，保持设置页焦点。
     fn apply_locale(&mut self, pref: LocalePreference, ui: &mut Ui<'_>) {
         self.config.set_locale_preference(pref);
@@ -1775,7 +1872,7 @@ impl VellirApp {
         let guide_title = self.config.locale.strings().guide_tab_title;
         self.tabs.sync_guide_titles(guide_title);
         self.theme_rev = self.theme_rev.wrapping_add(1);
-        self.config.save();
+        self.save_config_if_committed();
         if self.active_session().is_some_and(|s| s.external_conflict) {
             self.set_notice(
                 self.config.locale.strings().notice_changed_on_disk,
@@ -1800,7 +1897,7 @@ impl VellirApp {
             if self.editor.buffer.is_dirty() {
                 self.status_notice = None;
             }
-            if self.config.auto_save {
+            if self.config.committed_auto_save() {
                 self.schedule_auto_save();
             }
             if self.find.open {
@@ -1921,6 +2018,11 @@ impl VellirApp {
 
 impl App for VellirApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 退出被未保存文稿拦截时仍有窗口，需连同编辑器、主题和语言一起回滚。
+        if self.open_unsaved_dialog && self.config.previewing() {
+            ui.close_dialog(PREFERENCES_DIALOG_ID);
+            self.cancel_preferences(ui);
+        }
         self.sync_theme(ui);
 
         self.watcher.ensure_started(ui.waker());
@@ -2017,6 +2119,7 @@ impl App for VellirApp {
         let mut conflict_decision = ConflictDecision::None;
         let mut export_decision = ExportDialogDecision::None;
         let mut export_complete_decision = ExportCompleteDecision::None;
+        let mut preferences_decision = PreferencesDecision::None;
         let mut update_decision = UpdateDialogDecision::None;
         let mut path_prompt_submit = None;
         let mut delete_confirmed = None;
@@ -2036,6 +2139,7 @@ impl App for VellirApp {
             ("", "")
         };
 
+        let scrolled_before = self.editor.scroll_y > 2.0;
         let mut next_sidebar_width = self.config.sidebar_width;
         let appearance_props = AppearanceDialogProps {
             locale,
@@ -2062,7 +2166,7 @@ impl App for VellirApp {
                         show_sidebar: show_sidebar_now,
                         tabs: tab_views,
                         mode: self.editor.mode,
-                        scrolled: self.editor.scroll_y > 2.0,
+                        scrolled: scrolled_before,
                         appearance: &appearance_props,
                         #[cfg(windows)]
                         can_go_back: !self.back.is_empty(),
@@ -2159,7 +2263,7 @@ impl App for VellirApp {
             });
 
             // Overlays & Modals
-            show_preferences_dialog(
+            preferences_decision = show_preferences_dialog(
                 ui,
                 &mut self.preferences,
                 &PreferencesProps {
@@ -2181,8 +2285,14 @@ impl App for VellirApp {
             export_complete_decision =
                 show_export_complete_dialog(ui, &mut self.export_complete, locale);
             if !confirming && self.update_dialog.trigger && self.preferences.update_status == UpdateStatus::Checking && ui.is_dialog_open(PREFERENCES_DIALOG_ID) {
-                self.preferences.update_status = UpdateStatus::Idle;
-                ui.close_dialog(PREFERENCES_DIALOG_ID);
+                // 等用户保存或取消后再展示更新，避免异步结果丢弃尚未确认的修改。
+                if self.preferences.has_changes(&self.config) {
+                    self.preferences.update_status = UpdateStatus::Available;
+                } else {
+                    self.preferences.update_status = UpdateStatus::Idle;
+                    ui.close_dialog(PREFERENCES_DIALOG_ID);
+                    preferences_decision = PreferencesDecision::Cancel;
+                }
             }
             if !confirming && (!self.update_dialog.trigger || !any_modal_dialog_open(ui)) {
                 update_decision = show_update_dialog(
@@ -2378,6 +2488,12 @@ impl App for VellirApp {
             self.dispatch(cmd, ui);
         }
 
+        match preferences_decision {
+            PreferencesDecision::Save => self.save_preferences(),
+            PreferencesDecision::Cancel => self.cancel_preferences(ui),
+            PreferencesDecision::None => {}
+        }
+
         self.resolve_document_decisions(ui, unsaved_decision, conflict_decision);
 
         // 输入、标签和文件操作都完成后，用最终查询条件与同一时刻的未保存内容发起搜索。
@@ -2401,6 +2517,7 @@ impl App for VellirApp {
             || self.all_tabs.trigger
             || self.path_prompt.trigger
             || self.delete_confirm.trigger
+            || (self.view == AppView::Editor && scrolled_before != (self.editor.scroll_y > 2.0))
             || (self.update_dialog.trigger && !still_confirming && !any_modal_dialog_open(ui))
         {
             ui.request_repaint();
@@ -2474,7 +2591,7 @@ impl App for VellirApp {
             return false;
         }
         self.finish_pending_saves_before_close(None);
-        if self.config.auto_save {
+        if self.config.committed_auto_save() {
             self.auto_save_active_if_eligible();
         }
         if let Some(dirty_idx) = self.tabs.first_dirty_index(&self.editor.buffer, &[]) {
@@ -2483,6 +2600,9 @@ impl App for VellirApp {
             self.open_unsaved_dialog = true;
             false
         } else {
+            if let Some(snapshot) = self.preferences.take_snapshot(&mut self.config) {
+                self.config.restore_preferences(snapshot);
+            }
             self.sync_session_snapshot();
             self.config.save();
             true
@@ -3703,8 +3823,9 @@ mod tests {
                 crate::ui::preferences::PreferencesSection::Shortcuts,
                 crate::ui::preferences::PreferencesSection::Images,
             ] {
+                app.preferences.take_snapshot(&mut app.config);
                 app.preferences.section = section;
-                app.preferences.open(&app.config.image_folder);
+                app.preferences.open(&mut app.config);
                 app.preferences.update_status = UpdateStatus::Failed;
                 ctx.frame(&mut screen, &mut app);
                 ctx.frame(&mut screen, &mut app);
@@ -3718,19 +3839,19 @@ mod tests {
                 assert!(dlg.x0 > 0.0 && dlg.x1 < 680.0 && dlg.y0 > 0.0 && dlg.y1 < 460.0);
                 assert!((dlg.x0 + dlg.x1 - 680.0).abs() < 2.0);
                 // 弹窗负责模态交互，实际的宽面板用两侧控件检查居中和可见范围。
-                let done = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(locale.strings().preferences_done)).and_then(|(_, node)| node.bounds()).unwrap();
-                assert!(done.y0 > 360.0 && done.y1 < 460.0, "{locale:?}/{section:?}: {done:?}");
+                let close = tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(locale.strings().preferences_close)).and_then(|(_, node)| node.bounds()).unwrap();
+                assert!(close.y0 > 360.0 && close.y1 < 460.0, "{locale:?}/{section:?}: {close:?}");
                 let mut bottom = 0.0;
                 for label in locale.strings().preferences_sections {
                     let item = tree.nodes.iter().find(|(_, node)| node.role() == Role::Link && node.label() == Some(label)).and_then(|(_, node)| node.bounds()).expect("分类可见");
-                    assert!(item.x0 > 0.0 && item.x1 < 340.0 && item.y0 >= bottom && item.y1 < done.y0, "{locale:?}/{label}: {item:?}");
-                    assert!(done.x1 < 680.0 && done.x1 - item.x0 > 560.0 && (done.x1 + item.x0 - 680.0).abs() < 16.0);
+                    assert!(item.x0 > 0.0 && item.x1 < 340.0 && item.y0 >= bottom && item.y1 < close.y0, "{locale:?}/{label}: {item:?}");
+                    assert!(close.x1 < 680.0 && close.x1 - item.x0 > 560.0 && (close.x1 + item.x0 - 680.0).abs() < 16.0);
                     bottom = item.y1;
                 }
                 let failure = tree.nodes.iter().find(|(_, node)| node.value().or(node.label()) == Some(locale.strings().notice_update_check_failed)).and_then(|(_, node)| node.bounds());
                 if section == crate::ui::preferences::PreferencesSection::General {
                     let failure = failure.expect("通用页显示更新结果");
-                    assert!(failure.x0 > 176.0 && failure.y1 < done.y0, "{locale:?}: {failure:?}");
+                    assert!(failure.x0 > 176.0 && failure.y1 < close.y0, "{locale:?}: {failure:?}");
                 } else {
                     assert!(failure.is_none());
                 }
@@ -4064,48 +4185,170 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited note");
     }
 
-    /// 分类独立滚动，切换后保留目录草稿，点击完成时应用目录。
+    /// 分类独立滚动；预览态切换分类保留草稿，点「保存」落盘生效，点「取消」或外部遮罩完整回滚（含恢复默认与自动保存隔离）。
     #[test]
-    fn preferences_keep_draft_and_apply_on_done() {
+    fn preferences_preview_save_cancel_scrim_and_autosave_isolation() {
         use crate::ui::preferences::PreferencesSection;
         use cpui::accesskit::Role;
 
+        let click_label = |ctx: &mut cpui::Context, screen: &mut cpui::Offscreen, app: &mut VellirApp, label: &str| {
+            ctx.frame(screen, app);
+            ctx.frame(screen, app);
+            let tree = ctx.accessibility();
+            let bounds = tree.nodes.iter()
+                .find(|(_, node)| node.label() == Some(label) && matches!(node.role(), Role::Link | Role::Button | Role::Switch))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("control `{label}` not found"));
+            ctx.input.pointer = Some((((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(screen, app);
+            ctx.input.pressed = false;
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(screen, app);
+            ctx.input.released = false;
+        };
+
         let mut app = test_app();
         app.config.locale = crate::i18n::Locale::ZhCn;
+        app.config.locale_pref = LocalePreference::ZhCn;
         app.preferences.section = PreferencesSection::Images;
-        app.preferences.open(&app.config.image_folder);
-        app.preferences.image_folder_draft = "media/photos".into();
+        app.preferences.open(&mut app.config);
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
         ctx.frame(&mut screen, &mut app);
         ctx.frame(&mut screen, &mut app);
-        for label in ["快捷键", "通用", "完成"] {
-            if label == "通用" {
-                assert_eq!(app.preferences.section, PreferencesSection::Shortcuts);
-                ctx.input.pointer = Some((340.0, 260.0));
-                ctx.input.scroll = 1200.0;
-            }
-            ctx.frame(&mut screen, &mut app);
-            ctx.frame(&mut screen, &mut app);
+
+        // 未改动时显示「关闭」，不显示「保存 / 取消」
+        {
             let tree = ctx.accessibility();
-            if label == "完成" {
-                let startup = tree.nodes.iter().find(|(_, node)| node.label() == Some("打开欢迎页")).and_then(|(_, node)| node.bounds()).unwrap();
-                let nav = tree.nodes.iter().find(|(_, node)| node.role() == Role::Link && node.label() == Some("通用") && node.aria_current().is_some()).and_then(|(_, node)| node.bounds()).unwrap();
-                assert!(startup.x0 > nav.x1 && startup.y1 > nav.y0 && startup.y0 < nav.y1, "切换后首行应在通用分类右侧可见，首行 {startup:?}，分类 {nav:?}");
-            }
-            let bounds = tree.nodes.iter()
-                .find(|(_, node)| node.label() == Some(label) && matches!(node.role(), Role::Link | Role::Button))
-                .and_then(|(_, node)| node.bounds()).unwrap();
-            ctx.input.pointer = Some((((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32));
-            ctx.input.pressed = true;
-            ctx.input.down = true;
-            ctx.frame(&mut screen, &mut app);
-            ctx.input.down = false;
-            ctx.input.released = true;
-            ctx.frame(&mut screen, &mut app);
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("关闭")));
+            assert!(!tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("保存")));
         }
+
+        // 编辑自定义目录后切换分类并验证独立滚动，随后点击「保存」生效
+        app.preferences.image_folder_draft = "media/photos".into();
+        click_label(&mut ctx, &mut screen, &mut app, "快捷键");
+        assert_eq!(app.preferences.section, PreferencesSection::Shortcuts);
+        assert_eq!(app.config.image_folder, "media/photos");
+        ctx.input.pointer = Some((340.0, 260.0));
+        ctx.input.scroll = 1200.0;
+        click_label(&mut ctx, &mut screen, &mut app, "通用");
+        ctx.input.scroll = 0.0;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        {
+            let tree = ctx.accessibility();
+            let startup = tree.nodes.iter().find(|(_, node)| node.label() == Some("打开欢迎页")).and_then(|(_, node)| node.bounds()).unwrap();
+            let nav = tree.nodes.iter().find(|(_, node)| node.role() == Role::Link && node.label() == Some("通用") && node.aria_current().is_some()).and_then(|(_, node)| node.bounds()).unwrap();
+            assert!(startup.x0 > nav.x1 && startup.y1 > nav.y0 && startup.y0 < nav.y1, "切换后首行应在通用分类右侧可见，首行 {startup:?}，分类 {nav:?}");
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("取消")));
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some("保存")));
+        }
+        click_label(&mut ctx, &mut screen, &mut app, "保存");
+        assert!(!app.config.previewing());
         assert_eq!(app.preferences.section, PreferencesSection::General);
         assert_eq!(app.config.image_folder, "media/photos");
+
+        // 再次打开（常规窗口尺寸下确保「恢复默认…」完全在视口内）：修改字号/自动保存并触发「恢复默认」，点「取消」应完整回到上次保存配置
+        let mut wide = cpui::Offscreen::new(960.0, 680.0, 1.0).unwrap();
+        app.config.font_scale = 1.2;
+        app.editor.set_font_scale(1.2);
+        app.config.auto_save = false;
+        app.preferences.section = PreferencesSection::General;
+        app.preferences.open(&mut app.config);
+        ctx.frame(&mut wide, &mut app);
+        ctx.frame(&mut wide, &mut app);
+
+        // 通过实际开关切换自动保存，确认预览不会提前生效。
+        click_label(&mut ctx, &mut wide, &mut app, "编辑器");
+        click_label(&mut ctx, &mut wide, &mut app, "自动保存");
+        assert!(app.config.auto_save);
+        assert!(!app.config.committed_auto_save());
+        click_label(&mut ctx, &mut wide, &mut app, "通用");
+
+        // 触发恢复默认预览（重置为出厂值），再点底部「取消」应还原回 media/photos 与 1.2 倍字号
+        click_label(&mut ctx, &mut wide, &mut app, "恢复默认…");
+        click_label(&mut ctx, &mut wide, &mut app, "确认重置");
+        assert_eq!(app.config.image_folder, "assets");
+        assert!((app.config.font_scale - 1.0).abs() < 1e-4);
+        assert!(app.config.previewing());
+
+        // 此时预览配置已变化，点击底部「取消」（唯一可见的取消按钮）应完整回滚
+        click_label(&mut ctx, &mut wide, &mut app, "取消");
+        assert!(!app.config.previewing());
+        assert_eq!(app.config.image_folder, "media/photos");
+        assert_eq!(app.preferences.image_folder_draft, "media/photos");
+        assert!((app.config.font_scale - 1.2).abs() < 1e-4);
+        assert!((app.editor.font_scale() - 1.2).abs() < 1e-4);
+        assert!(!app.config.auto_save);
+
+        // 再次打开，在图像页编辑后直接点击外部遮罩，应视为取消并回滚，防止误触覆盖
+        app.preferences.section = PreferencesSection::Images;
+        app.preferences.open(&mut app.config);
+        app.preferences.image_folder_draft = "accidental/path/".into();
+        ctx.input.pointer = None;
+        ctx.frame(&mut wide, &mut app);
+        ctx.frame(&mut wide, &mut app);
+        ctx.input.pointer = Some((4.0, 4.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut wide, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut wide, &mut app);
+        assert!(!app.config.previewing());
+        assert_eq!(app.config.image_folder, "media/photos");
+        assert_eq!(app.preferences.image_folder_draft, "media/photos");
+    }
+
+    #[test]
+    fn preview_survives_background_work_without_changing_save_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.md");
+        std::fs::write(&path, "before").unwrap();
+        let mut app = test_app();
+        app.config.save_on_tab_switch = true;
+        app.config.auto_save = true;
+        app.config.startup_behavior = StartupBehavior::RestoreSession;
+        app.open_file_path(path.clone());
+        app.preferences.open(&mut app.config);
+        app.config.save_on_tab_switch = false;
+        app.config.auto_save = false;
+        app.config.startup_behavior = StartupBehavior::Welcome;
+        app.config.record_recent_files = false;
+        app.editor.buffer.insert_text("edited ");
+        app.sync_document_edits();
+        assert_eq!(app.auto_save.deadlines.len(), 1);
+        let other = dir.path().join("other.md");
+        std::fs::write(&other, "other").unwrap();
+        app.open_file_path(other.clone());
+        assert_eq!(app.config.recent_files[0].path, other);
+        assert_eq!(app.config.last_open_files.len(), 2);
+        await_save(&mut app, 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "edited before");
+    }
+
+    #[test]
+    fn interrupted_quit_rolls_back_editor_preview() {
+        let mut app = test_app();
+        app.new_document_now();
+        app.editor.buffer.insert_text("draft");
+        let original = app.editor.font_scale();
+        app.preferences.open(&mut app.config);
+        app.config.font_scale = 1.3;
+        app.editor.set_font_scale(1.3);
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(900.0, 620.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        assert!(!app.close_requested(Window::MAIN));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.font_scale(), original);
+        assert_eq!(app.config.font_scale, original);
+        assert!(!app.config.previewing());
+        assert!(app.editor.buffer.is_dirty());
     }
 
     /// 从偏好设置手动检查更新时，直接展示结果或切换到新版本弹窗。
@@ -4115,7 +4358,7 @@ mod tests {
         let mut app = test_app();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(680.0, 460.0, 1.0).unwrap();
-        app.preferences.open(&app.config.image_folder);
+        app.preferences.open(&mut app.config);
         ctx.frame(&mut screen, &mut app);
         app.preferences.update_status = UpdateStatus::Checking;
         app.apply_update_result(UpdateCheckResult { manual: true, outcome: Ok(UpdateCheckOutcome::UpToDate) });
@@ -4135,6 +4378,30 @@ mod tests {
         assert!(ctx.accessibility().nodes.iter().any(|(_, node)| node.value().or(node.label()) == Some(app.config.locale.strings().update_available)));
     }
 
+    #[test]
+    fn pending_update_waits_for_preferences_decision() {
+        let mut app = test_app();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(900.0, 620.0, 1.0).unwrap();
+        app.preferences.open(&mut app.config);
+        ctx.frame(&mut screen, &mut app);
+        app.preferences.image_folder_draft = "draft".into();
+        app.preferences.update_status = UpdateStatus::Checking;
+        app.apply_update_result(crate::update::UpdateCheckResult {
+            manual: true,
+            outcome: Ok(UpdateCheckOutcome::UpdateAvailable { latest: "9.9.9".into(), release: None }),
+        });
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.config.previewing());
+        assert_eq!(app.preferences.image_folder_draft, "draft");
+        assert!(app.update_dialog.trigger);
+        ctx.input.push_key(Key::Escape);
+        for _ in 0..3 { ctx.frame(&mut screen, &mut app); }
+        assert!(!app.config.previewing());
+        assert!(!app.update_dialog.trigger);
+        assert_eq!(app.config.image_folder, "assets");
+    }
+
     /// 混合明暗主题时，按名称点击卡片应切换到对应主题，动画结束后停止重绘。
     #[test]
     fn preferences_custom_theme_selection_settles() {
@@ -4145,7 +4412,7 @@ mod tests {
         assert_eq!(app.themes.reload_custom_themes(dir.path()), 2);
         app.config.appearance = AppearanceMode::Light;
         app.preferences.section = crate::ui::preferences::PreferencesSection::Appearance;
-        app.preferences.open(&app.config.image_folder);
+        app.preferences.open(&mut app.config);
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let mut screen = cpui::Offscreen::new(900.0, 640.0, 1.0).unwrap();
         let start = std::time::Instant::now();
@@ -4167,5 +4434,104 @@ mod tests {
         ctx.input.time = Some(start + std::time::Duration::from_secs(2));
         let frame = ctx.frame(&mut screen, &mut app);
         assert!(!frame.repaint && frame.damaged == 0.0);
+    }
+
+    /// 滚动越过顶栏分隔线阈值时，侧边栏与编辑区纵向位置应完全不变（零跳动）。
+    #[test]
+    fn toolbar_hairline_does_not_shift_layout_on_scroll() {
+        let mut app = test_app();
+        app.config.locale = crate::i18n::Locale::ZhCn;
+        app.config.sidebar_visible = true;
+        app.open_guide_now();
+        app.editor.scroll_y = 0.0;
+
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        let top_before = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("大纲"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("sidebar tab visible")
+            .y0;
+
+        app.editor.scroll_y = 24.0;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        let top_after = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("大纲"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("sidebar tab visible")
+            .y0;
+
+        assert!((top_before - top_after).abs() < 1e-3, "sidebar shifted: {top_before} -> {top_after}");
+    }
+
+    #[test]
+    fn dragging_sidebar_uses_actual_width_without_repeated_layout() {
+        let mut app = test_app();
+        app.config.sidebar_visible = true;
+        app.config.sidebar_width = 240.0;
+        app.new_document_now();
+        app.editor.load_text(&"正文 Markdown\n".repeat(1000));
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut screen = cpui::Offscreen::new(960.0, 620.0, 2.0).unwrap();
+        for _ in 0..3 { ctx.frame(&mut screen, &mut app); }
+        assert_eq!(app.editor.measured_layout(), (715.0, 1));
+        ctx.input.pointer = Some((242.0, 310.0));
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((302.0, 310.0));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.config.sidebar_width, 300.0);
+        assert_eq!(app.editor.measured_layout(), (655.0, 2));
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.measured_layout(), (655.0, 2));
+    }
+
+    /// 展开/收起侧边栏的首帧与稳态帧正文像素应完全一致，避免先按旧宽度错位再弹回的左右摇摆。
+    #[test]
+    fn toggling_sidebar_has_zero_sway_between_first_and_second_frame() {
+        let mut app = test_app();
+        app.config.locale = crate::i18n::Locale::ZhCn;
+        app.config.sidebar_visible = true;
+        app.config.sidebar_width = 240.0;
+        app.open_guide_now();
+
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut screen = cpui::Offscreen::new(1200.0, 680.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut app);
+        ctx.frame(&mut screen, &mut app);
+
+        // 收起侧边栏：第 1 帧绘制结果应与第 2 帧完全一致（零左右跳动）
+        app.config.sidebar_visible = false;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.measured_layout().0, 1200.0);
+        let collapsed_f1 = screen.snapshot().pixels.to_vec();
+        ctx.frame(&mut screen, &mut app);
+        let collapsed_f2 = screen.snapshot().pixels.to_vec();
+        let diff_collapse = collapsed_f1.iter().zip(&collapsed_f2).filter(|(a, b)| a != b).count();
+        assert_eq!(diff_collapse, 0, "collapsing sidebar swayed between frame 1 and frame 2 ({diff_collapse} pixels differed)");
+
+        // 重新打开侧边栏：第 1 帧绘制结果同样应与第 2 帧完全一致
+        app.config.sidebar_visible = true;
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.editor.measured_layout().0, 955.0);
+        let expanded_f1 = screen.snapshot().pixels.to_vec();
+        ctx.frame(&mut screen, &mut app);
+        let expanded_f2 = screen.snapshot().pixels.to_vec();
+        let diff_expand = expanded_f1.iter().zip(&expanded_f2).filter(|(a, b)| a != b).count();
+        assert_eq!(diff_expand, 0, "expanding sidebar swayed between frame 1 and frame 2 ({diff_expand} pixels differed)");
     }
 }

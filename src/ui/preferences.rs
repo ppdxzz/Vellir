@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 
-use cpui::{IconName, Key, Place, Scrollbar, Ui};
+use cpui::{IconName, Place, Scrollbar, Ui};
 
 use crate::command::Command;
 use crate::config::{
-    AppConfig, ImageLinkStyle, LocalePreference, StartupBehavior, sanitize_image_folder,
+    AppConfig, ImageLinkStyle, LocalePreference, PreferencesSnapshot, StartupBehavior,
+    sanitize_image_folder,
 };
 use crate::export::{
     ExportDialogSettings, ExportThemeChoice, PageMargins, PaperSize, PostExportAction,
@@ -36,7 +37,15 @@ pub enum UpdateStatus {
     Idle,
     Checking,
     Current,
+    Available,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferencesDecision {
+    None,
+    Save,
+    Cancel,
 }
 
 #[derive(Debug, Default)]
@@ -49,15 +58,29 @@ pub struct PreferencesState {
 }
 
 impl PreferencesState {
-    /// 打开时用已保存目录初始化草稿，保留上次选中的分类。
-    pub fn open(&mut self, current_image_folder: &str) {
-        self.sync_image_folder(current_image_folder);
+    /// 打开时捕获当前配置快照并初始化草稿，保留上次选中的分类；若已打开则不覆盖初始基准。
+    pub fn open(&mut self, config: &mut AppConfig) {
+        if !config.begin_preview() {
+            return;
+        }
+        self.sync_image_folder(&config.image_folder);
         self.update_status = UpdateStatus::Idle;
         self.confirm_reset = false;
         self.trigger = true;
     }
 
-    /// 预设、应用和重置后同步目录输入框。
+    pub fn has_changes(&self, config: &AppConfig) -> bool {
+        config.preview_base.as_ref()
+            .is_some_and(|snap| !snap.matches_config(config, &self.image_folder_draft))
+    }
+
+    pub fn take_snapshot(&mut self, config: &mut AppConfig) -> Option<PreferencesSnapshot> {
+        self.trigger = false;
+        self.confirm_reset = false;
+        config.end_preview()
+    }
+
+    /// 预设、保存和重置后同步目录输入框。
     pub fn sync_image_folder(&mut self, current_image_folder: &str) {
         if self.image_folder_draft != current_image_folder {
             self.image_folder_draft.clear();
@@ -72,13 +95,13 @@ pub struct PreferencesProps<'a> {
     pub active_theme_label: &'a str,
 }
 
-/// 固定侧栏和页头，仅滚动当前分类的设置。
+/// 固定侧栏和页头，仅滚动当前分类的设置；返回本帧的保存或取消决策。
 pub fn show_preferences_dialog(
     ui: &mut Ui<'_>,
     state: &mut PreferencesState,
     props: &PreferencesProps<'_>,
     out: &mut Vec<Command>,
-) {
+) -> PreferencesDecision {
     if std::mem::take(&mut state.trigger) {
         close_other_dialogs(ui, Some(PREFERENCES_DIALOG_ID));
         ui.open_dialog(PREFERENCES_DIALOG_ID);
@@ -88,7 +111,7 @@ pub fn show_preferences_dialog(
     let theme = ui.theme();
     let clear = theme.surface.alpha(0.0);
     let modal = cpui::Theme { surface: clear, border: clear, shadow: clear, ..theme };
-    let done = ui.with_theme(modal, |ui| {
+    let action = ui.with_theme(modal, |ui| {
         ui.dialog(PREFERENCES_DIALOG_ID).children(|ui| {
             // 控件与说明文字只在面板内调色，保留当前主题的强调色和前景色搭配。
             let dark = theme.is_dark();
@@ -110,11 +133,39 @@ pub fn show_preferences_dialog(
         })
     });
 
-    if done == Some(true) {
-        if state.image_folder_draft != props.config.image_folder {
-            out.push(Command::SetImageFolder(state.image_folder_draft.clone()));
+    match action {
+        Some(PreferencesDecision::Save) => {
+            ui.close_dialog(PREFERENCES_DIALOG_ID);
+            PreferencesDecision::Save
         }
-        ui.close_dialog(PREFERENCES_DIALOG_ID);
+        Some(PreferencesDecision::Cancel) => {
+            ui.close_dialog(PREFERENCES_DIALOG_ID);
+            PreferencesDecision::Cancel
+        }
+        _ => {
+            if ui.dialog_dismissed(PREFERENCES_DIALOG_ID)
+                || (props.config.previewing() && !ui.is_dialog_open(PREFERENCES_DIALOG_ID))
+            {
+                PreferencesDecision::Cancel
+            } else {
+                PreferencesDecision::None
+            }
+        }
+    }
+}
+
+/// 将图片目录输入框中的改动同步到当前预览配置，写盘留待用户点击「保存」。
+fn sync_image_folder_preview(state: &mut PreferencesState, current: &str, out: &mut Vec<Command>) {
+    if state.image_folder_draft == current
+        || out.iter().any(|cmd| matches!(cmd, Command::SetImageFolder(_)))
+    {
+        return;
+    }
+    let sanitized = sanitize_image_folder(&state.image_folder_draft);
+    if sanitized != current {
+        out.push(Command::SetImageFolder(sanitized));
+    } else {
+        state.sync_image_folder(current);
     }
 }
 
@@ -215,14 +266,20 @@ fn render_general_section(
                 out.push(Command::SetUpdateCheckInterval(interval));
             }
         });
+        let checking = state.update_status == UpdateStatus::Checking;
         let status = match state.update_status {
-            UpdateStatus::Idle => None,
-            UpdateStatus::Checking => Some(s.notice_checking_updates),
+            UpdateStatus::Idle | UpdateStatus::Checking => None,
             UpdateStatus::Current => Some(s.preferences_up_to_date),
+            UpdateStatus::Available => Some(s.update_available),
             UpdateStatus::Failed => Some(s.notice_update_check_failed),
         };
+        let check_label = if checking {
+            if zh { "检查中…" } else { "Checking…" }
+        } else {
+            s.menu_check_updates.trim_end_matches('…')
+        };
         setting_row(ui, format_args!("Vellir {CURRENT_VERSION}"), status, |ui| {
-            if ui.button(s.menu_check_updates.trim_end_matches('…')).icon(IconName::Refresh).outline().small().w(action_width).disabled(state.update_status == UpdateStatus::Checking).clicked() {
+            if ui.button(check_label).icon(IconName::Refresh).outline().small().w(action_width).disabled(checking).clicked() {
                 state.update_status = UpdateStatus::Checking;
                 out.push(Command::CheckForUpdates);
             }
@@ -285,7 +342,7 @@ fn render_general_section(
                             state.confirm_reset = false;
                         }
                         if ui
-                            .button(if zh { "确认重置" } else { "Confirm" })
+                            .button(if zh { "确认重置" } else { "Reset" })
                             .danger()
                             .small()
                             .clicked()
@@ -347,6 +404,7 @@ fn render_appearance_section(
                         .button("−")
                         .outline()
                         .small()
+                        .aria_label(if zh { "缩小字号" } else { "Zoom Out" })
                         .disabled(zoom_pct <= 80)
                         .clicked()
                     {
@@ -361,6 +419,7 @@ fn render_appearance_section(
                         .button("+")
                         .outline()
                         .small()
+                        .aria_label(if zh { "放大字号" } else { "Zoom In" })
                         .disabled(zoom_pct >= 150)
                         .clicked()
                     {
@@ -705,7 +764,7 @@ fn render_shortcuts_section(ui: &mut Ui<'_>, zh: bool) {
     }
 }
 
-/// 设置图片保存位置和插入语法，切换分类时保留未应用的目录。
+/// 回车、失焦或切换分类时同步路径预览，保存后才改变图片写入位置。
 fn render_images_section(ui: &mut Ui<'_>, state: &mut PreferencesState, config: &AppConfig, zh: bool, out: &mut Vec<Command>) {
     let folder = if zh { "图片保存位置" } else { "Image Folder" };
     setting_group(ui, folder, |ui| {
@@ -717,6 +776,7 @@ fn render_images_section(ui: &mut Ui<'_>, state: &mut PreferencesState, config: 
             ("attachments", "attachments"),
             (".", if zh { "文稿目录" } else { "Same Folder" }),
         ];
+        let mut preset_clicked = false;
         ui.row().w_fill().gap(6).children(|ui| {
             for (folder_val, label) in presets {
                 let active = config.image_folder == folder_val;
@@ -726,32 +786,28 @@ fn render_images_section(ui: &mut Ui<'_>, state: &mut PreferencesState, config: 
                     ui.button(label).outline().w_fill()
                 };
                 if btn.clicked() {
+                    preset_clicked = true;
                     state.sync_image_folder(folder_val);
                     out.push(Command::SetImageFolder(folder_val.to_owned()));
                 }
             }
         });
 
-        // 自定义目录支持回车或完成时应用。
-        let preview = ui.row().w_fill().gap(6).items_center().children(|ui| {
-            let input = ui.text_input(&mut state.image_folder_draft)
-                .icon(IconName::Folder)
-                .aria_label(folder)
-                .placeholder(if zh { "自定义相对目录，例如 media/img" } else { "Custom folder, e.g. media/img" })
-                .w_fill()
-                .response();
-            let enter = input.focused() && ui.input().preedit.is_empty() && ui.take_key(Key::Enter);
-            let preview = if state.image_folder_draft == config.image_folder {
-                Cow::Borrowed(config.image_folder.as_str())
-            } else {
-                Cow::Owned(sanitize_image_folder(&state.image_folder_draft))
-            };
-            let apply = ui.button(if zh { "应用" } else { "Apply" }).outline().w(76).disabled(preview == config.image_folder).clicked();
-            if enter || apply {
-                out.push(Command::SetImageFolder(state.image_folder_draft.clone()));
-            }
-            preview
-        });
+        // 自定义目录和预设共用路径预览。
+        let input = ui.text_input(&mut state.image_folder_draft)
+            .icon(IconName::Folder)
+            .aria_label(folder)
+            .placeholder(if zh { "自定义相对目录，例如 media/img" } else { "Custom folder, e.g. media/img" })
+            .w_fill()
+            .response();
+        let preview = if state.image_folder_draft == config.image_folder {
+            Cow::Borrowed(config.image_folder.as_str())
+        } else {
+            Cow::Owned(sanitize_image_folder(&state.image_folder_draft))
+        };
+        if !preset_clicked && (input.submitted() || input.lost_focus()) {
+            sync_image_folder_preview(state, &config.image_folder, out);
+        }
         ui.row().w_fill().items_center().gap(10).children(|ui| {
             ui.text(if zh { "路径预览" } else { "Preview" }).text_sm().muted();
             let prefix = if preview == "." { "" } else { "./" };
@@ -782,7 +838,14 @@ fn render_images_section(ui: &mut Ui<'_>, state: &mut PreferencesState, config: 
 }
 
 /// 仅显示分类导航，返回当前分类的本地化标题。
-fn render_preferences_sidebar(ui: &mut Ui<'_>, state: &mut PreferencesState, locale: Locale, width: f32, header: i32, background: cpui::Color) -> &'static str {
+fn render_preferences_sidebar(
+    ui: &mut Ui<'_>,
+    state: &mut PreferencesState,
+    locale: Locale,
+    width: f32,
+    header: i32,
+    background: cpui::Color,
+) -> &'static str {
     let s = locale.strings();
     let theme = ui.theme();
     let sidebar = cpui::Theme {
@@ -820,9 +883,10 @@ fn render_preferences_sidebar(ui: &mut Ui<'_>, state: &mut PreferencesState, loc
 }
 
 /// 用居中浮层布局偏好设置，随窗口一起收缩，避免宽屏或窄屏下比例失衡。
-fn render_preferences_panel(ui: &mut Ui<'_>, state: &mut PreferencesState, props: &PreferencesProps<'_>, sidebar_bg: cpui::Color, out: &mut Vec<Command>) -> bool {
+fn render_preferences_panel(ui: &mut Ui<'_>, state: &mut PreferencesState, props: &PreferencesProps<'_>, sidebar_bg: cpui::Color, out: &mut Vec<Command>) -> PreferencesDecision {
     let theme = ui.theme();
     let locale = props.config.locale;
+    let s = locale.strings();
     let zh = locale == Locale::ZhCn;
     let (window_w, window_h) = ui.window_size();
     let max_height = window_h - 52.0;
@@ -833,9 +897,20 @@ fn render_preferences_panel(ui: &mut Ui<'_>, state: &mut PreferencesState, props
     let header = if compact { 54 } else { 64 };
 
     let panel = ui.overlay(Place::Center).size(width, height).flex_row().p(1).bg(theme.background).border(1, theme.border).rounded(15).shadow(38, 14, theme.shadow);
-    let mut done = false;
+    let mut decision = PreferencesDecision::None;
     panel.children(|ui| {
-        let title = render_preferences_sidebar(ui, state, locale, (width * 0.24).round().max(164.0), header, sidebar_bg);
+        let previous_section = state.section;
+        let title = render_preferences_sidebar(
+            ui,
+            state,
+            locale,
+            (width * 0.24).round().max(164.0),
+            header,
+            sidebar_bg,
+        );
+        if previous_section == PreferencesSection::Images && state.section != previous_section {
+            sync_image_folder_preview(state, &props.config.image_folder, out);
+        }
         ui.column().fill().children(|ui| {
             ui.row().w_fill().h(header).px(gutter).items_center().children(|ui| {
                 ui.heading(title).text_size(20).font_semibold();
@@ -855,17 +930,38 @@ fn render_preferences_panel(ui: &mut Ui<'_>, state: &mut PreferencesState, props
                     PreferencesSection::Images => render_images_section(ui, state, props.config, zh, out),
                 });
             });
+            let dirty = state.has_changes(props.config);
             ui.column().w_fill().px(gutter).children(|ui| {
                 ui.separator();
-                ui.row().w_fill().h(if compact { 50 } else { 60 }).gap(10).items_center().children(|ui| {
-                    if state.image_folder_draft != props.config.image_folder {
-                        ui.text(if zh { "点击「完成」保存图片目录。" } else { "Click Done to save the image folder." }).muted().text_sm().truncate().layout_priority(-1.0);
+                ui.row().w_fill().h(if compact { 50 } else { 60 }).gap(8).items_center().children(|ui| {
+                    if dirty {
+                        ui.text(s.preferences_unsaved_hint)
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.foreground.mix(theme.accent, 0.35))
+                            .truncate()
+                            .layout_priority(-1.0);
+                    } else {
+                        ui.text(s.preferences_preview_hint)
+                            .muted()
+                            .text_sm()
+                            .truncate()
+                            .layout_priority(-1.0);
                     }
                     ui.spacer();
-                    done = ui.button(locale.strings().preferences_done).w(84).primary().clicked();
+                    if dirty {
+                        if ui.button(s.btn_cancel).w(84).outline().clicked() {
+                            decision = PreferencesDecision::Cancel;
+                        }
+                        if ui.button(s.btn_save).w(84).primary().clicked() {
+                            decision = PreferencesDecision::Save;
+                        }
+                    } else if ui.button(s.preferences_close).w(84).outline().clicked() {
+                        decision = PreferencesDecision::Cancel;
+                    }
                 });
             });
         });
     });
-    done
+    decision
 }

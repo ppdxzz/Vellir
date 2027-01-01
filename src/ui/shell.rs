@@ -202,10 +202,13 @@ pub fn show_toolbar(
             });
     }
 
-    // Seamless paper canvas when at top; whisper-thin hairline only after scrolling.
-    if in_editor && props.scrolled {
-        ui.separator();
-    }
+    // 始终保留 1px 顶栏底边槽位，滚动越过阈值时仅切换颜色，避免整页和侧边栏上下错位跳动。
+    let hairline = if in_editor && props.scrolled {
+        theme.border
+    } else {
+        theme.background
+    };
+    ui.row().w_fill().h(1).bg(hairline).children(|_| {});
 }
 
 pub fn show_tab_bar(

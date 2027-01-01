@@ -191,7 +191,7 @@ impl TableMetrics {
     }
 
     // 首次排版和列宽变化时，按相同的累加顺序更新列起点和表格总宽。
-    fn max_scroll(&self, viewport: f32) -> f32 {
+    pub(super) fn max_scroll(&self, viewport: f32) -> f32 {
         let margin = self.origin_x + self.scroll_x;
         (self.total_w + margin * 2.0 - viewport).max(0.0)
     }
@@ -531,13 +531,13 @@ fn escape_md_cell_text(text: &str) -> String {
 
 impl EditorView {
     pub(super) fn scroll_table_at(&mut self, doc_y: f32, delta: f32) -> bool {
-        let Some(table) = self.table_near_doc_y(doc_y, 0.0) else { return false };
+        let Some(table) = self.table_near_doc_y(doc_y, 0.0, 0.0) else { return false };
         if table.max_scroll(self.viewport_size.0) < 0.5 { return false; }
         self.set_table_scroll(table.table_id, table.scroll_x + delta);
         true
     }
 
-    fn set_table_scroll(&mut self, id: usize, offset: f32) {
+    pub(super) fn set_table_scroll(&mut self, id: usize, offset: f32) {
         if self.layout.table_metrics[id].scroll_to(offset, self.viewport_size.0) {
             self.ime_caret_cache = None;
             self.bump_paint();
@@ -637,14 +637,14 @@ impl EditorView {
         })
     }
 
-    /// O(log T) binary search for the table covering `doc_y` (with `top_pad` allowance above `top_y`).
-    fn table_near_doc_y(&self, doc_y: f32, top_pad: f32) -> Option<&TableMetrics> {
+    /// Binary search including the handle above or scrollbar below the table.
+    pub(super) fn table_near_doc_y(&self, doc_y: f32, top_pad: f32, bottom_pad: f32) -> Option<&TableMetrics> {
         let idx = self
             .layout
             .table_metrics
-            .partition_point(|m| m.bottom_y < doc_y);
+            .partition_point(|m| m.bottom_y + bottom_pad < doc_y);
         let metrics = self.layout.table_metrics.get(idx)?;
-        if doc_y >= metrics.top_y - top_pad && doc_y <= metrics.bottom_y {
+        if doc_y >= metrics.top_y - top_pad {
             Some(metrics)
         } else {
             None
@@ -708,7 +708,7 @@ impl EditorView {
         let ly = py - rect.y;
         let doc_y = ly + self.scroll_y;
 
-        let metrics = self.table_near_doc_y(doc_y, 12.0)?;
+        let metrics = self.table_near_doc_y(doc_y, 12.0, 0.0)?;
         if metrics.row_count() == 0 || metrics.col_count() == 0 {
             return None;
         }
@@ -757,9 +757,13 @@ impl EditorView {
         let ly = py - rect.y;
         let doc_y = ly + self.scroll_y;
 
-        let metrics = self.table_near_doc_y(doc_y, 12.0)?;
-        if lx >= metrics.origin_x - 20.0 && lx <= metrics.origin_x + metrics.total_w + 4.0 {
-            let er = self.editable_row_at_doc_y(metrics, doc_y).unwrap_or(0);
+        let metrics = self.table_near_doc_y(doc_y, 0.0, 0.0)?;
+        if lx >= metrics.origin_x - 20.0
+            && lx <= metrics.origin_x + metrics.total_w + 4.0
+            && doc_y >= metrics.top_y
+            && doc_y <= metrics.bottom_y
+        {
+            let er = self.editable_row_at_doc_y(metrics, doc_y)?;
             return Some((metrics.table_id, er));
         }
         None
@@ -1788,16 +1792,66 @@ impl EditorView {
                 clip,
             );
 
-            let overflow = metrics.max_scroll(clip.w);
-            if overflow > 0.5 {
-                let track = (clip.w - 56.0).max(1.0);
-                let thumb = (track * track / metrics.total_w).clamp(24.0_f32.min(track), track);
-                let y = (table_rect.y + table_rect.h + 3.0).min(clip.y + clip.h - 5.0);
-                if y > table_rect.y && y > clip.y {
-                    let x = clip.x + 28.0;
-                    frame.rounded(Rect::new(x, y, track, 3.0), 1.5, tp.border.alpha(0.6));
-                    frame.rounded(Rect::new(x + (track - thumb) * metrics.scroll_x / overflow, y, thumb, 3.0),
-                        1.5, theme.muted_foreground.alpha(0.65));
+            if let Some(geom) = self.table_scrollbar_geom(metrics, clip.w, clip.h) {
+                let active = self.is_hscroll_active(super::HScrollTarget::Table { table_id });
+                let bar_h = if active { 4.5 } else { 3.0 };
+                let bar_y = clip.y + geom.track_y - (bar_h - 3.0) * 0.5;
+                let bar_r = bar_h * 0.5;
+                frame.rounded(
+                    Rect::new(clip.x + geom.track_x, bar_y, geom.track_w, bar_h),
+                    bar_r,
+                    tp.border.alpha(if active { 0.78 } else { 0.6 }),
+                );
+                frame.rounded(
+                    Rect::new(clip.x + geom.thumb_x, bar_y, geom.thumb_w, bar_h),
+                    bar_r,
+                    theme.muted_foreground.alpha(if active { 0.90 } else { 0.65 }),
+                );
+            }
+
+            // 1b. Preview affected column(s) when hovering column-scoped toolbar actions (L/C/R or -列).
+            if let Some(action) = self.hovered_table_action
+                && matches!(action, TableAction::Align(_) | TableAction::DeleteCol)
+                && let Some((target_tid, col_idx, _)) = self.toolbar_target()
+                && target_tid == table_id
+            {
+                let (c0, c1) = if let Some(sel) = table_sel
+                    && sel.table_id == table_id
+                {
+                    sel.col_bounds()
+                } else {
+                    (col_idx, col_idx)
+                };
+                if let (Some(&x0), Some(&x1), Some(&w1)) = (
+                    metrics.col_xs.get(c0),
+                    metrics.col_xs.get(c1),
+                    metrics.col_widths.get(c1),
+                ) {
+                    let col_rect = Rect::new(
+                        clip.x + x0,
+                        table_rect.y,
+                        (x1 + w1) - x0,
+                        table_rect.h,
+                    );
+                    let corners = cell_corner_radii(
+                        true,
+                        true,
+                        c0 == 0,
+                        c1 + 1 >= metrics.col_count(),
+                    );
+                    let tint = if matches!(action, TableAction::DeleteCol) {
+                        theme.danger
+                    } else {
+                        theme.accent
+                    };
+                    frame.rounded(col_rect, corners, tint.alpha(0.08));
+                    frame.stroke_rounded(
+                        col_rect,
+                        corners,
+                        StrokeStyle::new(1.25),
+                        tint.alpha(0.45),
+                        clip,
+                    );
                 }
             }
 
@@ -1823,27 +1877,22 @@ impl EditorView {
                 );
             }
 
-            // 3. Subtle row handle on hover (left gutter) and column handle on hover (top edge)
-            if let Some((ht, hr)) = self.hovered_table_row
+            // 3. Row & column selection handles appear only when directly hovering their edge strips.
+            if let Some(TableHandle::Row { table_id: ht, editable_row: hr }) = self.hovered_table_handle
                 && ht == table_id
                 && let Some(&line_idx) = metrics.editable_lines.get(hr)
                 && let Some(&ridx) = self.layout.line_first_row.get(line_idx)
                 && let Some(row) = self.layout.rows.get(ridx)
             {
-                let direct_hover = matches!(
-                    self.hovered_table_handle,
-                    Some(TableHandle::Row { table_id: t, editable_row: r }) if t == table_id && r == hr
-                );
                 let pill_h = (row.height * 0.44).clamp(12.0, 18.0);
-                let pill_w = if direct_hover { 4.5 } else { 3.0 };
+                let pill_w = 4.0;
                 let px = clip.x + metrics.origin_x - 8.0 - pill_w * 0.5;
                 let py = clip.y + row.y - self.scroll_y + (row.height - pill_h) * 0.5;
-                let color = if direct_hover {
-                    theme.accent.alpha(0.85)
-                } else {
-                    theme.muted_foreground.alpha(0.35)
-                };
-                frame.rounded(Rect::new(px, py, pill_w, pill_h), pill_w * 0.5, color);
+                frame.rounded(
+                    Rect::new(px, py, pill_w, pill_h),
+                    pill_w * 0.5,
+                    theme.accent.alpha(0.85),
+                );
             }
 
             if let Some(TableHandle::Col { table_id: ht, col }) = self.hovered_table_handle
@@ -1936,6 +1985,7 @@ impl EditorView {
         let fm = frame.metrics(font);
         let raw_h = fm.ascent + fm.descent;
 
+        let mut hovered_tip: Option<(Rect, &'static str)> = None;
         for btn in buttons {
             let r = Rect::new(
                 clip.x + btn.rect.x,
@@ -1944,6 +1994,9 @@ impl EditorView {
                 btn.rect.h,
             );
             let hovered = self.hovered_table_action == Some(btn.action);
+            if hovered && btn.enabled {
+                hovered_tip = Some((r, table_action_tooltip(btn.action, self.locale)));
+            }
             if btn.active {
                 frame.rounded(r, 4.0, theme.accent.alpha(0.18));
             } else if hovered && btn.enabled {
@@ -1960,6 +2013,33 @@ impl EditorView {
             let tx = r.x + (r.w - w) * 0.5;
             let ty = r.y + (r.h - raw_h) * 0.5 + fm.ascent;
             frame.text(font, (tx, ty), btn.label, color, clip);
+        }
+
+        if let Some((btn_rect, tip)) = hovered_tip {
+            let tip_font = Font::ui(11.0);
+            let tm = frame.metrics(tip_font);
+            let tip_text_w = frame.measure(tip_font, tip);
+            let tip_w = tip_text_w + 14.0;
+            let tip_h = (tm.ascent + tm.descent + 8.0).max(22.0);
+            let tip_x = (btn_rect.x + (btn_rect.w - tip_w) * 0.5)
+                .clamp(clip.x + 8.0, (clip.x + clip.w - tip_w - 8.0).max(clip.x + 8.0));
+            let above_y = bar_rect.y - tip_h - 4.0;
+            let tip_y = if above_y >= clip.y + 2.0 {
+                above_y
+            } else {
+                bar_rect.y + bar_rect.h + 4.0
+            };
+            let tip_rect = Rect::new(tip_x, tip_y, tip_w, tip_h);
+            frame.rounded(tip_rect, 5.0, theme.surface);
+            frame.stroke_rounded(
+                tip_rect,
+                5.0,
+                StrokeStyle::new(1.0),
+                theme.border.alpha(0.9),
+                clip,
+            );
+            let text_y = tip_y + (tip_h - tm.ascent - tm.descent) * 0.5 + tm.ascent;
+            frame.text(tip_font, (tip_x + 7.0, text_y), tip, theme.foreground, clip);
         }
     }
 
@@ -2180,6 +2260,27 @@ impl EditorView {
         }
         self.need_scroll_to_caret = true;
         self.bump_paint();
+    }
+}
+
+fn table_action_tooltip(action: TableAction, locale: crate::i18n::Locale) -> &'static str {
+    let zh = locale == crate::i18n::Locale::ZhCn;
+    match action {
+        TableAction::Align(TableAlign::Left) => {
+            if zh { "整列左对齐（Markdown 按列对齐）" } else { "Align column left (Markdown)" }
+        }
+        TableAction::Align(TableAlign::Center) => {
+            if zh { "整列居中（Markdown 按列对齐）" } else { "Center column (Markdown)" }
+        }
+        TableAction::Align(TableAlign::Right) => {
+            if zh { "整列右对齐（Markdown 按列对齐）" } else { "Align column right (Markdown)" }
+        }
+        TableAction::AddRow => if zh { "在下方插入一行" } else { "Insert row below" },
+        TableAction::DeleteRow => if zh { "删除所选正文行" } else { "Delete selected body row(s)" },
+        TableAction::AddCol => if zh { "在表格末尾添加一列" } else { "Append column" },
+        TableAction::DeleteCol => if zh { "删除所选列" } else { "Delete selected column(s)" },
+        TableAction::CopyTsv => if zh { "复制表格内容（TSV）" } else { "Copy table as TSV" },
+        TableAction::CopyMarkdown => if zh { "复制为 Markdown 源码" } else { "Copy as Markdown" },
     }
 }
 
@@ -2775,5 +2876,113 @@ mod tests {
                 assert_eq!((a.text_x, a.y, a.height, a.baseline), (b.text_x, b.y, b.height, b.baseline));
             }
         }
+    }
+
+    #[test]
+    fn wide_table_scrollbar_works_below_last_row_and_at_viewport_edge() {
+        struct Host(EditorView);
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) { self.0.show(ui); }
+            fn paint(&mut self, _: u32, frame: &mut cpui::Frame<'_>, rect: Rect) {
+                self.0.paint(frame, rect);
+            }
+        }
+        for rows in [1, 40] {
+            let doc = format!("{}|\n{}|\n{}", "|col".repeat(12), "|---".repeat(12), "|a|b|\n".repeat(rows));
+            let mut host = Host(EditorView::new(&doc, Locale::En));
+            let mut ctx = cpui::Context::new(Theme::light());
+            let mut screen = cpui::Offscreen::new(380.0, 400.0, 1.0).unwrap();
+            for _ in 0..3 { ctx.frame(&mut screen, &mut host); }
+            let m = &host.0.layout.table_metrics[0];
+            let geom = host.0.table_scrollbar_geom(m, 380.0, 400.0).unwrap();
+            assert_eq!(geom.track_y > m.bottom_y, rows == 1);
+            let caret = host.0.buffer.caret();
+            let y = geom.track_y + 1.5;
+            ctx.input.pointer = Some((geom.thumb_x + 8.0, y));
+            ctx.frame(&mut screen, &mut host);
+            assert_eq!(host.0.hovered_hscroll, Some((super::super::HScrollTarget::Table { table_id: 0 }, true)));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut host);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some((geom.track_x + geom.track_w, y));
+            ctx.frame(&mut screen, &mut host);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut screen, &mut host);
+            assert!((host.0.layout.table_metrics[0].scroll_x - geom.max_scroll).abs() < 0.1);
+            ctx.input.released = false;
+            ctx.input.pointer = Some((geom.track_x + 4.0, y));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut screen, &mut host);
+            assert_eq!(host.0.layout.table_metrics[0].scroll_x, 0.0);
+            assert_eq!(host.0.buffer.caret(), caret);
+            assert!(host.0.table_selection.is_none());
+        }
+    }
+
+    #[test]
+    fn code_block_scrollbar_supports_hover_drag_and_track_click() {
+        struct Host(EditorView);
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                self.0.show(ui);
+            }
+            fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: Rect) {
+                if tag == crate::editor::EDITOR_AREA_TAG {
+                    self.0.paint(frame, rect);
+                }
+            }
+        }
+
+        let long_code = format!("```java\n{}\n```\n", "GuEndorEndorHeadDao endorHeadDao = BeanManager.getBean(\"guEndor\"); ".repeat(4));
+        let mut host = Host(EditorView::new(&long_code, Locale::ZhCn));
+        host.0.typography.code_word_wrap = false;
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut screen = cpui::Offscreen::new(640.0, 400.0, 1.0).unwrap();
+        ctx.frame(&mut screen, &mut host);
+        ctx.frame(&mut screen, &mut host);
+
+        let geom = host
+            .0
+            .code_block_scrollbar_geom(&host.0.layout.code_blocks[0])
+            .expect("overflowing code block should expose scrollbar geometry");
+        assert_eq!(host.0.code_block_scroll_x(0), 0.0);
+
+        // Hover thumb -> detected on thumb, drag right -> scrolls code block horizontally.
+        ctx.input.pointer = Some((geom.thumb_x + 10.0, geom.track_y + 1.5));
+        ctx.frame(&mut screen, &mut host);
+        assert_eq!(
+            host.0.hovered_hscroll,
+            Some((super::super::HScrollTarget::CodeBlock { open_line: 0 }, true))
+        );
+
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut host);
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((geom.track_x + geom.track_w, geom.track_y + 1.5));
+        ctx.frame(&mut screen, &mut host);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut host);
+        ctx.input.released = false;
+        assert!(
+            host.0.code_block_scroll_x(0) > geom.max_scroll * 0.8,
+            "dragging thumb to right end should scroll near max_scroll"
+        );
+
+        // Click left empty track -> jumps back near start.
+        ctx.input.pointer = Some((geom.track_x + 4.0, geom.track_y + 1.5));
+        ctx.frame(&mut screen, &mut host);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut screen, &mut host);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut screen, &mut host);
+        assert!(host.0.code_block_scroll_x(0) < 1.0);
     }
 }

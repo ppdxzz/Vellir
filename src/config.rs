@@ -161,6 +161,55 @@ pub struct RecentFile {
 }
 
 #[derive(Debug, Clone)]
+pub struct PreferencesSnapshot {
+    pub locale_pref: LocalePreference,
+    pub locale: Locale,
+    pub startup_behavior: StartupBehavior,
+    pub appearance: AppearanceMode,
+    pub light_theme: ThemeKey,
+    pub dark_theme: ThemeKey,
+    pub light_code_theme: CodeThemeKey,
+    pub dark_code_theme: CodeThemeKey,
+    pub typography: TypographyConfig,
+    pub font_scale: f32,
+    pub auto_save: bool,
+    pub save_on_tab_switch: bool,
+    pub record_recent_files: bool,
+    pub image_folder: String,
+    pub image_link_style: ImageLinkStyle,
+    pub export: ExportDialogSettings,
+    pub update_check: UpdateCheckInterval,
+}
+
+impl PreferencesSnapshot {
+    /// 目录草稿未变时直接比较，编辑中按规范化后的路径比较。
+    pub fn matches_config(&self, cfg: &AppConfig, image_folder_draft: &str) -> bool {
+        let folder_matches = if image_folder_draft == cfg.image_folder {
+            self.image_folder == cfg.image_folder
+        } else {
+            self.image_folder == sanitize_image_folder(image_folder_draft)
+        };
+        folder_matches
+            && self.locale_pref == cfg.locale_pref
+            && self.locale == cfg.locale
+            && self.startup_behavior == cfg.startup_behavior
+            && self.appearance == cfg.appearance
+            && self.light_theme == cfg.light_theme
+            && self.dark_theme == cfg.dark_theme
+            && self.light_code_theme == cfg.light_code_theme
+            && self.dark_code_theme == cfg.dark_code_theme
+            && self.typography == cfg.typography
+            && (self.font_scale - cfg.font_scale).abs() < 1e-4
+            && self.auto_save == cfg.auto_save
+            && self.save_on_tab_switch == cfg.save_on_tab_switch
+            && self.record_recent_files == cfg.record_recent_files
+            && self.image_link_style == cfg.image_link_style
+            && self.export == cfg.export
+            && self.update_check == cfg.update_check
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AppConfig {
     // --- User Preferences (resettable via `reset_preferences`) ---
     pub locale_pref: LocalePreference,
@@ -180,6 +229,9 @@ pub struct AppConfig {
     pub image_link_style: ImageLinkStyle,
     pub export: ExportDialogSettings,
     pub update_check: UpdateCheckInterval,
+
+    // 预览时界面读取当前值，后台任务和持久化仍使用打开前的偏好。
+    pub(crate) preview_base: Option<Box<PreferencesSnapshot>>,
 
     // --- Runtime & Session State (preserved across preference resets) ---
     pub sidebar_visible: bool,
@@ -213,6 +265,7 @@ impl Default for AppConfig {
             image_link_style: ImageLinkStyle::Markdown,
             export: ExportDialogSettings::default(),
             update_check: UpdateCheckInterval::Off,
+            preview_base: None,
             sidebar_visible: true,
             sidebar_width: 242.0,
             last_update_check_secs: 0,
@@ -280,8 +333,36 @@ impl AppConfig {
         let _ = atomic_write_file(&path, body.as_bytes());
     }
 
+    pub fn begin_preview(&mut self) -> bool {
+        if self.previewing() {
+            return false;
+        }
+        self.preview_base = Some(Box::new(self.preferences_snapshot()));
+        true
+    }
+
+    pub fn end_preview(&mut self) -> Option<PreferencesSnapshot> {
+        self.preview_base.take().map(|base| *base)
+    }
+
+    pub fn previewing(&self) -> bool {
+        self.preview_base.is_some()
+    }
+
+    pub fn committed_auto_save(&self) -> bool {
+        self.preview_base.as_ref().map_or(self.auto_save, |base| base.auto_save)
+    }
+
+    pub fn committed_save_on_tab_switch(&self) -> bool {
+        self.preview_base.as_ref().map_or(self.save_on_tab_switch, |base| base.save_on_tab_switch)
+    }
+
+    pub fn committed_startup_behavior(&self) -> StartupBehavior {
+        self.preview_base.as_ref().map_or(self.startup_behavior, |base| base.startup_behavior)
+    }
+
     pub fn record_recent_file(&mut self, path: PathBuf) {
-        if !self.record_recent_files {
+        if !self.preview_base.as_ref().map_or(self.record_recent_files, |base| base.record_recent_files) {
             return;
         }
         let now = now_unix_secs();
@@ -301,13 +382,9 @@ impl AppConfig {
         self.locale = pref.resolve();
     }
 
-    /// Resets only user-facing preference fields back to factory defaults while
-    /// preserving runtime & session state (recent files, sidebar layout, update metadata).
-    ///
-    /// Exhaustively destructures `Self` so adding any new field to `AppConfig` forces an
-    /// explicit compile-time decision on whether it belongs to preferences or runtime state.
-    pub fn reset_preferences(&mut self) {
-        let defaults = Self::default();
+    /// 捕获用户偏好设置快照，保留运行态与会话数据不变。
+    /// 穷举解构 `Self`，新增字段时会在编译期强制决定归属。
+    fn preferences_snapshot(&self) -> PreferencesSnapshot {
         let Self {
             locale_pref,
             locale,
@@ -326,7 +403,7 @@ impl AppConfig {
             image_link_style,
             export,
             update_check,
-            // Preserved runtime & session state:
+            preview_base: _,
             sidebar_visible: _,
             sidebar_width: _,
             last_update_check_secs: _,
@@ -337,23 +414,81 @@ impl AppConfig {
             last_active_file: _,
         } = self;
 
-        *locale_pref = defaults.locale_pref;
-        *locale = defaults.locale;
-        *startup_behavior = defaults.startup_behavior;
-        *appearance = defaults.appearance;
-        *light_theme = defaults.light_theme;
-        *dark_theme = defaults.dark_theme;
-        *light_code_theme = defaults.light_code_theme;
-        *dark_code_theme = defaults.dark_code_theme;
-        *typography = defaults.typography;
-        *font_scale = defaults.font_scale;
-        *auto_save = defaults.auto_save;
-        *save_on_tab_switch = defaults.save_on_tab_switch;
-        *record_recent_files = defaults.record_recent_files;
-        *image_folder = defaults.image_folder;
-        *image_link_style = defaults.image_link_style;
-        *export = defaults.export;
-        *update_check = defaults.update_check;
+        PreferencesSnapshot {
+            locale_pref: *locale_pref,
+            locale: *locale,
+            startup_behavior: *startup_behavior,
+            appearance: *appearance,
+            light_theme: light_theme.clone(),
+            dark_theme: dark_theme.clone(),
+            light_code_theme: light_code_theme.clone(),
+            dark_code_theme: dark_code_theme.clone(),
+            typography: *typography,
+            font_scale: *font_scale,
+            auto_save: *auto_save,
+            save_on_tab_switch: *save_on_tab_switch,
+            record_recent_files: *record_recent_files,
+            image_folder: image_folder.clone(),
+            image_link_style: *image_link_style,
+            export: export.clone(),
+            update_check: *update_check,
+        }
+    }
+
+    /// 将用户偏好设置恢复为指定快照，不影响运行态与会话数据。
+    pub fn restore_preferences(&mut self, snapshot: PreferencesSnapshot) {
+        let Self {
+            locale_pref,
+            locale,
+            startup_behavior,
+            appearance,
+            light_theme,
+            dark_theme,
+            light_code_theme,
+            dark_code_theme,
+            typography,
+            font_scale,
+            auto_save,
+            save_on_tab_switch,
+            record_recent_files,
+            image_folder,
+            image_link_style,
+            export,
+            update_check,
+            preview_base: _,
+            sidebar_visible: _,
+            sidebar_width: _,
+            last_update_check_secs: _,
+            skipped_update_version: _,
+            recent_files: _,
+            last_workspace: _,
+            last_open_files: _,
+            last_active_file: _,
+        } = self;
+
+        *locale_pref = snapshot.locale_pref;
+        *locale = snapshot.locale;
+        *startup_behavior = snapshot.startup_behavior;
+        *appearance = snapshot.appearance;
+        *light_theme = snapshot.light_theme;
+        *dark_theme = snapshot.dark_theme;
+        *light_code_theme = snapshot.light_code_theme;
+        *dark_code_theme = snapshot.dark_code_theme;
+        *typography = snapshot.typography;
+        *font_scale = snapshot.font_scale;
+        *auto_save = snapshot.auto_save;
+        *save_on_tab_switch = snapshot.save_on_tab_switch;
+        *record_recent_files = snapshot.record_recent_files;
+        *image_folder = snapshot.image_folder;
+        *image_link_style = snapshot.image_link_style;
+        *export = snapshot.export;
+        *update_check = snapshot.update_check;
+    }
+
+    /// Resets only user-facing preference fields back to factory defaults while
+    /// preserving runtime & session state (recent files, sidebar layout, update metadata).
+    pub fn reset_preferences(&mut self) {
+        self.restore_preferences(Self::default().preferences_snapshot());
     }
 
     /// 存储最近会话，达到数量上限时为活动文稿保留一个位置。
@@ -399,6 +534,18 @@ impl AppConfig {
     }
 
     pub fn serialize(&self) -> String {
+        // 检查更新、清空最近记录或打开文稿仍需保存运行态，不能顺带提交预览。
+        if !self.previewing() {
+            return self.serialize_fields();
+        }
+        let mut committed = self.clone();
+        if let Some(base) = committed.end_preview() {
+            committed.restore_preferences(base);
+        }
+        committed.serialize_fields()
+    }
+
+    fn serialize_fields(&self) -> String {
         let mut out = String::with_capacity(768);
         out.push_str("# Vellir preferences (auto-managed)\n");
         out.push_str(&format!("locale = {}\n", self.locale_pref.to_config_str()));
@@ -849,6 +996,31 @@ mod tests {
         assert_eq!(sanitize_image_folder(".."), "assets");
         assert_eq!(sanitize_image_folder(r"docs\media\img"), "docs/media/img");
         assert_eq!(sanitize_image_folder("bad:name*dir?"), "badnamedir");
+    }
+
+    #[test]
+    fn runtime_writes_exclude_preview_and_preserve_new_metadata() {
+        let mut cfg = AppConfig {
+            startup_behavior: StartupBehavior::RestoreSession,
+            record_recent_files: false,
+            last_open_files: vec![std::env::temp_dir().join("session.md")],
+            ..Default::default()
+        };
+        assert!(cfg.begin_preview());
+        cfg.reset_preferences();
+        cfg.auto_save = true;
+        cfg.font_scale = 1.3;
+        cfg.last_update_check_secs = 12345;
+        cfg.record_recent_file(std::env::temp_dir().join("private.md"));
+        let saved = AppConfig::parse(&cfg.serialize());
+        assert_eq!(saved.last_update_check_secs, 12345);
+        assert_eq!(saved.last_open_files, cfg.last_open_files);
+        assert!(saved.recent_files.is_empty());
+        assert!(!saved.auto_save);
+        assert_eq!(saved.font_scale, 1.0);
+        assert!(cfg.auto_save);
+        cfg.end_preview();
+        assert!(AppConfig::parse(&cfg.serialize()).auto_save);
     }
 
     #[test]

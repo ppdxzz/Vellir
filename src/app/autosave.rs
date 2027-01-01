@@ -271,7 +271,7 @@ impl VellirApp {
     // Finish saves the user already requested before checking for unsaved edits.
     // Timer saves and unrelated tabs keep their normal scheduling.
     pub(super) fn finish_pending_saves_before_close(&mut self, target: Option<u64>) {
-        let switch = self.config.save_on_tab_switch;
+        let switch = self.config.committed_save_on_tab_switch();
         let selected = |id, origin| {
             target.is_none_or(|tab| tab == id)
                 && (matches!(origin, SaveOrigin::Manual(_)) || (switch && origin == SaveOrigin::Switch))
@@ -352,7 +352,7 @@ impl VellirApp {
                     continue;
                 };
                 let tab = self.tabs.get(idx).unwrap();
-                if req.origin == SaveOrigin::Switch && !self.config.save_on_tab_switch {
+                if req.origin == SaveOrigin::Switch && !self.config.committed_save_on_tab_switch() {
                     continue;
                 }
                 if tab.session.external_conflict
@@ -376,7 +376,7 @@ impl VellirApp {
                     return;
                 }
                 self.auto_save.deadlines.pop_front();
-                if !self.config.auto_save {
+                if !self.config.committed_auto_save() {
                     continue;
                 }
                 let Some(mut req) = self.tabs.index_by_id(id).and_then(|index| self.save_request(index)) else {
@@ -422,8 +422,8 @@ impl VellirApp {
             outcome,
             retries,
         } = result;
-        if (request.origin == SaveOrigin::Timer && !self.config.auto_save)
-            || (request.origin == SaveOrigin::Switch && !self.config.save_on_tab_switch)
+        if (request.origin == SaveOrigin::Timer && !self.config.committed_auto_save())
+            || (request.origin == SaveOrigin::Switch && !self.config.committed_save_on_tab_switch())
         {
             return false;
         }
@@ -486,9 +486,9 @@ impl VellirApp {
                 }
                 self.sidebar.note_disk_change(&self.workspace, &request.path);
                 if reverted && !closing {
-                    if !active && self.config.save_on_tab_switch {
+                    if !active && self.config.committed_save_on_tab_switch() {
                         self.queue_switch_save(index);
-                    } else if self.config.auto_save {
+                    } else if self.config.committed_auto_save() {
                         self.auto_save.defer(request.tab_id);
                     }
                 }

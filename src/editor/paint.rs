@@ -1638,29 +1638,24 @@ impl EditorView {
                 clip,
             );
 
-            // Subtle horizontal scroll indicator at the bottom edge when overflowing
-            if !self.typography.code_word_wrap && blk.has_closing_fence {
-                let max_sx = blk.max_scroll_x();
-                if max_sx > 0.5 {
-                    let track_x = card_x + blk.gutter_w + 14.0;
-                    let track_w = (card_w - blk.gutter_w - 28.0).max(24.0);
-                    let track_y = top_y + card_h - 7.5;
-                    let total_w = blk.viewport_w + max_sx;
-                    let thumb_w = (track_w * (blk.viewport_w / total_w)).clamp(28.0, track_w);
-                    let sx = self.code_block_scroll_x(blk.open_line);
-                    let progress = (sx / max_sx).clamp(0.0, 1.0);
-                    let thumb_x = track_x + (track_w - thumb_w) * progress;
-                    frame.rounded(
-                        Rect::new(track_x, track_y, track_w, 3.5),
-                        1.75,
-                        code.border.alpha(0.35),
-                    );
-                    frame.rounded(
-                        Rect::new(thumb_x, track_y, thumb_w, 3.5),
-                        1.75,
-                        code.header_fg.alpha(0.55),
-                    );
-                }
+            // Interactive horizontal scrollbar at the bottom edge when overflowing
+            if let Some(geom) = self.code_block_scrollbar_geom(blk) {
+                let active = self.is_hscroll_active(super::HScrollTarget::CodeBlock {
+                    open_line: blk.open_line,
+                });
+                let bar_h = if active { 5.0 } else { 3.5 };
+                let bar_y = clip.y + geom.track_y - (bar_h - 3.5) * 0.5;
+                let bar_r = bar_h * 0.5;
+                frame.rounded(
+                    Rect::new(clip.x + geom.track_x, bar_y, geom.track_w, bar_h),
+                    bar_r,
+                    code.border.alpha(if active { 0.55 } else { 0.35 }),
+                );
+                frame.rounded(
+                    Rect::new(clip.x + geom.thumb_x, bar_y, geom.thumb_w, bar_h),
+                    bar_r,
+                    code.header_fg.alpha(if active { 0.88 } else { 0.55 }),
+                );
             }
         }
     }

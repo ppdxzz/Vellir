@@ -38,9 +38,9 @@ impl VellirApp {
     /// 离开文稿时执行切换保存策略，再将缓冲区及编辑状态移回原标签。
     fn stash_active_tab(&mut self) {
         if self.pending_action.is_none() && self.save_dialog_tab.is_none() {
-            if self.config.save_on_tab_switch && let Some(index) = self.tabs.active_index() {
+            if self.config.committed_save_on_tab_switch() && let Some(index) = self.tabs.active_index() {
                 self.queue_switch_save(index);
-            } else if self.config.auto_save && self.editor.buffer.version() != self.last_edit_version {
+            } else if self.config.committed_auto_save() && self.editor.buffer.version() != self.last_edit_version {
                 self.schedule_auto_save();
             }
         }
@@ -219,18 +219,7 @@ impl VellirApp {
         #[cfg(windows)]
         let guide = base_guide
             .replace("Cmd + Option + F", "Ctrl + H")
-            .replace("Cmd", "Ctrl")
-            .replace("macOS", "Windows")
-            .replace(
-                "Retina",
-                if self.config.locale == crate::i18n::Locale::En {
-                    "HiDPI"
-                } else {
-                    "高分屏"
-                },
-            )
-            .replace("格式 → 快速插入", "主菜单 → 插入")
-            .replace("~5MB 单文件", "单文件");
+            .replace("Cmd", "Ctrl");
         #[cfg(not(windows))]
         self.editor.load_text(base_guide);
         #[cfg(windows)]
@@ -353,7 +342,7 @@ impl VellirApp {
 
     /// 按启动偏好记录会话，默认启动方式无需收集路径。
     pub(super) fn sync_session_snapshot(&mut self) {
-        if self.config.startup_behavior != StartupBehavior::RestoreSession {
+        if self.config.committed_startup_behavior() != StartupBehavior::RestoreSession {
             self.config.clear_session_snapshot();
             return;
         }

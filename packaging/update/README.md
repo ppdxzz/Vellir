@@ -31,8 +31,12 @@
 
 ## 后续发布
 
-同步 `Cargo.toml` 与 `website/version.txt` 的版本，在 `CHANGELOG.md` 按 `## [v0.16.0] - 2026-12-29` 的格式写标题和简体中文列表。应用显示前 12 条，每条最多 120 个字符，GitHub 保留完整说明。
+同步 `Cargo.toml`、`Cargo.lock` 和 `website/version.txt` 的版本。中英文 README 和官网共用 `website/assets/screenshots/`，仅在界面变化时按需替换截图。官网下载链接根据 GitHub 最新正式版自动生成。
 
-推送与版本一致的 `v` 标签后，发布任务额外上传两份 macOS `.tar.gz`、一份 Windows `.exe` 和 `Vellir-update.txt`。清单首行是 Ed25519 签名的小写十六进制文本。第一个 LF 后的所有字节都是签名原文，包含版本、日期、文件名、字节数、SHA-256 和更新说明。发布后请同步部署官网。
+在 `CHANGELOG.md` 按 `## [v主版本.次版本.补丁版本] - YYYY-MM-DD` 的格式写标题和简体中文列表。应用显示前 12 条，每条最多 120 个字符，GitHub 保留完整说明。
+
+推送与版本一致的 `v` 标签后，已配置签名的发布任务会额外上传两份 macOS `.tar.gz`、一份 Windows `.exe` 和 `Vellir-update.txt`。清单首行是 Ed25519 签名的小写十六进制文本。第一个 LF 后的所有字节都是签名原文，包含版本、日期、文件名、字节数、SHA-256 和更新说明。
+
+先确认 GitHub Release 已公开，两个 DMG、Windows ZIP 和 `SHA256SUMS.txt` 均可下载，再部署官网。客户端会读取官网的 `version.txt`，提前部署会让客户端在安装包就绪前看到新版本。
 
 客户端匿名访问 GitHub Releases 的清单和更新包。源仓库为私有时，外部用户无法通过该地址下载。对外分发前需提供客户端可以访问的发布地址，切勿在应用中写入 GitHub 令牌。

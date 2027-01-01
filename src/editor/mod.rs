@@ -261,6 +261,22 @@ impl Default for LayoutCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HScrollTarget {
+    CodeBlock { open_line: usize },
+    Table { table_id: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HScrollGeom {
+    pub track_x: f32,
+    pub track_y: f32,
+    pub track_w: f32,
+    pub thumb_x: f32,
+    pub thumb_w: f32,
+    pub max_scroll: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum PointerDrag {
     None,
     /// Standard text selection; tracks starting table cell so dragging across a cell border
@@ -272,6 +288,11 @@ enum PointerDrag {
     TableRect {
         table_id: usize,
         mode: TableDragMode,
+    },
+    /// Dragging the horizontal scrollbar thumb of an overflowing code block or wide table.
+    HorizontalScroll {
+        target: HScrollTarget,
+        grab_offset: f32,
     },
     /// Press was handled by an inline control (Copy button, table toolbar, checkbox, WikiLink);
     /// suppress drag-selection until pointer release.
@@ -324,6 +345,7 @@ pub struct EditorView {
     hovered_table_row: Option<(usize, usize)>,
     hovered_link: Option<LinkTarget>,
     hovered_copy_fence: Option<usize>,
+    hovered_hscroll: Option<(HScrollTarget, bool)>,
     copied_fence: Option<(usize, Instant)>,
     pending_copy_text: Option<String>,
     search_matches: Arc<[Range<usize>]>,
@@ -378,6 +400,7 @@ impl EditorView {
             hovered_table_row: None,
             hovered_link: None,
             hovered_copy_fence: None,
+            hovered_hscroll: None,
             copied_fence: None,
             pending_copy_text: None,
             search_matches: Arc::default(),
@@ -889,6 +912,11 @@ impl EditorView {
         self.bump_paint();
     }
 
+    #[cfg(test)]
+    pub(crate) fn measured_layout(&self) -> (f32, usize) {
+        (self.layout.viewport_w, self.full_layout_passes)
+    }
+
     pub fn show(&mut self, ui: &mut Ui<'_>) -> Response {
         // Drain background image decodes and expire transient badges BEFORE submitting
         // `custom_area().revision(self.paint_revision)` so this frame immediately paints them.
@@ -911,6 +939,8 @@ impl EditorView {
             }
         }
 
+        // 订阅父容器实际宽度，分栏变化时 CPUI 会在本帧内重新测量编辑区。
+        ui.available_width();
         let submitted_rev = self.paint_revision;
         let response = ui
             .custom_area(EDITOR_AREA_TAG, Sizing::FILL, Sizing::FILL)
@@ -999,14 +1029,33 @@ impl EditorView {
             self.bump_paint();
         }
 
+        let prev_hscroll = self.hovered_hscroll;
+        self.hovered_hscroll = if is_hovered {
+            self.hscroll_at_pointer(ui, &response)
+        } else {
+            None
+        };
+        if prev_hscroll != self.hovered_hscroll {
+            self.bump_paint();
+        }
+
         self.hovered_link = if is_hovered && ui.input().command {
             self.link_at_pointer(ui, &response)
         } else {
             None
         };
 
-        if is_hovered {
-            let cursor = if self.hovered_table_action.is_some()
+        let dragging_hscroll = matches!(self.pointer_drag, PointerDrag::HorizontalScroll { .. });
+        if is_hovered || dragging_hscroll {
+            let cursor = if dragging_hscroll {
+                CursorIcon::Grabbing
+            } else if let Some((_, on_thumb)) = self.hovered_hscroll {
+                if on_thumb {
+                    CursorIcon::Grab
+                } else {
+                    CursorIcon::Pointer
+                }
+            } else if self.hovered_table_action.is_some()
                 || self.hovered_table_handle.is_some()
                 || self.hovered_copy_fence.is_some()
                 || self.hovered_link.is_some()
