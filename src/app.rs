@@ -4275,9 +4275,12 @@ mod tests {
         assert!((app.config.font_scale - 1.0).abs() < 1e-4);
         assert!(app.config.previewing());
 
-        // 此时预览配置已变化，点击底部「取消」（唯一可见的取消按钮）应完整回滚
-        click_label(&mut ctx, &mut wide, &mut app, "取消");
+        // 此时预览配置已变化，点击底部「取消」（唯一可见的取消按钮）应完整回滚；
+        // 恢复默认会将语言预览切回跟随系统，因此按当前预览语言取取消按钮文案。
+        let cancel_label = app.config.locale.strings().btn_cancel;
+        click_label(&mut ctx, &mut wide, &mut app, cancel_label);
         assert!(!app.config.previewing());
+        assert_eq!(app.config.locale, crate::i18n::Locale::ZhCn);
         assert_eq!(app.config.image_folder, "media/photos");
         assert_eq!(app.preferences.image_folder_draft, "media/photos");
         assert!((app.config.font_scale - 1.2).abs() < 1e-4);
