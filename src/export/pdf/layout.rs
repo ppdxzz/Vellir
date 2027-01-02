@@ -2623,12 +2623,12 @@ fn emit_flowchart_ops(
                 let max_nh = (row_h - 8.0).max(16.0);
                 for (gi, &ni) in group.iter().enumerate() {
                     let tw = measurer.measure_text(FontStyle::Regular, &nodes[ni].label, font_size);
-                    let nw = (tw + 20.0).min(max_nw).max(max_nw.min(58.0));
-                    let nh = if nodes[ni].shape == NodeShape::Diamond {
-                        30.0_f32.min(max_nh)
+                    let (raw_w, min_w, nh) = if nodes[ni].shape == NodeShape::Diamond {
+                        (tw * 1.45 + 24.0, 68.0, 38.0_f32.min(max_nh))
                     } else {
-                        26.0_f32.min(max_nh)
+                        (tw + 20.0, 58.0, 26.0_f32.min(max_nh))
                     };
+                    let nw = raw_w.min(max_nw).max(max_nw.min(min_w));
                     let cx = rx + pad + slot_w * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }
@@ -2646,8 +2646,12 @@ fn emit_flowchart_ops(
                 let max_nh = (slot_h - 8.0).max(16.0);
                 for (gi, &ni) in group.iter().enumerate() {
                     let tw = measurer.measure_text(FontStyle::Regular, &nodes[ni].label, font_size);
-                    let nw = (tw + 18.0).min(max_nw).max(max_nw.min(54.0));
-                    let nh = 26.0_f32.min(max_nh);
+                    let (raw_w, min_w, nh) = if nodes[ni].shape == NodeShape::Diamond {
+                        (tw * 1.45 + 24.0, 68.0, 38.0_f32.min(max_nh))
+                    } else {
+                        (tw + 18.0, 54.0, 26.0_f32.min(max_nh))
+                    };
+                    let nw = raw_w.min(max_nw).max(max_nw.min(min_w));
                     let cy = ry + pad + slot_h * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }
@@ -2776,7 +2780,12 @@ fn emit_flowchart_ops(
                 });
             }
         }
-        let lbl = truncate_text(measurer, FontStyle::Regular, &node.label, font_size, nw - 8.0);
+        let max_label_w = if node.shape == NodeShape::Diamond {
+            (nw * 0.68).max(12.0)
+        } else {
+            (nw - 8.0).max(12.0)
+        };
+        let lbl = truncate_text(measurer, FontStyle::Regular, &node.label, font_size, max_label_w);
         let tw = measurer.measure_text(FontStyle::Regular, &lbl, font_size);
         ops.push(PdfOp::Text {
             x: nx + (nw - tw) * 0.5,

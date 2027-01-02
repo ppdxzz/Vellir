@@ -129,7 +129,7 @@ pub fn show_toolbar(
                         .items_center()
                         .rounded(5)
                         .hover(|st| st.bg(theme.muted))
-                        .children_with_response(|ui| show_tab_title(ui, tab, &theme));
+                        .children_with_response(|ui| show_tab_title(ui, tab, &props.spec));
                     handle_tab_actions(ui, &resp, props.tabs, 0, props.locale, out);
                 });
             } else if let Some(dir) = active.and_then(|tab| duplicate_title_parent(tab, props.tabs)) {
@@ -253,7 +253,7 @@ pub fn show_tab_bar(
                                 theme.surface
                             };
                             let border_color = if tab.is_active {
-                                theme.accent.alpha(0.38)
+                                spec.link.alpha(0.42)
                             } else {
                                 theme.surface
                             };
@@ -276,7 +276,7 @@ pub fn show_tab_bar(
                                 .rounded(6)
                                 .hover(|st| st.bg(hover_bg))
                                 .children_with_response(|ui| {
-                                    show_tab_title(ui, tab, &theme);
+                                    show_tab_title(ui, tab, &spec);
                                     ui.spacer();
                                     show_close_button(ui, tab.id, locale, out);
                                 });
@@ -378,9 +378,10 @@ fn duplicate_title_parent<'a>(active: &'a TabItemView, tabs: &[TabItemView]) -> 
 }
 
 // 标题和标签共用状态标记，磁盘冲突与本地未保存可以同时出现。
-fn show_tab_title(ui: &mut Ui<'_>, tab: &TabItemView, theme: &cpui::Theme) {
+fn show_tab_title(ui: &mut Ui<'_>, tab: &TabItemView, spec: &ThemeSpec) {
+    let theme = &spec.ui;
     if tab.is_dirty {
-        ui.text("•").text_sm().font_bold().text_color(theme.accent);
+        ui.text("•").text_sm().font_bold().text_color(spec.link);
     }
     if tab.external_conflict {
         ui.text("!").text_sm().font_bold().text_color(theme.warning);

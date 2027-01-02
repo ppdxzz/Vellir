@@ -116,18 +116,14 @@ pub fn show_preferences_dialog(
             // 控件与说明文字只在面板内调色，保留当前主题的强调色和前景色搭配。
             let dark = theme.is_dark();
             let controls = cpui::Theme {
-                surface: if dark { theme.background.mix(theme.foreground, 0.145) } else { theme.background },
-                muted: if dark { theme.muted.mix(theme.background, 0.24) } else { theme.muted },
                 muted_foreground: theme.muted_foreground.mix(theme.foreground, if dark { 0.22 } else { 0.30 }),
-                secondary: theme.background.mix(theme.accent, if dark { 0.2 } else { 0.12 }),
-                secondary_foreground: theme.foreground,
                 radius: 7.0,
                 radius_sm: 5.0,
                 control_height: theme.control_height - 2.0,
                 control_height_sm: theme.control_height_sm + 2.0,
                 font_size: theme.text_size(14),
                 font_size_sm: theme.text_size(12.5),
-                ..theme
+                ..super::control_surface_theme(theme)
             };
             ui.with_theme(controls, |ui| render_preferences_panel(ui, state, props, theme.surface, out))
         })

@@ -655,13 +655,21 @@ mod tests {
         assert!(!html.contains("href=\"data:"));
         // 18 messages * 40 + 92 = 812px height (not clipped to 560px)
         assert!(html.contains("height=\"812\""));
-        // Vue theme accent should be synchronized to HTML callout Note variable.
-        let vue_accent = BuiltinTheme::Vue.spec().ui.accent;
+        // Vue theme accent and unified Callout Note color should be synchronized to HTML CSS variables.
+        let vue_ui = BuiltinTheme::Vue.spec().ui;
+        let expected_accent = format!(
+            "--accent: #{:02x}{:02x}{:02x};",
+            (vue_ui.accent.r * 255.0).round() as u8,
+            (vue_ui.accent.g * 255.0).round() as u8,
+            (vue_ui.accent.b * 255.0).round() as u8
+        );
+        assert!(html.contains(&expected_accent));
+        let note = crate::theme::callout_accent_color(crate::markdown::CalloutKind::Note, vue_ui);
         let expected_note = format!(
             "--co-note: #{:02x}{:02x}{:02x};",
-            (vue_accent.r * 255.0).round() as u8,
-            (vue_accent.g * 255.0).round() as u8,
-            (vue_accent.b * 255.0).round() as u8
+            (note.r * 255.0).round() as u8,
+            (note.g * 255.0).round() as u8,
+            (note.b * 255.0).round() as u8
         );
         assert!(html.contains(&expected_note));
     }

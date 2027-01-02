@@ -2005,7 +2005,7 @@ impl EditorView {
             let color = if !btn.enabled {
                 theme.muted_foreground.alpha(0.35)
             } else if btn.active {
-                theme.accent
+                self.theme_spec.link
             } else {
                 theme.foreground.alpha(0.88)
             };

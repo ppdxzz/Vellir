@@ -338,7 +338,7 @@ fn build_theme_css(opts: &ExportOptions) -> String {
     margin: 0 5px 2px 0;
     border-radius: 999px;
     background: var(--inline-code-bg);
-    color: var(--accent);
+    color: var(--link);
     font-size: 12px;
   }}
   .vellir-toc {{
@@ -932,10 +932,13 @@ fn mermaid_flowchart_svg(
                 let max_nw = (slot_w - 12.0).max(32.0);
                 let cy = pad + row_h * (li as f32 + 0.5);
                 for (gi, &ni) in group.iter().enumerate() {
-                    let nw = (approx_text_px(&nodes[ni].label, 12.5) + 28.0)
-                        .min(max_nw)
-                        .max(max_nw.min(76.0));
-                    let nh = if nodes[ni].shape == NodeShape::Diamond { 40.0 } else { 34.0 };
+                    let tw = approx_text_px(&nodes[ni].label, 12.5);
+                    let (raw_w, min_w, nh) = if nodes[ni].shape == NodeShape::Diamond {
+                        (tw * 1.45 + 34.0, 90.0, 48.0_f32.min((row_h - 12.0).max(34.0)))
+                    } else {
+                        (tw + 28.0, 76.0, 34.0)
+                    };
+                    let nw = raw_w.min(max_nw).max(max_nw.min(min_w));
                     let cx = pad + slot_w * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }
@@ -948,10 +951,13 @@ fn mermaid_flowchart_svg(
                 let slot_h = (h - pad * 2.0) / group.len().max(1) as f32;
                 let cx = pad + col_w * (li as f32 + 0.5);
                 for (gi, &ni) in group.iter().enumerate() {
-                    let nw = (approx_text_px(&nodes[ni].label, 12.5) + 26.0)
-                        .min(max_nw)
-                        .max(max_nw.min(72.0));
-                    let nh = 34.0_f32.min((slot_h - 10.0).max(20.0));
+                    let tw = approx_text_px(&nodes[ni].label, 12.5);
+                    let (raw_w, min_w, nh) = if nodes[ni].shape == NodeShape::Diamond {
+                        (tw * 1.45 + 34.0, 90.0, 48.0_f32.min((slot_h - 10.0).max(28.0)))
+                    } else {
+                        (tw + 26.0, 72.0, 34.0_f32.min((slot_h - 10.0).max(20.0)))
+                    };
+                    let nw = raw_w.min(max_nw).max(max_nw.min(min_w));
                     let cy = pad + slot_h * (gi as f32 + 0.5);
                     rects[ni] = (cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }

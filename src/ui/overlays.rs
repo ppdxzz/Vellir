@@ -213,7 +213,8 @@ pub fn render_appearance_panel_content(
         520.0
     };
 
-    ui.column().w_fill().gap(10).children(|ui| {
+    let controls = super::control_surface_theme(ui.theme());
+    ui.with_theme(controls, |ui| ui.column().w_fill().gap(10).children(|ui| {
         // Clean 2-tab switcher pinned at top so Themes and Typography/Code never feel crowded.
         ui.segmented(active_tab)
             .small()
@@ -312,7 +313,7 @@ pub fn render_appearance_panel_content(
                 out.push(Command::OpenPreferences);
             }
         });
-    });
+    }));
 }
 
 const MODAL_DIALOGS: [&str; 8] = [
@@ -381,10 +382,9 @@ pub fn show_export_dialog(
         let theme = ui.theme();
         let form = cpui::Theme {
             secondary: theme.background.mix(theme.accent, if theme.is_dark() { 0.22 } else { 0.14 }),
-            secondary_foreground: theme.foreground,
             muted_foreground: theme.muted_foreground.mix(theme.foreground, 0.26),
             font_size_sm: theme.text_size(12),
-            ..theme
+            ..super::control_surface_theme(theme)
         };
         ui.with_theme(form, |ui| ui.column().w_fill().gap(10).children(|ui| {
             let render_fields = |ui: &mut Ui<'_>, cfg: &mut ExportDialogSettings, interacted: &mut bool| {

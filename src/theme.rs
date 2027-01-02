@@ -18,12 +18,22 @@ use crate::markdown::CalloutKind;
 
 /// Unified accent color for Obsidian / GitHub Callouts across editor, PDF, and HTML export.
 pub fn callout_accent_color(kind: CalloutKind, theme: Theme) -> Color {
-    match kind {
-        CalloutKind::Note => theme.accent,
-        CalloutKind::Tip => theme.success,
-        CalloutKind::Important => Color::hex(0xa855f7),
-        CalloutKind::Warning => theme.warning,
-        CalloutKind::Caution => theme.danger,
+    if theme.is_dark() {
+        match kind {
+            CalloutKind::Note => Color::hex(0x60a5fa),
+            CalloutKind::Tip => Color::hex(0x4ade80),
+            CalloutKind::Important => Color::hex(0xc084fc),
+            CalloutKind::Warning => Color::hex(0xfbbf24),
+            CalloutKind::Caution => Color::hex(0xf87171),
+        }
+    } else {
+        match kind {
+            CalloutKind::Note => Color::hex(0x1d4ed8),
+            CalloutKind::Tip => Color::hex(0x116b32),
+            CalloutKind::Important => Color::hex(0x7e22ce),
+            CalloutKind::Warning => Color::hex(0x9a4408),
+            CalloutKind::Caution => Color::hex(0xb91c1c),
+        }
     }
 }
 
@@ -960,6 +970,8 @@ fn paper_spec() -> ThemeSpec {
         muted_foreground: Color::hex(0x6b7280),
         border: Color::hex(0xe5e5e0),
         border_strong: Color::hex(0xcfcfc8),
+        success: Color::hex(0x15803d),
+        warning: Color::hex(0xb45309),
         selection: accent.alpha(0.16),
         ..Theme::light().with_accent(accent)
     };
@@ -1003,6 +1015,8 @@ fn ivory_spec() -> ThemeSpec {
         muted_foreground: Color::hex(0x6d6256),
         border: Color::hex(0xe4dac8),
         border_strong: Color::hex(0xcfc2ab),
+        success: Color::hex(0x15803d),
+        warning: Color::hex(0xb45309),
         selection: accent.alpha(0.18),
         ..Theme::light().with_accent(accent)
     };
@@ -1043,9 +1057,11 @@ fn vue_spec() -> ThemeSpec {
         surface,
         foreground: Color::hex(0x34495e),
         muted: Color::hex(0xf2f2f2),
-        muted_foreground: Color::hex(0x708090),
+        muted_foreground: Color::hex(0x5a6a7a),
         border: Color::hex(0xdfe2e5),
         border_strong: Color::hex(0xcbd2d9),
+        success: Color::hex(0x15803d),
+        warning: Color::hex(0xb45309),
         selection: accent.alpha(0.20),
         ..Theme::light().with_accent(accent)
     };
@@ -1059,9 +1075,9 @@ fn vue_spec() -> ThemeSpec {
         quote_bg: accent.alpha(0.09),
         quote_style: QuoteStyle::Tinted,
         inline_code_fg: Color::hex(0xb44b00),
-        inline_code_bg: Color::hex(0xf6f8fa),
+        inline_code_bg: Color::hex(0xeef2f5),
         link: Color::hex(0x227754),
-        highlight_bg: accent.alpha(0.22),
+        highlight_bg: Color::hex(0xfef08a).alpha(0.62),
         code: github_light_palette(),
         table: TablePalette {
             header_bg: Color::hex(0xf6f8fa),
@@ -1146,7 +1162,7 @@ fn vue_dark_spec() -> ThemeSpec {
         inline_code_fg: Color::hex(0xf09348),
         inline_code_bg: Color::hex(0x262629),
         link: Color::hex(0x42d392),
-        highlight_bg: accent.alpha(0.24),
+        highlight_bg: Color::hex(0xeab308).alpha(0.26),
         code: github_dark_palette(),
         table: TablePalette {
             header_bg: Color::hex(0x222226),
@@ -1641,24 +1657,41 @@ keyword = #81a1c1
             });
             0.2126 * r + 0.7152 * g + 0.0722 * b
         };
-        let paper = paper_spec().ui;
-        let ivory = ivory_spec();
-        let graphite = graphite_spec().ui;
-        let midnight = midnight_spec().ui;
-        let vue = vue_spec();
-        for (fg, bg) in [
-            (paper.muted_foreground, paper.background),
-            (ivory.ui.muted_foreground, ivory.ui.background),
-            (ivory.link, ivory.ui.background),
-            (ivory.inline_code_fg, ivory.inline_code_bg),
-            (graphite.muted_foreground, graphite.background),
-            (midnight.muted_foreground, midnight.background),
-            (vue.link, vue.ui.background),
-            (vue.inline_code_fg, vue.inline_code_bg),
-        ] {
+        let contrast = |fg: Color, bg: Color| {
             let (a, b) = (luminance(fg), luminance(bg));
-            assert_eq!(fg.a, 1.0);
-            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for builtin in BuiltinTheme::ALL {
+            let spec = builtin.spec();
+            let ui = spec.ui;
+            for (name, fg, bg) in [
+                ("muted_fg/bg", ui.muted_foreground, ui.background),
+                ("link/bg", spec.link, ui.background),
+                ("inline_code", spec.inline_code_fg, spec.inline_code_bg),
+                ("success/bg", ui.success, ui.background),
+                ("warning/bg", ui.warning, ui.background),
+            ] {
+                assert_eq!(fg.a, 1.0);
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{builtin:?} {name} contrast {ratio:.2} < 4.5");
+            }
+            for kind in [
+                CalloutKind::Note,
+                CalloutKind::Tip,
+                CalloutKind::Important,
+                CalloutKind::Warning,
+                CalloutKind::Caution,
+            ] {
+                let accent = callout_accent_color(kind, ui);
+                let tinted = ui.background.mix(accent, 0.10);
+                let ratio = contrast(accent, tinted);
+                assert!(ratio >= 4.5, "{builtin:?} callout {kind:?} contrast {ratio:.2} < 4.5");
+            }
+            let controls = crate::ui::control_surface_theme(ui);
+            assert!(
+                luminance(controls.surface) > luminance(controls.muted),
+                "{builtin:?} segmented active surface should be brighter than muted track"
+            );
         }
     }
 

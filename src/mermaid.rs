@@ -387,15 +387,16 @@ fn paint_flowchart(
             for (li, group) in groups.iter().enumerate() {
                 let count = group.len().max(1);
                 let slot_w = (rect.w - pad * 2.0) / count as f32;
+                let max_w = (slot_w - 14.0).max(72.0);
                 let cy = rect.y + pad + row_h * (li as f32 + 0.5);
                 for (gi, &ni) in group.iter().enumerate() {
                     let tw = frame.measure(font, &nodes[ni].label);
-                    let nw = (tw + 26.0).clamp(72.0, (slot_w - 14.0).max(72.0));
-                    let nh = if nodes[ni].shape == NodeShape::Diamond {
-                        38.0
+                    let (raw_w, min_w, nh) = if nodes[ni].shape == NodeShape::Diamond {
+                        (tw * 1.45 + 32.0, 88.0, (row_h - 14.0).clamp(38.0, 48.0))
                     } else {
-                        34.0
+                        (tw + 26.0, 72.0, 34.0)
                     };
+                    let nw = raw_w.min(max_w).max(max_w.min(min_w));
                     let cx = rect.x + pad + slot_w * (gi as f32 + 0.5);
                     rects[ni] = Rect::new(cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }
@@ -403,14 +404,19 @@ fn paint_flowchart(
         }
         FlowDir::LeftRight => {
             let col_w = ((rect.w - pad * 2.0) / num_layers as f32).clamp(96.0, 200.0);
+            let max_w = (col_w - 22.0).max(68.0);
             for (li, group) in groups.iter().enumerate() {
                 let count = group.len().max(1);
                 let slot_h = (rect.h - pad * 2.0) / count as f32;
                 let cx = rect.x + pad + col_w * (li as f32 + 0.5);
                 for (gi, &ni) in group.iter().enumerate() {
                     let tw = frame.measure(font, &nodes[ni].label);
-                    let nw = (tw + 24.0).clamp(68.0, (col_w - 22.0).max(68.0));
-                    let nh = 34.0;
+                    let (raw_w, min_w, nh) = if nodes[ni].shape == NodeShape::Diamond {
+                        (tw * 1.45 + 32.0, 88.0, (slot_h - 12.0).clamp(36.0, 48.0))
+                    } else {
+                        (tw + 24.0, 68.0, 34.0)
+                    };
+                    let nw = raw_w.min(max_w).max(max_w.min(min_w));
                     let cy = rect.y + pad + slot_h * (gi as f32 + 0.5);
                     rects[ni] = Rect::new(cx - nw * 0.5, cy - nh * 0.5, nw, nh);
                 }

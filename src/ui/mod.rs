@@ -36,3 +36,23 @@ pub enum SidebarTab {
     Files,
     Search,
 }
+
+/// 统一分段控件与开关标签在深浅主题下的层次，避免深色模式选中滑块反比轨道更暗。
+pub(crate) fn control_surface_theme(theme: cpui::Theme) -> cpui::Theme {
+    let dark = theme.is_dark();
+    cpui::Theme {
+        surface: if dark {
+            theme.background.mix(theme.foreground, 0.145)
+        } else {
+            theme.background
+        },
+        muted: if dark {
+            theme.muted.mix(theme.background, 0.24)
+        } else {
+            theme.muted
+        },
+        secondary: theme.background.mix(theme.accent, if dark { 0.2 } else { 0.12 }),
+        secondary_foreground: theme.foreground,
+        ..theme
+    }
+}

@@ -212,15 +212,17 @@ pub fn show_sidebar(
         .bg(theme.surface)
         .children(|ui| {
             ui.row().w_fill().px(10).py(8).children(|ui| {
-                ui.segmented(&mut state.tab)
-                    .small()
-                    .w_fill()
-                    .aria_label(s.sidebar_aria)
-                    .children(|group| {
-                        group.item(SidebarTab::Outline, s.tab_outline);
-                        group.item(SidebarTab::Files, s.tab_files);
-                        group.item(SidebarTab::Search, s.tab_search);
-                    });
+                ui.with_theme(super::control_surface_theme(theme), |ui| {
+                    ui.segmented(&mut state.tab)
+                        .small()
+                        .w_fill()
+                        .aria_label(s.sidebar_aria)
+                        .children(|group| {
+                            group.item(SidebarTab::Outline, s.tab_outline);
+                            group.item(SidebarTab::Files, s.tab_files);
+                            group.item(SidebarTab::Search, s.tab_search);
+                        });
+                });
             });
 
             match state.tab {

@@ -585,7 +585,7 @@ impl EditorView {
             badge_font,
             (hdr_rect.x + 12.0, by),
             "Mermaid",
-            theme.accent,
+            self.theme_spec.link,
             clip,
         );
 
@@ -600,7 +600,7 @@ impl EditorView {
             hint_font,
             (hdr_rect.x + 76.0, by),
             hint_text,
-            theme.muted_foreground.alpha(0.75),
+            theme.muted_foreground,
             clip,
         );
 
